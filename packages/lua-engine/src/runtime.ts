@@ -69,11 +69,26 @@ function callbackName(name: string): string {
   if(typeof name!=='string'||name.length===0||encoder.encode(name).length>1024||name.includes('\0')) throw new TypeError('Invalid callback name');
   return name;
 }
-function budgets(options: ScriptOptions): [number,number] {
+function timeLimitWire(value: number | null | undefined): { readonly timeLimitMs?: number | null } {
+  if (value === undefined) return {};
+  if (value === null) return { timeLimitMs: null };
+  if (typeof value !== 'number') throw new TypeError('timeLimitMs must be a positive integer or null');
+  const ms = unsigned(value, 'timeLimitMs');
+  if (ms < 1) throw new RangeError('timeLimitMs must be positive');
+  return { timeLimitMs: ms };
+}
+function instructionBudgetWire(value: number | null | undefined): number {
+  if (value === undefined || value === null) return 0;
+  if (typeof value !== 'number') throw new TypeError('instructionBudget must be a positive integer or null');
+  const budget = unsigned(value, 'instructionBudget');
+  if (budget < 1) throw new RangeError('instructionBudget must be positive');
+  return budget;
+}
+function budgets(options: ScriptOptions): [number,number,{ readonly timeLimitMs?: number | null }] {
   if (options.onLog !== undefined && typeof options.onLog !== 'function') throw new TypeError('onLog must be a function');
   if (options.devLogs !== undefined && typeof options.devLogs !== 'boolean') throw new TypeError('devLogs must be Boolean');
   if (options.devLogs && options.environment !== 'extended') throw new TypeError('devLogs/print requires the extended environment');
-  return [unsigned(options.instructionBudget ?? 1_000_000,'instructionBudget'),unsigned(options.memoryBytes ?? 8*1024*1024,'memoryBytes')];
+  return [instructionBudgetWire(options.instructionBudget),unsigned(options.memoryBytes ?? 8*1024*1024,'memoryBytes'),timeLimitWire(options.timeLimitMs)];
 }
 export class LuaEngine {
   readonly bridge: Bridge;
@@ -86,7 +101,7 @@ export class LuaEngine {
   }
   /** ユーザーコードが実行される前に、プロパティ、ログ記録、およびマッププロバイダが構成されます。 */
   createVehicle(options: VehicleOptions = {}): VehicleVm {
-    const [instructions,memory] = budgets(options);
+    const [instructions,memory,timeLimit] = budgets(options);
     const environment = environmentWire(options.environment, options.bindings, options.requireLoader);
     if(options.controlNamespace !== undefined) {
       if(options.environment !== 'extended' || typeof options.controlNamespace !== 'string' ||
@@ -103,7 +118,7 @@ export class LuaEngine {
         if (!this.hosts || !(this.bridge.capabilities & 16)) throw new EngineError(6,'This runtime cannot call JS host services');
         key = this.hosts.register({...(options.requireLoader === undefined ? {} : {source: options.requireLoader}), ...(options.mapProvider === undefined ? {} : {map: options.mapProvider}), ...(options.pausePoll === undefined ? {} : {pause: options.pausePoll}), ...(options.bindings?.functions === undefined ? {} : {functions: options.bindings.functions})});
       }
-      const config = encoder.encode(JSON.stringify({...environment, ...(options.controlNamespace === undefined ? {} : {controlNamespace: options.controlNamespace}), ...(options.pausePoll === undefined ? {} : {pausePoll: true}), properties: JSON.parse(decoder.decode(encodeProperties(options.properties ?? {}))) as unknown}));
+      const config = encoder.encode(JSON.stringify({...environment, ...timeLimit, ...(options.controlNamespace === undefined ? {} : {controlNamespace: options.controlNamespace}), ...(options.pausePoll === undefined ? {} : {pausePoll: true}), properties: JSON.parse(decoder.decode(encodeProperties(options.properties ?? {}))) as unknown}));
       handle = this.bridge.upload(config, (pointer,length) => this.bridge.query('new_vehicle',instructions,memory,key,pointer,length));
       const vm = new VehicleVm(this.bridge,handle,options.onLog,() => { if (key) this.hosts?.remove(key); });
       if (options.mapProvider !== undefined) this.bridge.call('set_map_host',handle,key);
@@ -114,7 +129,7 @@ export class LuaEngine {
   }
   /** アドオンモードは、型レベルおよび生ハンドルの境界の両方で明確に分離されています。 */
   createAddon(options: AddonOptions = {}): AddonVm {
-    const [instructions,memory] = budgets(options);
+    const [instructions,memory,timeLimit] = budgets(options);
     const environment = environmentWire(options.environment, options.bindings, options.requireLoader);
     if (!(this.bridge.capabilities & 8)) throw new EngineError(6,'Addon profile is absent');
     const server = {...options.server}; const names = Object.keys(server);
@@ -125,7 +140,7 @@ export class LuaEngine {
         if (!this.hosts || !(this.bridge.capabilities & 16)) throw new EngineError(6,'This runtime cannot call JS host services');
         key = this.hosts.register({server, ...(options.requireLoader === undefined ? {} : {source: options.requireLoader}), ...(options.bindings?.functions === undefined ? {} : {functions: options.bindings.functions})});
       }
-      const config = encoder.encode(JSON.stringify({...environment,newWorld:options.newWorld ?? true,properties:JSON.parse(decoder.decode(encodeProperties(options.properties ?? {}))) as unknown,savedata:options.savedata === undefined ? null : encodeLuaValue(options.savedata),server:names}));
+      const config = encoder.encode(JSON.stringify({...environment,...timeLimit,newWorld:options.newWorld ?? true,properties:JSON.parse(decoder.decode(encodeProperties(options.properties ?? {}))) as unknown,savedata:options.savedata === undefined ? null : encodeLuaValue(options.savedata),server:names}));
       handle = this.bridge.upload(config,(pointer,length) => this.bridge.query('new_addon',instructions,memory,key,pointer,length));
       const vm = new AddonVm(this.bridge,handle,options.onLog,() => { if (key) this.hosts?.remove(key); });
       if (options.devLogs) vm.enableLogs();
@@ -134,7 +149,7 @@ export class LuaEngine {
   }
   /** コンポーネントモードはライフサイクルとホスト提供ドメインを持ち、Vehicle の I/O や Addon の server とは分離されています。 */
   createComponent(options: ComponentOptions = {}): ComponentVm {
-    const [instructions,memory] = budgets(options);
+    const [instructions,memory,timeLimit] = budgets(options);
     // Rust の ComponentConfig には require loader の入口が無いため、黙って無視せず明示的に拒否します。
     if (options.requireLoader !== undefined) throw new TypeError('requireLoader is not supported for component sessions');
     const environment = environmentWire(options.environment, options.bindings, undefined);
@@ -151,7 +166,7 @@ export class LuaEngine {
         if (!this.hosts || !(this.bridge.capabilities & 16)) throw new EngineError(6,'This runtime cannot call JS host services');
         key = this.hosts.register({...(domains.length ? {component: providers} : {}), ...(options.bindings?.functions === undefined ? {} : {functions: options.bindings.functions})});
       }
-      const config = encoder.encode(JSON.stringify({...environment,providers:domains}));
+      const config = encoder.encode(JSON.stringify({...environment,...timeLimit,providers:domains}));
       handle = this.bridge.upload(config,(pointer,length) => this.bridge.query('new_component',instructions,memory,key,pointer,length));
       const vm = new ComponentVm(this.bridge,handle,options.onLog,() => { if (key) this.hosts?.remove(key); });
       if (options.devLogs) vm.enableLogs();

@@ -100,9 +100,11 @@ fn invalid(message: &str) -> VmError {
 }
 
 /// VM の時間制限エラーは ErrorKind::Lua の通常エラーとして届くため、
-/// 文面の接頭辞で timeout と判別します（構造化マーカーは VM 側にありません）。
+/// VM の構造化 stage（Timeout）を優先し、互換のため文面接頭辞も受け付けます。
 fn is_timeout_error(error: &VmError) -> bool {
-    error.message.starts_with("max execution time exceeded")
+    error.trace.as_deref().and_then(|trace| trace.stage)
+        == Some(storm_lua_vm::runner::LuaErrorStage::Timeout)
+        || error.message.starts_with("max execution time exceeded")
 }
 
 /// 1 コンポーネント分の Component Mod スクリプトインスタンス。

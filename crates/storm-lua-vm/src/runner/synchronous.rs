@@ -473,7 +473,7 @@ impl SynchronousCallbacks {
                 }
                 control.limit_line.take()
             };
-            let mut error = VmError::new(ErrorKind::Lua, context.limits.timeout_message(line));
+            let mut error = VmError::timeout(context.limits.timeout_message(line));
             attach_trace(&context.lua, &thread, &mut error, None, line);
             Err(error)
         } else if lock(&context.control).exhausted {

@@ -1,76 +1,97 @@
 # Storm Lua Engine
 
-v0.5.0では、第3のプロファイルとしてComponent Mod（コンポーネント埋め込みLua）を追加し、Vehicle／Addonの意味論（引数の扱い、エラー後の回復、実行制限、描画）を実ゲームの仕様へ合わせました。[変更点](CHANGELOG.md)を参照してください。最終公開状態・配布物・CIは[GitHub Release](https://github.com/Stormcat-Works/storm-lua-engine/releases/tag/v0.5.0)で確認できます。
+Stormworks: Build and Rescue の Lua（Vehicle / Addon / Component Mod）を、Rust と TypeScript / WebAssembly から実行・描画・デバッグ・最適化するための組み込みライブラリです。
 
-**StormworksのLuaを、あなたのアプリケーションで動かす。**
-
-RustとTypeScript／WebAssembly向けの組み込みライブラリです。ビークルLua、アドオンLua、画素単位の描画、デバッグを共有しながら、UI・ワールド・通信・実行タイミングは利用するアプリケーションが管理できます。
-
-[はじめる](docs/guide/getting-started.md) · [Addonを組み込む](docs/guide/addons.md) · [ホスト機能とログ](docs/guide/host-services.md) · [APIリファレンス](docs/guide/api-reference.md) · [実行例](examples/README.md)
-
-## Storm Lua Engine: Playground
-
-SDKの機能を試すCLI/Webを`app/`に実装しています。Storm MinのCLI/Webとは併存します。Vehicle、Addon、解析・最適化、描画単体、デバッガ、値・保存、ホスト拡張を実SDKで操作できます。ゲーム世界や仮物理は持ちません。[起動と操作](app/README.md)。公開・配備は別の手順です。
-
-## インストール
-
-TypeScript／JavaScript: `npm install @stormcat-works/storm-lua-engine@0.5.0`。新しいバージョンのJavaScript・型定義・WASMを一組で使用してください。
-
-実行用・描画専用WASM、型定義、フォントを同梱しています。利用するだけならRustやEmscriptenは不要です。[GitHub Releases](https://github.com/Stormcat-Works/storm-lua-engine/releases)ではnpm tarballと、そのまま配信できるPlaygroundも配布します。
-
-Rust: 必要なクレートを公開Gitタグで参照します。例えば`storm-lua-addon = { git = "https://github.com/Stormcat-Works/storm-lua-engine", tag = "v0.5.0" }`。詳しい設定は[導入ガイド](docs/guide/getting-started.md)を参照してください。
+[ドキュメント (docs.makkii.jp)](https://docs.makkii.jp/storm-lua-engine/index) · [Web Playground](https://www.makkii.jp/tools/stormworks/storm-lua-engine/) · [変更履歴](CHANGELOG.md) · [実行例](examples/README.md) · [GitHub Releases](https://github.com/Stormcat-Works/storm-lua-engine/releases)
 
 ## できること
 
-| 用途 | 提供するもの |
+| 分野 | 主な機能 |
 |---|---|
-| ビークルLuaの開発・検証 | `onTick`／`onDraw`、Composite I/O、プロパティ、描画命令 |
-| アドオンLuaの実行 | 独立したAddonモード、イベント、`g_savedata`、メニュープロパティ、`matrix.*`、ホストの`server.*` |
-| コンポーネントLuaの実行 | 独立したComponent Modモード、ライフサイクル、`component.*`／`parser.*`、ホスト提供ドメイン、`matrix.*`（Component集合） |
-| 画面表示・画像生成 | CPUラスタライザ、同梱ビットマップフォント、描画専用WASM |
-| IDE・テストハーネス | ブレークポイント、ステップ実行、変数・テーブル検査、watch、ログ配送 |
-| 自分のワールドとの接続 | `drawMap`の地図プロバイダー、同期サーバー関数、HTTP要求・返信キュー |
+| **Vehicle（マイコン Lua）** | `onTick` / `onDraw`、32ch Composite I/O、プロパティ、HTTP 要求・応答キュー、画面描画 |
+| **Addon（ミッション Lua）** | イベント配送、`g_savedata` 保存・復元、メニュープロパティ、`matrix.*`、ホスト提供の `server.*` |
+| **Component Mod Lua** | ライフサイクル駆動（`parse` / `tick` / `render` 等）、`component.*` / `parser.*`、ホスト提供ドメイン、`matrix.*` |
+| **画面ラスタライズ** | CPU ラスタライザ、同梱 4×5 ビットマップフォント、Lua VM なしで使える描画専用 WASM（`/raster`） |
+| **デバッガ** | ブレークポイント、ステップ実行、実行中の強制中断（`pausePoll`）、スタック・変数・テーブル検査、watch |
+| **解析・ビルド・最適化** | 構文解析、静的診断、`require` バンドル、文字数短縮（minify）、Source Map 生成（`/compiler`） |
 
-**描画仕様と採用済みの入出力は、このリポジトリが所有します。** 固定した746ケースのRGBAを直接描画とLua実行の両方から検証し、下流アプリの実装に逆依存しません。通常のビルド・実行にゲーム本体や外部フォントは不要です。[描画仕様](docs/specs/screen.md)
+## クイックスタート
 
-## 使うモードを選ぶ
+### TypeScript / JavaScript
 
-**ビークル:** `const vehicle = engine.createVehicle({ properties: { Gain: 2 } });`
+```bash
+npm install @stormcat-works/storm-lua-engine
+```
 
-`vehicle.load(source)`で読み込み、`vehicle.io.inputNumbers[0] = 3.5`、`vehicle.tick()`で実行します。画面は`vehicle.draw(96, 96)`の後に`vehicle.frame()`から取得します。
+実行用・描画用・コンパイラ用の WASM、型定義、フォントがすべて同梱されているため、利用時に Rust や Emscripten を入れる必要はありません。
 
-**アドオン:** `const addon = engine.createAddon({ newWorld: true, server: hostFunctions });`
+```js
+import { readFile } from "node:fs/promises";
+import { loadRuntime } from "@stormcat-works/storm-lua-engine";
 
-`addon.load(source)`、`addon.start()`、`addon.tick(1)`の順に駆動します。プレイヤーやビークルの状態は`hostFunctions`で接続し、イベントは`addon.dispatch(...)`で渡します。AddonにはComposite I/Oや`draw()`はありません。
+const engine = await loadRuntime({
+  wasmBinary: await readFile(
+    new URL("./node_modules/@stormcat-works/storm-lua-engine/dist/wasm/storm_lua_wasm.wasm", import.meta.url),
+  ),
+});
 
-**コンポーネント:** Rustの`storm-lua-component`クレート、またはTypeScript SDKの`engine.createComponent({ providers })`を使います。`load(source, lua_filename)`、`parse()`、`add_to_simulation()`（TSでは`addToSimulation()`）、`tick(game_ticks)`／`render()`、`remove_from_simulation()`（TSでは`removeFromSimulation()`）の順に駆動し、エラーステータスは`status()`で参照します。スロットや描画などのホスト依存機能は、プロバイダで提供したドメインの分だけ有効になります。契約は[Component Mod仕様](docs/specs/component.md)。
+const vm = engine.createVehicle({ properties: { Gain: 2 } });
+vm.load(`
+  function onTick()
+    output.setNumber(1, input.getNumber(1) * property.getNumber("Gain"))
+  end
+  function onDraw()
+    screen.setColor(255, 255, 255)
+    screen.drawText(2, 2, "OK")
+  end
+`);
 
-**描画だけ:** `/raster`の`loadRaster()`を使用します。Lua VMをロードせず、バイナリ命令バッチからRGBAを生成できます。
+vm.io.inputNumbers[0] = 3.5;
+vm.tick();
+console.log(vm.io.outputNumbers[0]); // 7
 
-これらは使い方の概要です。インストール、エラー処理、保存、破棄まで含む例は[Node利用例](examples/consumer/node.mjs)と[Rust利用例](conformance/examples/addon_host.rs)を参照してください。
+vm.draw(32, 32);
+const pixels = vm.frame().copy(); // 32 * 32 * 4 RGBA Uint8Array
+vm.dispose();
+```
 
-## ブラウザで試す
+Addon は `engine.createAddon({ server })`、Component Mod は `engine.createComponent({ providers })`、描画単体は `@stormcat-works/storm-lua-engine/raster`、コンパイラは `@stormcat-works/storm-lua-engine/compiler` から利用できます。詳しい使い方は [docs.makkii.jp](https://docs.makkii.jp/storm-lua-engine/index) と [examples/](examples/README.md) を参照してください。
 
-[Playground](app/README.md)は通常の公開SDK APIを使う公式の確認用アプリです。小さな独立例は[examples](examples/README.md)に残しています。
+### Rust
 
-## アプリケーションに主導権を残す
+必要なクレートを公開 Git タグで参照します（例：`storm-lua-microcontroller`、`storm-lua-addon`、`storm-lua-component`、`storm-screen-raster`）。
 
-エンジンはタイマー、Worker、Canvas、ネットワーク接続を自動的に作りません。地図を描くなら地図プロバイダーを、ゲームの状態を読むならサーバー関数をホストが渡します。未提供のサービスを空のプレイヤー一覧や架空の地形で成功扱いすることもありません。
+```toml
+[dependencies]
+storm-lua-microcontroller = { git = "https://github.com/Stormcat-Works/storm-lua-engine", tag = "v0.5.0" }
+```
 
-`print()`と`debug.log()`は`onLog`でコンソール・IDEパネル・ファイルなどへ接続できます。ログの元データはバイト列のまま保持し、表示時の文字コード変換もホストが選びます。
+具体的な組み込み例は [conformance/examples/addon_host.rs](conformance/examples/addon_host.rs) を参照してください。
 
-Rustでは必要なクレートだけを直接利用します。TypeScriptでは1つのnpmパッケージに実行用・描画専用のWASMと型定義を収録します。Compositeは`f32`、Lua内部は`f64`／`i64`を維持し、通常のビークルI/OにJSON変換を使いません。Addonの複合データやホストサービスには、型を失わない構造化転送を使用します。
+## 設計の特徴
 
-## 検証と現在の範囲
+- **ホスト主導の同期 API**: エンジン自体はタイマー・Worker・Canvas・ネットワーク通信を持ちません。`tick` / `draw` の実行タイミングやワールド状態、地図描画（`mapProvider`）、ログ出力（`onLog`）はすべてホスト側が管理します。
+- **実機互換と開発用拡張の分離**: `environment: 'game'`（実ゲーム仕様に準拠）と `'extended'`（`print`、`requireLoader`、独自ホスト関数を許可）を切り替えられます。
+- **自己完結した描画契約**: 746 ケースの RGBA 出力とビットマップフォントをこのリポジトリ内で検証しており、ゲーム本体や外部フォントなしで画素単位の描画を再現できます（[描画仕様](docs/specs/screen.md)）。
 
-Native、Node／WASM、Chromium・Firefox・WebKit、独立したnpmインストール環境で検証します。各OS・CPU・ブラウザの実測範囲は[検証記録](docs/verification/repository.md)に分けて記載しています。対応予定と検証済みを同一視しません。
+## 同梱しないもの
 
-ワールドの物理計算、地形データ、`server.*`の世界に対する実処理、HTTPクライアント、ゲームのセーブXMLそのものは同梱しません。未実装のAPIと追加検証は[TASKS.md](TASKS.md)を参照してください。
+ゲーム世界の物理演算、地形データ、`server.*` や Component ドメインのワールド側実処理、HTTP クライアント、ゲームのセーブ XML 本体は含みません。これらは必要に応じてホスト側から差し込む設計です。
 
-## 開発に参加する
+## リポジトリ構成
 
-ビルド・テスト・依存境界の確認先は[CONTRIBUTING.md](CONTRIBUTING.md)、内部設計の参照先は[Architecture](docs/design/architecture.md)です。利用するだけの場合、内部クレート構造を理解する必要はありません。
+| パス | 役割 |
+|---|---|
+| `crates/` | Rust コアクレート群（VM・Vehicle・Addon・Component・ラスタライザ・コンパイラ・WASM アダプタ） |
+| `packages/lua-engine/` | npm パッケージ `@stormcat-works/storm-lua-engine`（TypeScript SDK + 同梱 WASM） |
+| `app/` | 公開 SDK で動作する確認用 Web / CLI Playground（[起動と操作](app/README.md)） |
+| `docs/specs/` | コードと同期して管理する仕様・契約ドキュメント（[一覧](docs/README.md)） |
+| `examples/` | Node / CommonJS / ブラウザなどの独立した実行例（[一覧](examples/README.md)） |
 
-MIT License。描画参照元と依存ライブラリの権利表示は[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)にまとめています。StormworksおよびGeometaとは独立したコミュニティプロジェクトです。
+## 開発・ライセンス
 
-v0.3.0当時のregistry導入・本番配備の確認は[0.3.0公開記録](docs/verification/release-0.3.0.md)、Webは[Playground](https://www.makkii.jp/tools/stormworks/storm-lua-engine/)を参照してください。
+- ビルド・テスト手順: [CONTRIBUTING.md](CONTRIBUTING.md)
+- 内部アーキテクチャ: [docs/design/architecture.md](docs/design/architecture.md)
+- 検証記録・未実装項目: [docs/verification/repository.md](docs/verification/repository.md) / [TASKS.md](TASKS.md)
+
+MIT License。描画参照元や依存ライブラリの権利表示は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にまとめています。本プロジェクトは Stormworks および Geometa とは独立したコミュニティプロジェクトです。

@@ -17,8 +17,11 @@ export interface ScriptOptions {
   readonly bindings?: import('./environment.js').HostBindings;
   /** Explicit include-once development loader. Requires extended; independent of file access. */
   readonly requireLoader?: import('./source.js').RequireLoader;
-  readonly instructionBudget?: number;
+  /** コールバックごとの命令数上限。未指定または`null`で無制限（Rustの既定と同じ）。 */
+  readonly instructionBudget?: number | null;
   readonly memoryBytes?: number;
+  /** 1回の入口実行あたりの壁時計時間上限（ミリ秒）。未指定は実ゲームと同じ1001ms、`null`で無制限。 */
+  readonly timeLimitMs?: number | null;
   readonly devLogs?: boolean;
   /** 中断/失敗を含むLua復帰後のログ配送先。設定してもprintは有効化しません。 */
   readonly onLog?: LogHandler;

@@ -642,8 +642,15 @@ impl ScreenRaster {
                     continue;
                 }
                 let cur_len = idx - line_start;
-                if line_width + token.advance > w && cur_len >= 2 {
-                    if let Some(rel_space) = tokens[line_start..idx].iter().rposition(|t| t.space) {
+                // 実ゲーム（v1.15.23、v1.15.27の撮影）では、幅を超えるトークンが空白なら戻らずに
+                // その手前で切り、行に1トークンあれば幅が足りなくても折り返す（1行1文字）。
+                if line_width + token.advance > w && cur_len >= 1 {
+                    let back = if token.space {
+                        None
+                    } else {
+                        tokens[line_start..idx].iter().rposition(|t| t.space)
+                    };
+                    if let Some(rel_space) = back {
                         let split_at = line_start + rel_space + 1;
                         push_range(line_start, split_at);
                         line_start = split_at;

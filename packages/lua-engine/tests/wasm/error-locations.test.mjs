@@ -81,3 +81,30 @@ test('host argument errors have no detail, and a later error does not inherit an
     assert.equal(failure(()=>vm.draw(32,32)).detail.stage,'runtime');
   }finally{vm.dispose();}
 });
+
+test('timeLimitMs configures or disables the wall-clock timeout and reports stage timeout',()=>{
+  // 既定で命令数上限は無制限のため、instructionBudgetを指定しなくてもtimeLimitMsが効く。
+  const vm=engine.createVehicle({timeLimitMs:30});
+  try{
+    vm.load('function onTick()\n  while true do\n  end\nend','@slow.lua');
+    const error=failure(()=>vm.tick());
+    assert.equal(error.code,STATUS.lua);
+    assert.equal(error.detail.stage,'timeout');
+    assert.equal(error.detail.location.chunk,'@slow.lua');
+    assert.ok([2,3].includes(error.detail.location.line));
+  }finally{vm.dispose();}
+
+  const unlimited=engine.createVehicle({instructionBudget:500_000,timeLimitMs:null});
+  try{
+    unlimited.load('function onTick()\n  local s = 0\n  for i = 1, 10000 do s = s + i end\nend','@ok.lua');
+    assert.equal(unlimited.tick(),'completed');
+  }finally{unlimited.dispose();}
+
+  assert.throws(()=>engine.createVehicle({timeLimitMs:0}),RangeError);
+  assert.throws(()=>engine.createVehicle({timeLimitMs:-1}),RangeError);
+  assert.throws(()=>engine.createVehicle({timeLimitMs:1.5}),RangeError);
+  assert.throws(()=>engine.createVehicle({timeLimitMs:'100'}),TypeError);
+  assert.throws(()=>engine.createVehicle({instructionBudget:0}),RangeError);
+  assert.throws(()=>engine.createVehicle({instructionBudget:-1}),RangeError);
+  assert.throws(()=>engine.createVehicle({instructionBudget:'100'}),TypeError);
+});

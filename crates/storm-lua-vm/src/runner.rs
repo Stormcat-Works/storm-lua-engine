@@ -53,6 +53,8 @@ pub enum LuaErrorStage {
     Syntax,
     /// コンパイル済みコードの実行中。
     Runtime,
+    /// 実行時間の上限超過。実ゲームと同様にErrorKind::Luaとして扱います。
+    Timeout,
 }
 /// エラー時の呼び出し履歴の1フレーム。エラーを起こしたフレームが0です。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +97,17 @@ impl VmError {
             kind,
             message: message.into(),
             trace: None,
+        }
+    }
+    /// 実行時間上限の超過エラーを構築します。
+    pub(crate) fn timeout(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Lua,
+            message: message.into(),
+            trace: Some(Box::new(ErrorTrace {
+                stage: Some(LuaErrorStage::Timeout),
+                ..ErrorTrace::default()
+            })),
         }
     }
 }
@@ -176,10 +189,8 @@ pub(crate) fn attach_trace(
                 function_name: frame.name,
             })
             .collect();
-    let syntax = error
-        .trace
-        .as_ref()
-        .is_some_and(|trace| trace.stage == Some(LuaErrorStage::Syntax));
+    let preset_stage = error.trace.as_ref().and_then(|trace| trace.stage);
+    let syntax = preset_stage == Some(LuaErrorStage::Syntax);
     let location = if syntax {
         syntax_site
     } else {
@@ -193,8 +204,7 @@ pub(crate) fn attach_trace(
     };
     error.trace = Some(Box::new(ErrorTrace {
         stage: match error.kind {
-            ErrorKind::Lua if syntax => Some(LuaErrorStage::Syntax),
-            ErrorKind::Lua => Some(LuaErrorStage::Runtime),
+            ErrorKind::Lua => Some(preset_stage.unwrap_or(LuaErrorStage::Runtime)),
             _ => None,
         },
         location,
@@ -713,7 +723,7 @@ impl Vm {
                 control.deadline = None;
                 control.limit_line.take()
             };
-            let mut error = VmError::new(ErrorKind::Lua, self.limits.timeout_message(line));
+            let mut error = VmError::timeout(self.limits.timeout_message(line));
             attach_trace(&self.lua, thread, &mut error, None, line);
             return Err(error);
         }

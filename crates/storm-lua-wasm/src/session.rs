@@ -32,6 +32,7 @@ fn trace_detail(trace: &storm_lua_vm::runner::ErrorTrace) -> String {
         "stage": trace.stage.map(|stage| match stage {
             LuaErrorStage::Syntax => "syntax",
             LuaErrorStage::Runtime => "runtime",
+            LuaErrorStage::Timeout => "timeout",
         }),
         "location": trace.location.as_ref().map(|location| {
             serde_json::json!({"chunk": location.chunk, "line": location.line})
@@ -72,13 +73,8 @@ pub(crate) fn outcome(value: RunOutcome) -> Status {
     }
 }
 pub(crate) fn limits(instructions: u32, memory: u32) -> Result<ExecutionLimits, BridgeError> {
-    let instruction_budget =
-        std::num::NonZeroU64::new(u64::from(instructions)).ok_or_else(|| {
-            BridgeError::new(
-                Status::InvalidArgument,
-                "instruction budget must be nonzero",
-            )
-        })?;
+    // 0は無制限（RustのExecutionLimits::default()と同じ既定）を表す。
+    let instruction_budget = std::num::NonZeroU64::new(u64::from(instructions));
     let lua_memory_bytes = std::num::NonZeroUsize::new(memory as usize).ok_or_else(|| {
         BridgeError::new(Status::InvalidArgument, "memory budget must be nonzero")
     })?;
@@ -89,10 +85,42 @@ pub(crate) fn limits(instructions: u32, memory: u32) -> Result<ExecutionLimits, 
         ));
     }
     Ok(ExecutionLimits {
-        instruction_budget: Some(instruction_budget),
+        instruction_budget,
         lua_memory_bytes: Some(lua_memory_bytes),
         ..ExecutionLimits::default()
     })
+}
+pub(crate) fn limits_with_config(
+    instructions: u32,
+    memory: u32,
+    request: &serde_json::Value,
+) -> Result<ExecutionLimits, BridgeError> {
+    let mut base = limits(instructions, memory)?;
+    match request.get("timeLimitMs") {
+        None => {}
+        Some(serde_json::Value::Null) => {
+            base.time_limit = None;
+        }
+        Some(serde_json::Value::Number(value)) => {
+            let ms = value
+                .as_u64()
+                .filter(|ms| *ms >= 1 && *ms <= u64::from(u32::MAX))
+                .ok_or_else(|| {
+                    BridgeError::new(
+                        Status::InvalidArgument,
+                        "timeLimitMs must be a positive u32 integer or null",
+                    )
+                })?;
+            base.time_limit = Some(std::time::Duration::from_millis(ms));
+        }
+        Some(_) => {
+            return Err(BridgeError::new(
+                Status::InvalidArgument,
+                "timeLimitMs must be a positive u32 integer or null",
+            ));
+        }
+    }
+    Ok(base)
 }
 pub(crate) fn insert(vm: Script) -> Result<usize, BridgeError> {
     let io = if matches!(&vm, Script::Vehicle(_)) {

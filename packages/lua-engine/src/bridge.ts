@@ -9,7 +9,7 @@ export interface ErrorLocation { readonly chunk: string; readonly line: number }
 /** スクリプトの読み込み・実行で失敗したときの位置情報。チャンク名はメッセージと違い省略されません。 */
 export interface ErrorDetail {
   /** code が STATUS.lua のときの段階。それ以外の code では null。 */
-  readonly stage: 'syntax' | 'runtime' | null;
+  readonly stage: 'syntax' | 'runtime' | 'timeout' | null;
   /** エラーを送出した最も近いLuaフレーム、または構文エラーの行。取得できなければ null。 */
   readonly location: ErrorLocation | null;
   /** 最大256件の呼び出し履歴。構文エラーでは空。 */
@@ -22,7 +22,7 @@ export class EngineError extends Error {
 }
 function decodeErrorDetail(input: unknown): ErrorDetail {
   const value = object(input), stage = value['stage'], location = value['location'], stack = value['stack'];
-  if (!(stage === null || stage === 'syntax' || stage === 'runtime') || !Array.isArray(stack)) throw new TypeError('Invalid error detail');
+  if (!(stage === null || stage === 'syntax' || stage === 'runtime' || stage === 'timeout') || !Array.isArray(stack)) throw new TypeError('Invalid error detail');
   let decoded: ErrorLocation | null = null;
   if (location !== null) {
     const l = object(location), chunk = l['chunk'], line = l['line'];

@@ -129,7 +129,7 @@ pub(crate) fn create_vehicle(
     };
     let vm = storm_lua_microcontroller::Microcontroller::new(
         storm_lua_microcontroller::MicrocontrollerConfig {
-            limits: session::limits(instructions, memory)?,
+            limits: session::limits_with_config(instructions, memory, &request)?,
             properties,
             environment: environment(&request)?,
             bindings: bindings(&request, host_key)?,
@@ -216,7 +216,7 @@ pub(crate) fn create_addon(
     let property_bytes =
         serde_json::to_vec(&request["properties"]).map_err(|e| invalid(&e.to_string()))?;
     let config = AddonConfig {
-        limits: session::limits(instructions, memory)?,
+        limits: session::limits_with_config(instructions, memory, &request)?,
         is_world_create: request["newWorld"]
             .as_bool()
             .ok_or_else(|| invalid("newWorld must be Boolean"))?,
@@ -269,7 +269,7 @@ pub(crate) fn create_component(
             .collect::<Result<Vec<_>, _>>()?,
     };
     let config = ComponentConfig {
-        limits: session::limits(instructions, memory)?,
+        limits: session::limits_with_config(instructions, memory, &request)?,
         environment: environment(&request)?,
         bindings: bindings(&request, host_key)?,
         // ComponentConfig には require loader の入口が無いため、黙って

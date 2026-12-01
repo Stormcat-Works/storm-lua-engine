@@ -1,12 +1,17 @@
 # Changelog
 
-## 未公開
+## 0.5.1 — 2026-12-01
 
-### drawTextBox の折り返しを実ゲームへ戻す
+### 修正
 
-- 0.5.0のトークン単位の折返しで、ゲームと食い違っていた2点を直した。幅を超えるトークンが空白のときは、行の最後の空白まで戻らず、その空白の手前で切る。行に1トークンあれば、幅が足りなくても折り返す（幅5px未満の箱は1行1文字）。折り返す位置は、どちらも0.4.1の文字数単位の規則と同じになる。LFで終わる行の配置用の幅は0.5.0のままなので、LFを含む箱の中央揃えと右揃えは0.4.1と同じ画素にはならない。
-- 0.5.0で期待値を変えた画面契約のうち、この2点に当たる18件（`text-box-46`〜`text-box-63`）を0.4.1の期待値へ戻した。UTF-8のdecode、TAB、LFの扱いによる残りの15件は変えていない。
-- Stormworks v1.15.23の撮影から、drawTextBoxの3ページ（B7、D11、F9）を`ingame-B7-textbox`、`ingame-D11-textbox`、`ingame-F9-textbox`として追加した（746件）。期待値は撮影の点灯画素そのもので、同じ3ページをv1.15.27（Windows、RTX 4070Ti）で撮り直しても画素単位で同じだった。
+- `screen.drawTextBox` のトークン単位の折り返しで実ゲーム撮影と食い違っていた2点を修正（幅超過トークンが空白のときは手前で切る、行に1トークンあれば幅不足でも折り返す）。画面契約18件（`text-box-46`〜`text-box-63`）を0.4.1の期待値へ戻し、Stormworks v1.15.23 / v1.15.27 の撮影に基づく3件（`ingame-B7-textbox`、`ingame-D11-textbox`、`ingame-F9-textbox`）を追加して計746件とした。
+
+### 追加・変更
+
+- TypeScript SDK の `ScriptOptions`（`createVehicle` / `createAddon` / `createComponent`）に、壁時計の時間制限を変更・無効化できる `timeLimitMs?: number | null` を追加（未指定時は既定1001ms、`null` で無制限）。
+- 時間制限超過エラーを通常の実行時エラーと区別するため、Rust の `LuaErrorStage::Timeout` と TypeScript の `EngineError.detail.stage === 'timeout'` を追加（`code` は引き続き `STATUS.lua`）。
+- TypeScript SDK / WASM の既定の命令数上限を、Rust 側（`ExecutionLimits::default()`）と同じく無制限へ変更（`instructionBudget` 未指定または `null` で無制限）。
+- ルートの `README.md` を全体概要・クイックスタート・構成案内に刷新。
 
 ## 0.5.0 — 2026-11-27
 

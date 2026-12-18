@@ -185,6 +185,41 @@ pub fn scan_properties(source: &str) -> PropertyScanResult {
     let resolution = resolve(&ast, root);
     let analyzer = EffectAnalyzer::new(&ast, &resolution, root, true);
 
+    let mut direct_call_callees: std::collections::HashSet<NodeId> =
+        std::collections::HashSet::new();
+    walk(&ast, root, &mut |id| {
+        if let Node::Call(function, _, None) = ast.node(id) {
+            if matches!(ast.node(*function), Node::Name(_)) {
+                direct_call_callees.insert(*function);
+            }
+        }
+    });
+    let mut escaped_bids: std::collections::HashSet<BindingId> = std::collections::HashSet::new();
+    walk(&ast, root, &mut |id| {
+        if matches!(ast.node(id), Node::Name(_)) && !resolution.node_write[id as usize] {
+            if let Some(bid) = resolution.node_bid[id as usize] {
+                if !direct_call_callees.contains(&id) {
+                    escaped_bids.insert(bid);
+                }
+            }
+        }
+    });
+
+    let mut passthrough_param_bids: std::collections::HashSet<BindingId> =
+        std::collections::HashSet::new();
+    for bid in 1..resolution.bindings.len() as BindingId {
+        if escaped_bids.contains(&bid) {
+            continue;
+        }
+        if let Some(fn_node) = resolve_local_function(&ast, &resolution, bid) {
+            for &param_bid in &resolution.node_bids[fn_node as usize] {
+                if resolution.binding_write_counts[param_bid as usize] == 0 {
+                    passthrough_param_bids.insert(param_bid);
+                }
+            }
+        }
+    }
+
     let mut numbers: Vec<String> = Vec::new();
     let mut bools: Vec<String> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
@@ -202,7 +237,7 @@ pub fn scan_properties(source: &str) -> PropertyScanResult {
     };
 
     walk(&ast, root, &mut |id| {
-        let Node::Call(function, args, _) = ast.node(id) else {
+        let Node::Call(function, args, method) = ast.node(id) else {
             return;
         };
 
@@ -220,12 +255,10 @@ pub fn scan_properties(source: &str) -> PropertyScanResult {
                 // 未書き換えの仮引数は 1段 passthrough 解析（呼び出し側）に
                 // 譲る。ここで dynamic 計上すると呼び出し側の集計と二重に
                 // なる。書き換えられた仮引数はここで dynamic 計上する。
-                let is_unwritten_param = matches!(ast.node(arg), Node::Name(_))
-                    && resolution.node_bid[arg as usize].is_some_and(|bid| {
-                        resolution.binding(bid).kind == BindingKind::Param
-                            && resolution.binding_write_counts[bid as usize] == 0
-                    });
-                if !is_unwritten_param {
+                let is_passthrough_param = matches!(ast.node(arg), Node::Name(_))
+                    && resolution.node_bid[arg as usize]
+                        .is_some_and(|bid| passthrough_param_bids.contains(&bid));
+                if !is_passthrough_param {
                     dynamic_count += 1;
                 }
                 return;
@@ -233,6 +266,9 @@ pub fn scan_properties(source: &str) -> PropertyScanResult {
         }
 
         // 1段の関数引数passthrough: `f("Lit", ...)` で f がローカル関数。
+        if method.is_some() {
+            return;
+        }
         let Node::Name(_) = ast.node(*function) else {
             return;
         };
@@ -246,17 +282,28 @@ pub fn scan_properties(source: &str) -> PropertyScanResult {
         if params.is_empty() {
             return;
         }
+        let escaped = escaped_bids.contains(&fn_bid);
         for (idx, kind) in &params {
             let Some(&call_arg) = args.get(*idx) else {
-                dynamic_count += 1;
+                if !escaped {
+                    dynamic_count += 1;
+                }
                 continue;
             };
             match ast.node(call_arg) {
                 Node::Str(raw) => match decode_lua_string(raw) {
                     Some(key) => push(kind, key),
-                    None => dynamic_count += 1,
+                    None => {
+                        if !escaped {
+                            dynamic_count += 1;
+                        }
+                    }
                 },
-                _ => dynamic_count += 1,
+                _ => {
+                    if !escaped {
+                        dynamic_count += 1;
+                    }
+                }
             }
         }
     });

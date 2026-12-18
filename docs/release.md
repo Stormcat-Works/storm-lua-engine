@@ -1,6 +1,6 @@
 # リリース手順
 
-最新の公開版はv0.4.1（2026-11-04、GitHub Releaseとnpmで公開済み）。現在の公開状態は[STATUS](../STATUS.md)を参照してください。以下の共通手順と、後半の過去版の準備記録を分けて扱います。
+最新の公開版はv0.5.1（2026-12-01、GitHub Releaseとnpmで公開済み）。現在の公開状態は[STATUS](../STATUS.md)を参照してください。以下の共通手順と、後半の過去版の準備記録を分けて扱います。
 
 リリースは管理者の明示指示で行います。GitHub CIは検証を担当し、通常の開発pushからregistryへ公開しません。検査済みGitHub Releaseの公開後、[publish.yml](design/publication-workflow.md)がOIDCで同じtarballをnpmへ自動公開・再検証します。Cloudflare Workers BuildsはreleaseブランチへのpushだけでPlaygroundを更新します。RustクレートはGitタグ、JavaScript／TypeScript SDKはnpm、ビルド済み配布物はGitHub Releasesで提供します。
 
@@ -55,6 +55,12 @@ Addon Labの現在のソース・CI参照は撤去済みです。過去版Releas
 ## 過去版の準備条件と検証記録
 
 以下の対象版・候補ブランチ・未実施工程は、それぞれの準備時点の記録です。当時の検証条件や制限を保持し、現在の公開待ち項目として扱いません。公開の実施記録と、ローカル候補の検証は区別します。
+
+### v0.6.0の公開前準備
+
+v0.6.0は、v0.5.1に対する全面監査と反復敵対的レビューで検出した85件超の正確性・意味論・ビルド／最適化・WASM／TS SDK・Playground不具合を一括修正するリリース候補である。車両・Addon・Component環境カタログの実ゲームバイナリ整合、単一ファイル／複数モジュールでのフェーズ違反検査の厳格化、`ApiCompileOptions`入力検証の厳格化、Addon `MenuProperty::Slider`のIEEE 754 16桁hex bits拡張、`CompilerWorkerClient.buildComponent`追加を含むため、マイナー版として`0.6.0`へ引き上げる。
+
+ローカル候補はワークツリー`sle-v051-fixes`のブランチ`prep/v0.6.0`で検証している。本節の準備だけでは公開済みにしない。公開工程（最終コミット確定、3 OS/WASM CI、タグ・GitHub Release・npm・Playground・`docs.makkii.jp`同期）は管理者の明示承認後に実施する。
 
 ### v0.5.0の公開前準備
 

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::EffectAnalyzer;
-use storm_lua_analysis::resolver::{resolve, BindingId, Resolution};
+use storm_lua_analysis::resolver::{resolve, BindingId, BindingKind, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId};
 
 #[derive(Clone)]
@@ -68,6 +68,15 @@ fn functions(ast: &Ast, res: &Resolution) -> HashMap<BindingId, FunctionInfo> {
         .filter_map(|(bid, binding)| {
             let function = binding.function_node?;
             binding.decl_node?;
+            let writes = res.binding_write_counts.get(bid).copied().unwrap_or(0);
+            let immutable_func = match binding.kind {
+                BindingKind::Localfunc => writes == 0,
+                BindingKind::Global | BindingKind::Local => writes == 1,
+                _ => false,
+            };
+            if !immutable_func {
+                return None;
+            }
             let Node::Function(_, variadic, body) = ast.node(function) else {
                 return None;
             };
@@ -252,9 +261,25 @@ pub fn omit_equivalent_trailing_arguments(ast: &mut Ast, root: NodeId) -> PassRe
         for keep in first_possible_keep..arguments.len() {
             if can_omit(&source, &res, info, &arguments, keep, &mut missing_cache) {
                 omitted += arguments.len() - keep;
+                let mut kept = arguments[..keep].to_vec();
+                // If omitting a trailing argument promotes a previously non-final
+                // Call or Vararg into the final argument slot, wrap it in Paren
+                // so it stays adjusted to a single value.
+                if let Some(last_arg) = kept.last_mut() {
+                    if matches!(ast.node(*last_arg), Node::Call(..) | Node::Vararg) {
+                        let origin = ast.nodes.capture_origin(*last_arg);
+                        let wrapped = ast.push(Node::Paren(*last_arg));
+                        ast.nodes.finish_rewrite(
+                            wrapped,
+                            origin,
+                            "trailing-argument-omission-single-value",
+                        );
+                        *last_arg = wrapped;
+                    }
+                }
                 ast.nodes.rewrite(
                     node,
-                    Node::Call(function, arguments[..keep].to_vec(), method),
+                    Node::Call(function, kept, method),
                     "trailing-argument-omission",
                 );
                 break;

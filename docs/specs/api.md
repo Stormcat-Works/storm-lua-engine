@@ -6,21 +6,22 @@
 
 | Layer | Public surface |
 |---|---|
-| Rust spec | Composite/property/draw/map/HTTPの契約、binary command decoder、vehicle/addon別catalog、ABI constants |
+| Rust spec | Composite/property/draw/map/HTTPの契約、binary command decoder、vehicle/addon/component別catalog、ABI constants |
 | Rust raster | `ScreenRaster`、`ScreenSink`、同梱font、scalar描画、任意の`MapProvider` |
 | Rust VM | 制限付き実行、`call_with`、`LuaValue`／`HostFunction`、構造化logging、optional debugger |
 | Rust vehicle | `Microcontroller`のload/tick/draw/reset、signal/property、命令列、HTTP要求・返信 |
 | Rust addon | `Addon`のload/start/tick/dispatch/destroy、checkpoint/reload、menu property、server登録、matrix、HTTP |
-| TS main | `loadRuntime`、`fromEmscripten`、`LuaEngine`、`VehicleVm`、`AddonVm`、保存・値ヘルパー、モード別catalog |
+| Rust component | `Component`のload/parse/add_to_simulation/tick/render/remove_from_simulation、ドメイン別provider、matrix |
+| TS main | `loadRuntime`、`fromEmscripten`、`LuaEngine`、`VehicleVm`、`AddonVm`、`ComponentVm`、保存・値ヘルパー、モード別catalog |
 | TS specialized | `/raster`、`/raw`、`/commands`、`/debug`、`/canvas` |
 | Rust compiler | syntax、analysis、minify、buildの公開API。実行VMを初期化せずに利用できる |
 | TS compiler | `/compiler`、`/compiler-worker`。解析・最適化・プロジェクトビルドとWorker経由の操作 |
 
-`engine.createVehicle()`と`engine.createAddon()`は異なる型を返す。addonにはComposite I/Oと描画APIを公開しない。WASMの単一generational registryもmodeを検査し、別profileの関数を誤って呼べないようにする。曖昧なcreateVm/LuaVmの互換aliasは提供しない。
+`engine.createVehicle()`、`engine.createAddon()`、`engine.createComponent()`は異なる型を返す。addonやcomponentにはComposite I/Oと描画APIを公開しない。WASMの単一generational registryもmodeを検査し、別profileの関数を誤って呼べないようにする。曖昧なcreateVm/LuaVmの互換aliasは提供しない。
 
 ## Availability
 
-vehicleのAPI catalogは`VEHICLE_API_CATALOG`、addonは`ADDON_API_CATALOG`と`ADDON_EVENTS`。Rust specからTS/JSONへ生成する。標準ライブラリはVM側のallowlist、serverの追加関数はhostが提供した名前だけを登録する。
+vehicleのAPI catalogは`VEHICLE_API_CATALOG`、addonは`ADDON_API_CATALOG`と`ADDON_EVENTS`、componentは`COMPONENT_API_CATALOG`。Rust specからTS/JSONへ生成する。標準ライブラリはVM側のallowlist、serverの追加関数はhostが提供した名前だけを登録する。
 
 catalogのavailabilityはimplemented／host-extension／requires-providerを区別する。`drawMap`の記録は実装済みだが、そのreplayにはproviderが必要。providerが無い場合のUnsupportedは、地図画像を暗黙に生成することより優先する。effect説明はoptimizerの純粋性の証明ではない。
 

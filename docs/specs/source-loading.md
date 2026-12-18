@@ -57,7 +57,7 @@ Source inspection is limited to 2 MiB, 200,000 lexical tokens and bounded syntax
 
 ## Tagged metadata in project builds
 
-`ProjectCompileOptions.metadataTag` removes only a leading long comment whose first content line matches the tag. It preserves UTF-8 byte positions and newlines; Source Map sourcesContent contains the original input. Normal, LifeBoat and Addon builds share this operation. Without metadataTag the normal build avoids preprocessing and project cloning. Development-only sections are stripped by the LifeBoat/Addon linker only.
+`ProjectCompileOptions.metadataTag` removes only a leading long comment whose first content line matches the tag. It preserves UTF-8 byte positions and newlines; Source Map sourcesContent contains the original input. Normal, LifeBoat, Addon and Component builds share this operation. Without metadataTag the normal build avoids preprocessing and project cloning. Development-only sections are stripped by the LifeBoat/Addon/Component linker only.
 
 Metadata blanking records the original byte intervals and excludes them from the linker’s verbatim-copy ranges before diagnostics and either map format are projected. Standard Source Map anchors in these intervals are unmapped; requested detailed maps describe the generated whitespace as Synthetic without copied spans. Remaining code keeps its exact original byte/UTF-16 positions. Even a used module containing only removed metadata retains its original sourcesContent. Validation continues to reject mismatched exact-copy attribution.
 

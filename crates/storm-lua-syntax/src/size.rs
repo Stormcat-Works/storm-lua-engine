@@ -10,8 +10,8 @@ use crate::ast::{Ast, Node, NodeId, TableField};
 use crate::numeric::{qstr_bracket_key_shape, qstr_shape};
 use crate::parser::NameSite;
 use crate::print::{
-    bin_prec, block_items, plain_name_from_string_literal, render_num, trimmed_nil_rhs_len,
-    BlockItem, LocalMember,
+    bin_prec, block_items, is_int_one_step, plain_name_from_string_literal, render_num,
+    trimmed_nil_rhs_len, BlockItem, LocalMember,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -19,6 +19,7 @@ struct Seg {
     len: usize,
     first: Option<char>,
     last: Option<char>,
+    ends_with_num: bool,
 }
 
 impl Seg {
@@ -26,12 +27,13 @@ impl Seg {
         len: 0,
         first: None,
         last: None,
+        ends_with_num: false,
     };
 }
 
-/// needsSepSeg: 先頭・末尾 1 文字だけで区切り要否を判定（printer の needs_sep と同一規則）。
-fn needs_len_sep(a: Option<char>, b: Option<char>) -> bool {
-    let (Some(x), Some(y)) = (a, b) else {
+/// needsSepSeg: 先頭・末尾 1 文字と末尾数値フラグで区切り要否を判定（printer の needs_sep と同一規則）。
+fn needs_len_sep(a: Seg, b: Seg) -> bool {
+    let (Some(x), Some(y)) = (a.last, b.first) else {
         return false;
     };
     if (x.is_ascii_alphanumeric() || x == '_') && (y.is_ascii_alphanumeric() || y == '_') {
@@ -43,8 +45,17 @@ fn needs_len_sep(a: Option<char>, b: Option<char>) -> bool {
     if x == '.' && y == '.' {
         return true;
     }
-    // Match the printer's numeric-token boundary (for example `1 ..2`).
+    if x == '[' && (y == '[' || y == '=') {
+        return true;
+    }
+    // Match the printer's numeric-token boundary (for example `1 ..2`, `1. and`, `0xa ..`).
     if x.is_ascii_digit() && y == '.' {
+        return true;
+    }
+    if a.ends_with_num && x == '.' && (y.is_ascii_alphanumeric() || y == '_') {
+        return true;
+    }
+    if a.ends_with_num && x.is_ascii_hexdigit() && y == '.' {
         return true;
     }
     false
@@ -81,6 +92,20 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
             len,
             first: s.chars().next(),
             last: s.chars().next_back(),
+            ends_with_num: false,
+        }
+    }
+
+    fn seg_of_num(&self, s: &str) -> Seg {
+        let len = s.len();
+        if len == 0 {
+            return Seg::ZERO;
+        }
+        Seg {
+            len,
+            first: s.chars().next(),
+            last: s.chars().next_back(),
+            ends_with_num: true,
         }
     }
 
@@ -102,6 +127,7 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
             len,
             first: Some(first),
             last: Some(last),
+            ends_with_num: false,
         }
     }
 
@@ -112,13 +138,19 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
                 len,
                 first: Some(first),
                 last: Some(last),
+                ends_with_num: false,
             };
             if first == '[' {
                 return self.concat_segs(&[self.seg_of(" "), key]);
             }
             return key;
         }
-        self.expr_seg(id, 0)
+        let expr = self.expr_seg(id, 0);
+        if expr.first == Some('[') {
+            self.concat_segs(&[self.seg_of(" "), expr])
+        } else {
+            expr
+        }
     }
 
     fn cat_seg(&self, a: Seg, b: Seg) -> Seg {
@@ -128,11 +160,12 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
         if a.len == 0 {
             return b;
         }
-        let sep = usize::from(needs_len_sep(a.last, b.first));
+        let sep = usize::from(needs_len_sep(a, b));
         Seg {
             len: a.len + sep + b.len,
             first: a.first,
             last: b.last,
+            ends_with_num: b.ends_with_num,
         }
     }
 
@@ -140,6 +173,7 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
         let mut len = 0usize;
         let mut first = None;
         let mut last = None;
+        let mut ends_with_num = false;
         for p in parts {
             if p.len == 0 {
                 continue;
@@ -148,35 +182,41 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
                 first = p.first;
             }
             last = p.last;
+            ends_with_num = p.ends_with_num;
             len += p.len;
         }
-        Seg { len, first, last }
+        Seg {
+            len,
+            first,
+            last,
+            ends_with_num,
+        }
     }
 
     fn join_lex_segs(&self, parts: &[Seg]) -> Seg {
-        let mut len = 0usize;
-        let mut first = None;
-        let mut last = None;
-        for p in parts {
+        let mut out = Seg::ZERO;
+        for &p in parts {
             if p.len == 0 {
                 continue;
             }
-            if len > 0 && needs_len_sep(last, p.first) {
-                len += 1;
+            if out.len > 0 && needs_len_sep(out, p) {
+                out.len += 1;
             }
-            if first.is_none() {
-                first = p.first;
+            if out.first.is_none() {
+                out.first = p.first;
             }
-            last = p.last;
-            len += p.len;
+            out.last = p.last;
+            out.ends_with_num = p.ends_with_num;
+            out.len += p.len;
         }
-        Seg { len, first, last }
+        out
     }
 
     fn join_comma_segs(&self, parts: impl IntoIterator<Item = Seg>) -> Seg {
         let mut len = 0usize;
         let mut first = None;
         let mut last = None;
+        let mut ends_with_num = false;
         for (i, p) in parts.into_iter().enumerate() {
             if i > 0 {
                 len += 1;
@@ -185,9 +225,15 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
                 first = p.first;
             }
             last = p.last;
+            ends_with_num = p.ends_with_num;
             len += p.len;
         }
-        Seg { len, first, last }
+        Seg {
+            len,
+            first,
+            last,
+            ends_with_num,
+        }
     }
 
     fn block_seg(&self, id: NodeId) -> Seg {
@@ -202,6 +248,7 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
         let mut len = 0usize;
         let mut first = None;
         let mut last = None;
+        let mut ends_with_num = false;
         let mut previous: Option<Seg> = None;
         for item in &items {
             let p = match item {
@@ -210,7 +257,7 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
                 BlockItem::Merged(members) => self.merged_local_seg(members),
             };
             if let Some(prev) = previous {
-                let sep = p.first == Some('(') || needs_len_sep(prev.last, p.first);
+                let sep = p.first == Some('(') || needs_len_sep(prev, p);
                 if sep {
                     len += 1;
                 }
@@ -220,12 +267,18 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
             }
             if p.len > 0 {
                 last = p.last;
+                ends_with_num = p.ends_with_num;
                 len += p.len;
             }
             // Preserve the immediate predecessor even when its print is empty.
             previous = Some(p);
         }
-        Seg { len, first, last }
+        Seg {
+            len,
+            first,
+            last,
+            ends_with_num,
+        }
     }
 
     /// Size of a merged `local` run, mirroring `Printer::merged_local`:
@@ -320,7 +373,7 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
             Node::Name(sym) => self.name_seg(id, NameSite::Reference, *sym),
             Node::Num(v) => {
                 let text = render_num(v);
-                let segment = self.seg_of(&text);
+                let segment = self.seg_of_num(&text);
                 if (text.contains('/') && parent > 11) || (text.starts_with('-') && parent >= 14) {
                     self.concat_segs(&[self.seg_of("("), segment, self.seg_of(")")])
                 } else {
@@ -445,11 +498,15 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
             }
             Node::Bin(op, l, r) => {
                 let (lp, rp) = bin_prec(op);
-                let s = self.join_lex_segs(&[
-                    self.expr_seg(*l, lp),
-                    self.seg_of(op),
-                    self.expr_seg(*r, rp),
-                ]);
+                let mut l_s = self.expr_seg(*l, lp);
+                if matches!(op.as_str(), ".." | "^") {
+                    if let Node::Bin(child_op, ..) = self.ast.node(*l) {
+                        if child_op == op {
+                            l_s = self.concat_segs(&[self.seg_of("("), l_s, self.seg_of(")")]);
+                        }
+                    }
+                }
+                let s = self.join_lex_segs(&[l_s, self.seg_of(op), self.expr_seg(*r, rp)]);
                 if lp < parent {
                     self.concat_segs(&[self.seg_of("("), s, self.seg_of(")")])
                 } else {
@@ -509,15 +566,24 @@ impl<'a, 'n> SizeCtx<'a, 'n> {
                     out = self.cat_seg(out, self.block_seg(arm.body));
                 }
                 if let Some(e) = eb {
-                    out = self.cat_seg(out, self.seg_of("else"));
-                    out = self.cat_seg(out, self.block_seg(*e));
+                    let is_empty = matches!(
+                        self.ast.node(*e),
+                        Node::Block(statements) if statements.is_empty()
+                    );
+                    if !is_empty {
+                        out = self.cat_seg(out, self.seg_of("else"));
+                        out = self.cat_seg(out, self.block_seg(*e));
+                    }
                 }
                 self.cat_seg(out, self.seg_of("end"))
             }
             Node::Fornum(name, a, b, c, body) => {
-                let step = c.map_or(Seg::ZERO, |c| {
-                    self.concat_segs(&[self.seg_of(","), self.expr_seg(c, 0)])
-                });
+                let step = match c {
+                    Some(step) if !is_int_one_step(self.ast, *step) => {
+                        self.concat_segs(&[self.seg_of(","), self.expr_seg(*step, 0)])
+                    }
+                    _ => Seg::ZERO,
+                };
                 let header = self.concat_segs(&[
                     self.seg_of("for "),
                     self.name_seg(id, NameSite::Binding(0), *name),
@@ -791,6 +857,55 @@ mod tests {
             "local a=1 local b=2 return function() return a+b end",
         ] {
             assert_measure_matches_print(source);
+        }
+    }
+
+    #[test]
+    fn s07_measure_size_matches_printer_for_empty_else_step_one_and_left_nested_right_assoc() {
+        for src in [
+            "if x then y() else end",
+            "for i=1,10,1 do x=i end",
+            "for i=1,10,(1) do x=i end",
+            "for i=1,10,0x1 do x=i end",
+            "for i=1,10,1.0 do x=i end",
+        ] {
+            let (ast, root) = crate::parser::parse_source(src).unwrap();
+            let printed = crate::print::Printer::new(&ast, false).output(root);
+            assert_eq!(
+                measure_size(&ast, root),
+                printed.len(),
+                "mismatch for {src:?} -> {printed:?}"
+            );
+        }
+
+        // Bare left-nested `..` and `^` (without Paren wrapper)
+        for op in ["..", "^"] {
+            let mut ast = Ast::new();
+            let a = ast.name("a");
+            let b = ast.name("b");
+            let c = ast.name("c");
+            let inner = ast.bin(op, a, b);
+            let outer = ast.bin(op, inner, c);
+            let ret = ast.ret(vec![outer]);
+            let root = ast.block(vec![ret]);
+            let printed = crate::print::Printer::new(&ast, false).output(root);
+            assert_eq!(
+                measure_size(&ast, root),
+                printed.len(),
+                "mismatch for bare left-nested {op}: {printed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r1_measure_size_matches_printer_after_concat_numeric_boundary() {
+        for src in [
+            "return x .. 1. and 2",
+            "return x .. 0x1. and 2",
+            "return x .. 0x10000000000000a .. y",
+            "return x .. a .. y",
+        ] {
+            assert_measure_matches_print(src);
         }
     }
 }

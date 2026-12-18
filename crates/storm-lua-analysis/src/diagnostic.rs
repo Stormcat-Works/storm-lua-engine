@@ -185,6 +185,8 @@ pub mod codes {
     /// `onTick` に代入される関数リテラルの本体（ネストした内側関数を含む）以外での
     /// `output.<member>` 参照。
     pub const OUTPUT_OUTSIDE_ONTICK: &str = "output-outside-ontick";
+    /// `onDraw` コールバック以外での `screen.<member>` 呼び出し。
+    pub const SCREEN_OUTSIDE_ONDRAW: &str = "screen-outside-ondraw";
 }
 
 #[cfg(test)]

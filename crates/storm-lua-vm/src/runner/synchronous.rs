@@ -22,6 +22,7 @@ pub(super) struct Context {
     environment: Table,
     control: Arc<Mutex<HookControl>>,
     limits: ExecutionLimits,
+    syntax_site: Arc<Mutex<Option<crate::logging::LogLocation>>>,
     pub(super) failed: Arc<AtomicBool>,
     pub(super) addon_callbacks: AtomicBool,
     pub(super) active: AtomicUsize,
@@ -37,6 +38,7 @@ impl Context {
         environment: &Table,
         control: Arc<Mutex<HookControl>>,
         limits: ExecutionLimits,
+        syntax_site: Arc<Mutex<Option<crate::logging::LogLocation>>>,
         owner: Weak<()>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -46,6 +48,7 @@ impl Context {
             environment: environment.clone(),
             control,
             limits,
+            syntax_site,
             failed: Arc::new(AtomicBool::new(false)),
             addon_callbacks: AtomicBool::new(false),
             active: AtomicUsize::new(0),
@@ -81,6 +84,7 @@ impl Context {
                         "max execution time exceeded".into(),
                     ))
                 } else if state.exhausted {
+                    state.limit_line = Some(info.curr_line());
                     Err(mlua::Error::RuntimeError(
                         "instruction budget exceeded".into(),
                     ))
@@ -437,6 +441,9 @@ impl SynchronousCallbacks {
             }
         };
         let active_depth = context.active.load(Ordering::Relaxed);
+        if active_depth == 0 {
+            lock(&context.syntax_site).take();
+        }
         if active_depth == 0 && self.pass.is_none() {
             lock(&context.control).begin_entry(&context.limits);
         } else if lock(&context.control).exhausted {
@@ -478,13 +485,15 @@ impl SynchronousCallbacks {
             Err(error)
         } else if lock(&context.control).exhausted {
             let mut error = VmError::new(ErrorKind::Limit, "instruction budget exceeded");
-            attach_trace(&context.lua, &thread, &mut error, None, None);
+            let line = lock(&context.control).limit_line.take();
+            attach_trace(&context.lua, &thread, &mut error, None, line);
             Err(error)
         } else {
             match result {
                 Err(error) => {
                     let mut error = VmError::from(error);
-                    attach_trace(&context.lua, &thread, &mut error, None, None);
+                    let site = lock(&context.syntax_site).take();
+                    attach_trace(&context.lua, &thread, &mut error, site, None);
                     Err(error)
                 }
                 Ok(_) if thread.status() == ThreadStatus::Resumable => Err(VmError::new(
@@ -495,7 +504,11 @@ impl SynchronousCallbacks {
             }
         };
         if let Err(error) = &outcome {
-            if context.addon_callbacks.load(Ordering::Relaxed)
+            let is_timeout = error
+                .trace
+                .as_ref()
+                .is_some_and(|trace| trace.stage == Some(LuaErrorStage::Timeout));
+            if (is_timeout || context.addon_callbacks.load(Ordering::Relaxed))
                 && error.kind == ErrorKind::Lua
                 && !attempted_yield
             {

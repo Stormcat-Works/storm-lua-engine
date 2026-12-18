@@ -458,13 +458,28 @@ fn apply_candidate(
     Some((target, root))
 }
 
+fn has_metatable_or_env_access(ast: &Ast, root: NodeId) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |id| {
+        if let Node::Name(sym) = ast.node(id) {
+            if matches!(
+                ast.strings.get(*sym),
+                "setmetatable" | "debug" | "_ENV" | "_G"
+            ) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
 pub fn absorb_common_offsets_with_options(
     ast: &mut Ast,
     root: NodeId,
     aggressive: bool,
     max_rounds: usize,
 ) -> PassResult {
-    if !aggressive {
+    if !aggressive || has_metatable_or_env_access(ast, root) {
         return PassResult {
             root,
             saved: Some(0),
@@ -578,5 +593,20 @@ mod tests {
     fn aggressive_mode_is_required() {
         let source = "function onTick()b=1 t={b+.022,b+.022}b=0 end";
         assert_eq!(output(source, false), source);
+    }
+
+    #[test]
+    fn skips_when_metatable_or_env_access_present() {
+        for guard in [
+            "local mt=setmetatable",
+            "local d=debug",
+            "local e=_ENV",
+            "local g=_G",
+        ] {
+            let source = format!(
+                "{guard} function onTick()a=input.getNumber(1)b=input.getNumber(2)c=input.getNumber(3)t={{-a+b+.022+c,a+b+.022+c,-a-b-.022+c,a-b-.022+c}}b=0 output.setNumber(1,t[1])end"
+            );
+            assert_eq!(output(&source, true), source);
+        }
     }
 }

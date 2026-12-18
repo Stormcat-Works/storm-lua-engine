@@ -131,6 +131,7 @@ fn bug_t1_03_output_stores_preserves_earlier_wrong_phase_error_before_global_wri
     let built = storm_lua_build::minify(
         src,
         &storm_lua_build::ApiCompileOptions {
+            environment: storm_lua_spec::environment::EnvironmentProfile::Extended,
             source_map: Some(true),
             zero_cost_newlines: Some(true),
             ..Default::default()

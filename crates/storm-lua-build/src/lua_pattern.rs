@@ -18,7 +18,7 @@ fn class(c: u8, p: u8) -> bool {
         b'g' => c.is_ascii_graphic(),
         b'l' => c.is_ascii_lowercase(),
         b'p' => c.is_ascii_punctuation(),
-        b's' => c.is_ascii_whitespace(),
+        b's' => c.is_ascii_whitespace() || c == 0x0b,
         b'u' => c.is_ascii_uppercase(),
         b'w' => c.is_ascii_alphanumeric(),
         b'x' => c.is_ascii_hexdigit(),
@@ -141,6 +141,9 @@ impl Matcher<'_> {
                 continue;
             }
             if c == b'$' && p + 1 == self.pattern.len() {
+                if captures.iter().any(|c| c.end.is_none() && !c.position) {
+                    return Err("unclosed LB pattern capture".into());
+                }
                 return Ok((s == self.text.len()).then_some(s));
             }
             if c == b'%' {
@@ -321,5 +324,7 @@ mod tests {
         assert_eq!(count(b"aaa", "a*").ok(), Some(1));
         assert!(count(b"a", "[").is_err());
         assert!(count(b"a", "(a").is_err());
+        assert_eq!(count(b"\x0b", "%s").ok(), Some(1));
+        assert_eq!(count(b"a\x0bb", "%s").ok(), Some(1));
     }
 }

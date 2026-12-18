@@ -59,24 +59,16 @@ pub fn build_addon(project: &LuaProject, options: &AddonBuildOptions) -> ApiProj
         Ok(value) => value,
         Err(error) => return failure(vec![Diagnostic::error("syntax-error", error.to_string())]),
     };
-    let mut diagnostics = storm_lua_analysis::environment_checks::addon_diagnostics(
-        &ast,
-        root,
-        Some(&positions),
-        options.environment,
+    let diagnostics = crate::public_api::remap_diagnostics_to_modules(
+        storm_lua_analysis::environment_checks::addon_diagnostics(
+            &ast,
+            root,
+            Some(&positions),
+            options.environment,
+        ),
+        project,
+        &link,
     );
-    for diagnostic in &mut diagnostics {
-        if let Some(position) = diagnostic.range {
-            if let Some((module, line)) =
-                crate::link::lookup_source_line(&link.ranges, position.line)
-            {
-                diagnostic.module = Some(module.into());
-                diagnostic.range = Some(storm_lua_analysis::Range { line, ..position });
-            } else {
-                diagnostic.range = None;
-            }
-        }
-    }
     if diagnostics.iter().any(|d| d.severity == Severity::Error) {
         return failure(diagnostics);
     }

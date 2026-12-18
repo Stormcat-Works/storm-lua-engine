@@ -1,5 +1,5 @@
 /** Explicit artifact-bound VM, shared by CLI and browser Worker. */
-import type {LuaEngine,VehicleVm,StepMode,LogRecord,Properties} from '@stormcat-works/storm-lua-engine';
+import {EngineError,type ErrorDetail,type LuaEngine,type VehicleVm,type StepMode,type LogRecord,type Properties} from '@stormcat-works/storm-lua-engine';
 import {MapDocument,type Artifact,type ValidateMap} from './source-map.js';
 import {errorMessage,object,integer} from './wire.js';
 
@@ -8,6 +8,14 @@ export interface MappedResult {
  kind:'mapped-runtime';artifact:string;chunk:string;generation:number;outcome:string;error?:string;
  locations:RuntimeLocation[];stack:unknown[];logs:LogRecord[];io:{outputNumbers:number[];outputBooleans:boolean[]};
  frame?:{kind:'frame';width:number;height:number;format:string;pixels:Uint8Array};
+}
+function errorDetail(value:unknown):ErrorDetail|undefined{
+ if(value instanceof EngineError)return value.detail;
+ if(typeof value==='object'&&value!==null&&'detail' in value){
+  const detail=(value as {detail?:unknown}).detail;
+  if(typeof detail==='object'&&detail!==null)return detail as ErrorDetail;
+ }
+ return undefined;
 }
 export class MappedExecution {
  #vm:VehicleVm|undefined;#document:MapDocument|undefined;#chunk='';#generation=0;#logs:LogRecord[]=[];#outcome='unloaded';
@@ -53,15 +61,15 @@ export class MappedExecution {
   }
  }
  private perform(action:()=>string,draw=false):MappedResult{
-  let error:string|undefined;
-  try{this.#outcome=action();}catch(e){error=errorMessage(e);this.#outcome='error';}
-  const result=this.snapshot(this.#outcome,error);
+  let error:string|undefined,detail:ErrorDetail|undefined;
+  try{this.#outcome=action();}catch(e){error=errorMessage(e);detail=errorDetail(e);this.#outcome='error';}
+  const result=this.snapshot(this.#outcome,error,detail);
   if(draw&&this.#outcome==='completed'){
    const f=this.#vm!.frame();result.frame={kind:'frame',width:f.width,height:f.height,format:f.format,pixels:f.copy()};
   }
   return result;
  }
- private snapshot(outcome:string,error?:string):MappedResult {
+ private snapshot(outcome:string,error?:string,detail?:ErrorDetail):MappedResult {
   const vm=this.#vm!,doc=this.#document!;
   const stack=this.#outcome==='suspended'?vm.stack():[];
   const locations:RuntimeLocation[]=[];
@@ -71,9 +79,25 @@ export class MappedExecution {
   };
   for(const f of stack)if(f.line>0)add(f.source,f.line,'pause');
   if(error){
-   const name=this.#chunk.slice(1);const escaped=name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-   const match=new RegExp(`(?:^|[\\s\\"\\[])${escaped}:(\\d+):`).exec(error);
-   if(match)add(this.#chunk,Number(match[1]),'error');
+   let added=false;
+   if(detail?.location&&typeof detail.location.chunk==='string'&&typeof detail.location.line==='number'&&detail.location.line>0){
+    add(detail.location.chunk,detail.location.line,'error');
+    added=true;
+   }
+   if(!added&&Array.isArray(detail?.stack)){
+    for(const f of detail.stack){
+     if(f&&typeof f.source==='string'&&typeof f.line==='number'&&f.line>0){
+      add(f.source,f.line,'error');
+      added=true;
+      break;
+     }
+    }
+   }
+   if(!added){
+    const name=this.#chunk.slice(1);const escaped=name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    const match=new RegExp(`(?:^|[\\s\\"\\[])${escaped}:(\\d+):`).exec(error);
+    if(match)add(this.#chunk,Number(match[1]),'error');
+   }
   }
   for(const record of this.#logs)if(record.location)add(record.location.chunk,record.location.line,'log');
   return {kind:'mapped-runtime',artifact:doc.data.integrity,chunk:this.#chunk,generation:this.#generation,outcome,

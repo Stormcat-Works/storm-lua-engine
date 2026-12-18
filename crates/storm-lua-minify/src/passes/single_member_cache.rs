@@ -2596,14 +2596,53 @@ impl<'a> Transformer<'a> {
         }
     }
 
+    fn goto_crosses_index(&self, statements: &[NodeId], idx: usize, is_repeat_body: bool) -> bool {
+        let mut future_labels = HashSet::new();
+        for (j, stmt) in statements.iter().enumerate().skip(idx + 1) {
+            if let Node::Label(sym) = self.source.node(*stmt) {
+                let has_following_stmt = is_repeat_body
+                    || statements[j + 1..]
+                        .iter()
+                        .any(|later| !matches!(self.source.node(*later), Node::Label(_)));
+                if has_following_stmt {
+                    future_labels.insert(*sym);
+                }
+            }
+        }
+        if future_labels.is_empty() {
+            return false;
+        }
+        let mut crosses = false;
+        for stmt in &statements[..idx] {
+            if crosses {
+                break;
+            }
+            ast_utils::walk(self.source, *stmt, &mut |node| {
+                if !crosses {
+                    if let Node::Goto(sym) = self.source.node(node) {
+                        if future_labels.contains(sym) {
+                            crosses = true;
+                        }
+                    }
+                }
+            });
+        }
+        crosses
+    }
+
     fn transform_block(&mut self, block: NodeId) {
+        self.transform_block_inner(block, false);
+    }
+
+    fn transform_block_inner(&mut self, block: NodeId, is_repeat_body: bool) {
         let Node::Block(statements) = self.source.node(block).clone() else {
             return;
         };
         self.block_stack.push(block);
         let mut rewritten = Vec::with_capacity(statements.len());
-        for statement in &statements {
-            rewritten.append(&mut self.transform_statement(*statement));
+        for (idx, statement) in statements.iter().enumerate() {
+            let allow_hoist = !self.goto_crosses_index(&statements, idx, is_repeat_body);
+            rewritten.append(&mut self.transform_statement(*statement, allow_hoist));
         }
         self.block_stack.pop();
         if rewritten != statements {
@@ -2613,7 +2652,7 @@ impl<'a> Transformer<'a> {
         }
     }
 
-    fn transform_statement(&mut self, statement: NodeId) -> Vec<NodeId> {
+    fn transform_statement(&mut self, statement: NodeId, allow_hoist: bool) -> Vec<NodeId> {
         match self.source.node(statement).clone() {
             Node::Block(_) => {
                 self.transform_block(statement);
@@ -2623,8 +2662,12 @@ impl<'a> Transformer<'a> {
                 self.transform_block(body);
                 vec![statement]
             }
-            Node::While(condition, body) => self.transform_loop(statement, &[condition], body),
-            Node::Repeat(body, condition) => self.transform_loop(statement, &[condition], body),
+            Node::While(condition, body) => {
+                self.transform_loop(statement, &[condition], body, allow_hoist)
+            }
+            Node::Repeat(body, condition) => {
+                self.transform_loop(statement, &[condition], body, allow_hoist)
+            }
             Node::If(arms, otherwise) => {
                 for arm in arms {
                     self.transform_expr(arm.cond);
@@ -2640,9 +2683,11 @@ impl<'a> Transformer<'a> {
                 if let Some(step) = step {
                     headers.push(step);
                 }
-                self.transform_loop(statement, &headers, body)
+                self.transform_loop(statement, &headers, body, allow_hoist)
             }
-            Node::Forin(_, expressions, body) => self.transform_loop(statement, &expressions, body),
+            Node::Forin(_, expressions, body) => {
+                self.transform_loop(statement, &expressions, body, allow_hoist)
+            }
             Node::Funcstat(target, function) => {
                 self.transform_expr(target);
                 if let Node::Function(params, _, body) = self.source.node(function).clone() {
@@ -2696,13 +2741,16 @@ impl<'a> Transformer<'a> {
         statement: NodeId,
         headers: &[NodeId],
         body: NodeId,
+        allow_hoist: bool,
     ) -> Vec<NodeId> {
         // Top-down claiming: analyze this loop before transforming its
         // body, so it claims member calls in its whole subtree
         // (including nested loops) before any inner loop can claim them.
         // When this loop is disqualified, nothing is claimed and the
         // body transform below still lets inner loops cache on their own.
-        let groups = {
+        let groups = if !allow_hoist {
+            None
+        } else {
             let loop_block = self.block_stack.last().copied().unwrap_or(self.root);
             let fn_body = self.fn_stack.last().copied().unwrap_or(self.root);
             let loop_ctx = LoopCtx {
@@ -2797,7 +2845,10 @@ impl<'a> Transformer<'a> {
         for header in headers {
             self.transform_expr(*header);
         }
-        self.transform_block(body);
+        self.transform_block_inner(
+            body,
+            matches!(self.source.node(statement), Node::Repeat(..)),
+        );
         caches.push(statement);
         caches
     }
@@ -3982,6 +4033,14 @@ mod tests {
         // is still a barrier under the chase-aware argument rule.
         let (_, cached) = run_post_alias(
             "function onTick() S = screen local H = S while true do math.floor(H) screen.drawRectF(1,2,3,4) if true then break end end end",
+        );
+        assert_eq!(cached, 0);
+    }
+
+    #[test]
+    fn skips_cache_when_goto_crosses_to_trailing_label_in_repeat_body() {
+        let (_, cached) = run_post_alias(
+            "function onDraw() repeat if flag then goto done end for i=1,10 do screen.drawRectF(i,1,2,3) end ::done:: until true end",
         );
         assert_eq!(cached, 0);
     }

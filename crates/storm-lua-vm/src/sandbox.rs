@@ -96,8 +96,28 @@ pub(crate) fn install_random(lua: &Lua, math: &Table, seed: Arc<AtomicU64>) -> m
     let state = Arc::clone(&seed);
     math.raw_set(
         "randomseed",
-        lua.create_function(move |_, value: i64| {
-            state.store(value as u64, Ordering::Relaxed);
+        lua.create_function(move |lua, args: Variadic<Value>| {
+            let value = args.first().cloned().unwrap_or(Value::Nil);
+            let seed_bits = match &value {
+                Value::Integer(i) => *i as u64,
+                _ => {
+                    let Some(number) = lua.coerce_number(value.clone())? else {
+                        let type_name = match value {
+                            Value::LightUserData(_) => "userdata",
+                            other => other.type_name(),
+                        };
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "bad argument #1 to 'randomseed' (number expected, got {type_name})"
+                        )));
+                    };
+                    if (-9223372036854775808.0..9223372036854775808.0).contains(&number) {
+                        (number as i64) as u64
+                    } else {
+                        i64::MIN as u64
+                    }
+                }
+            };
+            state.store(seed_bits, Ordering::Relaxed);
             Ok(())
         })?,
     )?;
@@ -292,5 +312,33 @@ mod tests {
         let random: mlua::Function = math.get("random").unwrap();
         let actual: i64 = random.call(10).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn deterministic_randomseed_accepts_nonfinite_and_large_floats() {
+        let (_lua, math) = sandbox_math(storm_lua_spec::environment::EnvironmentProfile::Extended);
+        let seed_fn: mlua::Function = math.get("randomseed").unwrap();
+        let rand_fn: mlua::Function = math.get("random").unwrap();
+
+        seed_fn.call::<()>(f64::NAN).unwrap();
+        let a: f64 = rand_fn.call(()).unwrap();
+        seed_fn.call::<()>(f64::INFINITY).unwrap();
+        let b: f64 = rand_fn.call(()).unwrap();
+        seed_fn.call::<()>(f64::NEG_INFINITY).unwrap();
+        let c: f64 = rand_fn.call(()).unwrap();
+        seed_fn.call::<()>(1e20_f64).unwrap();
+        let d: f64 = rand_fn.call(()).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert_eq!(c, d);
+
+        seed_fn.call::<()>("42").unwrap();
+        let s1: f64 = rand_fn.call(()).unwrap();
+        seed_fn.call::<()>(42_i64).unwrap();
+        let s2: f64 = rand_fn.call(()).unwrap();
+        assert_eq!(s1, s2);
+
+        let err = seed_fn.call::<()>("not-a-number").unwrap_err().to_string();
+        assert!(err.contains("number expected"), "{err}");
     }
 }

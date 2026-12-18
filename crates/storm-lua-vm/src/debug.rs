@@ -316,7 +316,7 @@ impl Vm {
         self.debugger.invalidate()?;
         let function = self
             .lua
-            .load(format!("return ({expression})"))
+            .load(format!("return ({expression}\n)"))
             .set_name("=watch")
             .set_mode(ChunkMode::Text)
             .set_environment(scope)

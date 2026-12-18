@@ -246,7 +246,18 @@ fn clean_block(
                     let target_id = targets[index];
                     let expression = expressions[index];
                     let target_bid = res.node_bid.get(target_id as usize).copied().flatten();
-                    let self_assignment = matches!(source.node(expression), Node::Name(_))
+                    let repeated_target = target_bid.is_some_and(|bid| {
+                        targets
+                            .iter()
+                            .enumerate()
+                            .any(|(other_index, other_target)| {
+                                other_index != index
+                                    && res.node_bid.get(*other_target as usize).copied().flatten()
+                                        == Some(bid)
+                            })
+                    });
+                    let self_assignment = !repeated_target
+                        && matches!(source.node(expression), Node::Name(_))
                         && target_bid.is_some()
                         && res.node_bid.get(expression as usize).copied().flatten() == target_bid
                         // Parallel RHS expressions are all evaluated before
@@ -255,7 +266,8 @@ fn clean_block(
                         // expose g's value instead of the saved old x.
                         && !rhs_effects.iter().enumerate().any(|(rhs_index, effect)| {
                             rhs_index != index
-                                && target_bid.is_some_and(|bid| effect.writes.contains(&bid))
+                                && (effect.calls
+                                    || target_bid.is_some_and(|bid| effect.writes.contains(&bid)))
                         });
                     let dead = target_bid.is_some_and(|bid| !live.contains(bid))
                         && droppable(source, analyzer, expression, aggressive);
@@ -689,5 +701,12 @@ mod tests {
         extended.extend([3u32, 4, 5]);
         assert!(extended.contains(3) && extended.contains(4) && extended.contains(5));
         assert!(!extended.contains(2));
+    }
+
+    #[test]
+    fn keeps_parallel_self_assign_when_other_rhs_has_unknown_call() {
+        let source = "local x, y = 1, 2 local function run(g) x, y = x, g() return x, y end";
+        let out = output(source);
+        assert!(out.contains("x,y=x,g()"), "{out}");
     }
 }

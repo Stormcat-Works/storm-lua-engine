@@ -902,20 +902,43 @@ fn collect_single_use_replacements(
             // the candidate -- and never ran when the candidate threw --
             // would otherwise run first and surface its own error or
             // effects instead (candidate AB, w9 cycle 68).
-            if effect.may_throw && expressions.len() > 1 {
+            if expressions.len() > 1 {
                 let mut sibling_scratch = storm_lua_analysis::effects::empty_effects();
-                let siblings_quiet = expressions.iter().enumerate().all(|(other, sibling)| {
-                    if other == index {
-                        return true;
+                if effect.may_throw {
+                    let siblings_quiet = expressions.iter().enumerate().all(|(other, sibling)| {
+                        if other == index {
+                            return true;
+                        }
+                        effects.effects_for_expr_into(*sibling, &mut sibling_scratch);
+                        !sibling_scratch.may_throw
+                            && !sibling_scratch.calls
+                            && !sibling_scratch.ordered
+                            && sibling_scratch.writes.is_empty()
+                    });
+                    if !siblings_quiet {
+                        continue;
                     }
-                    effects.effects_for_expr_into(*sibling, &mut sibling_scratch);
-                    !sibling_scratch.may_throw
-                        && !sibling_scratch.calls
-                        && !sibling_scratch.ordered
-                        && sibling_scratch.writes.is_empty()
-                });
-                if !siblings_quiet {
-                    continue;
+                } else if !effect.reads.is_empty() {
+                    // Sinking `expressions[index]` moves its evaluation past all
+                    // later sibling initializers (`other > index`). Reject if any
+                    // later sibling can call, have ordered effects, or write a
+                    // binding read by this initializer.
+                    let later_sibling_interferes = expressions
+                        .iter()
+                        .enumerate()
+                        .skip(index + 1)
+                        .any(|(_, sibling)| {
+                            effects.effects_for_expr_into(*sibling, &mut sibling_scratch);
+                            sibling_scratch.calls
+                                || sibling_scratch.ordered
+                                || sibling_scratch
+                                    .writes
+                                    .iter()
+                                    .any(|written| effect.reads.contains(written))
+                        });
+                    if later_sibling_interferes {
+                        continue;
+                    }
                 }
             }
             // Literal values and a proven builtin reference do not sample

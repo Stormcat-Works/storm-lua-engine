@@ -2,9 +2,18 @@
 
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::{ast_same, EffectAnalyzer};
-use storm_lua_analysis::resolver::{resolve, Resolution};
+use storm_lua_analysis::resolver::{resolve, BindingKind, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId};
 use storm_lua_syntax::size::{measure_size, measure_stmt};
+
+/// Whether user-defined metamethods could exist in this chunk, meaning unary
+/// or binary operators (`+`, `-`, `#`, `~`, `..`, etc.) may return `false`/`nil`.
+fn may_have_metamethods(ast: &Ast) -> bool {
+    ast.strings.contains("setmetatable")
+        || ast.strings.contains("debug")
+        || ast.strings.contains("_ENV")
+        || ast.strings.contains("_G")
+}
 
 fn definitely_truthy(ast: &Ast, expression: NodeId, analyzer: &EffectAnalyzer<'_>) -> bool {
     let value = match ast.node(expression) {
@@ -14,20 +23,31 @@ fn definitely_truthy(ast: &Ast, expression: NodeId, analyzer: &EffectAnalyzer<'_
     match ast.node(value) {
         Node::Num(_) | Node::Str(_) | Node::Table(_) | Node::Function(..) => true,
         Node::Bool(value) => *value,
-        Node::Un(op, _) => matches!(op.as_str(), "-" | "#" | "~"),
-        Node::Bin(op, _, _) => matches!(
-            op.as_str(),
-            "+" | "-" | "*" | "/" | "//" | "%" | "^" | "&" | "|" | "~" | "<<" | ">>" | ".."
-        ),
+        Node::Un(op, _) => !may_have_metamethods(ast) && matches!(op.as_str(), "-" | "#" | "~"),
+        Node::Bin(op, _, _) => {
+            !may_have_metamethods(ast)
+                && matches!(
+                    op.as_str(),
+                    "+" | "-" | "*" | "/" | "//" | "%" | "^" | "&" | "|" | "~" | "<<" | ">>" | ".."
+                )
+        }
         Node::Call(function, args, _) => {
             match analyzer.resolve_builtin_reference(*function).as_deref() {
                 // v0.5.0 (`E1`): wrong argument count returns 0 values (`nil`), which is falsy.
                 Some("input.getNumber" | "property.getNumber") => {
                     args.len() == 1 && !matches!(ast.node(args[0]), Node::Call(..) | Node::Vararg)
                 }
+                // In Lua 5.3, 1-arg `math.min(x)` / `math.max(x)` returns `x`
+                // unchanged (e.g. `math.min(false) == false`); 2-arg calls whose
+                // second arg is a Call/Vararg may expand to 0 values (leaving 1 arg).
+                Some("math.max" | "math.min") => {
+                    args.len() >= 3
+                        || (args.len() == 2
+                            && !matches!(ast.node(args[1]), Node::Call(..) | Node::Vararg))
+                }
                 Some(
-                    "math.abs" | "math.max" | "math.min" | "math.floor" | "math.sin" | "math.cos"
-                    | "math.tan" | "math.atan" | "math.sqrt" | "string.format",
+                    "math.abs" | "math.floor" | "math.sin" | "math.cos" | "math.tan" | "math.atan"
+                    | "math.sqrt" | "string.format",
                 ) => true,
                 _ => false,
             }
@@ -104,16 +124,125 @@ fn extract_branches(ast: &Ast, statement: NodeId) -> Option<ConditionalBranches>
     })
 }
 
+/// Whether `decl_node` is an unconditional top-level statement in `root` that
+/// executes before `statement` (or `statement` lives inside a top-level function
+/// definition and `decl_node` is an unconditional top-level statement).
+fn has_dynamic_env_access(ast: &Ast, root: NodeId) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |n| {
+        if let Node::Name(sym) = ast.node(n) {
+            if matches!(ast.strings.get(*sym), "_G" | "_ENV") {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
+fn has_call_or_return_outside_fn(ast: &Ast, node: NodeId) -> bool {
+    match ast.node(node) {
+        Node::Function(..) => return false,
+        Node::Call(..) | Node::Callstat(_) | Node::Return(_) => return true,
+        _ => {}
+    }
+    let mut found = false;
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
+        if !found && has_call_or_return_outside_fn(ast, child) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn unconditionally_defined_global(
+    ast: &Ast,
+    root: NodeId,
+    decl_node: NodeId,
+    statement: NodeId,
+) -> bool {
+    if has_dynamic_env_access(ast, root) {
+        return false;
+    }
+    let Node::Block(top_stmts) = ast.node(root) else {
+        return false;
+    };
+    let Some(decl_idx) = top_stmts.iter().position(|&s| s == decl_node) else {
+        // Declared inside a conditional/loop/nested function — may be nil at runtime.
+        return false;
+    };
+    // A goto before `decl_idx` could jump past `decl_node`.
+    for &s in &top_stmts[..decl_idx] {
+        let mut has_goto = false;
+        storm_lua_syntax::ast_utils::walk(ast, s, &mut |n| {
+            if matches!(ast.node(n), Node::Goto(_)) {
+                has_goto = true;
+            }
+        });
+        if has_goto {
+            return false;
+        }
+    }
+    // Find which top-level statement contains `statement`.
+    let enclosing_idx = top_stmts.iter().position(|&s| {
+        if s == statement {
+            return true;
+        }
+        let mut found = false;
+        storm_lua_syntax::ast_utils::walk(ast, s, &mut |n| {
+            if n == statement {
+                found = true;
+            }
+        });
+        found
+    });
+    match enclosing_idx {
+        Some(idx) if idx > decl_idx => true,
+        Some(idx) if idx < decl_idx => {
+            matches!(
+                ast.node(top_stmts[idx]),
+                Node::Funcstat(..) | Node::Localfunc(..)
+            ) && !top_stmts[..decl_idx]
+                .iter()
+                .any(|&s| has_call_or_return_outside_fn(ast, s))
+        }
+        Some(idx) => matches!(
+            ast.node(top_stmts[idx]),
+            Node::Funcstat(..) | Node::Localfunc(..)
+        ),
+        None => false,
+    }
+}
+
 fn known_callable(
     ast: &Ast,
     res: &Resolution,
     analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
     function: NodeId,
+    statement: NodeId,
 ) -> bool {
     if matches!(ast.node(function), Node::Name(_)) {
         if let Some(bid) = res.node_bid.get(function as usize).copied().flatten() {
-            if res.binding(bid).function_node.is_some() {
-                return true;
+            let binding = res.binding(bid);
+            if binding.function_node.is_some() {
+                let writes = res
+                    .binding_write_counts
+                    .get(bid as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let immutable_func = match binding.kind {
+                    BindingKind::Localfunc => writes == 0,
+                    BindingKind::Global => {
+                        writes == 1
+                            && binding.decl_node.is_some_and(|decl| {
+                                unconditionally_defined_global(ast, root, decl, statement)
+                            })
+                    }
+                    _ => false,
+                };
+                if immutable_func {
+                    return true;
+                }
             }
         }
     }
@@ -160,6 +289,15 @@ fn lower_same_function_different_args(
         return None;
     }
     let index = differing[0];
+    // Lowering `if c then f(1) else f(p()) end` into `f(c and 1 or p())`
+    // wraps the final argument inside `and`/`or`, truncating multi-value
+    // `Call`/`Vararg` results to a single value.
+    if index + 1 == yes_args.len()
+        && (matches!(ast.node(yes_args[index]), Node::Call(..) | Node::Vararg)
+            || matches!(ast.node(no_args[index]), Node::Call(..) | Node::Vararg))
+    {
+        return None;
+    }
     // In the original form the condition is evaluated before *any* call
     // argument.  In the lowered form it is embedded in an argument, so an
     // earlier argument must not be able to invalidate a value read by the
@@ -189,6 +327,7 @@ fn call_candidate(
     ast: &mut Ast,
     res: &Resolution,
     analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
     statement: NodeId,
 ) -> Option<NodeId> {
     let branches = extract_branches(ast, statement)?;
@@ -212,8 +351,8 @@ fn call_candidate(
     if yes_method.is_some()
         || no_method.is_some()
         || yes_args.len() != no_args.len()
-        || !known_callable(ast, res, analyzer, yes_function)
-        || !known_callable(ast, res, analyzer, no_function)
+        || !known_callable(ast, res, analyzer, root, yes_function, statement)
+        || !known_callable(ast, res, analyzer, root, no_function, statement)
     {
         return None;
     }
@@ -403,11 +542,14 @@ fn definitely_truthy_return(ast: &Ast, expression: NodeId) -> bool {
     match ast.node(value) {
         Node::Num(_) | Node::Str(_) | Node::Table(_) | Node::Function(..) => true,
         Node::Bool(value) => *value,
-        Node::Un(op, _) => matches!(op.as_str(), "-" | "#" | "~"),
-        Node::Bin(op, _, _) => matches!(
-            op.as_str(),
-            "+" | "-" | "*" | "/" | "//" | "%" | "^" | "&" | "|" | "~" | "<<" | ">>" | ".."
-        ),
+        Node::Un(op, _) => !may_have_metamethods(ast) && matches!(op.as_str(), "-" | "#" | "~"),
+        Node::Bin(op, _, _) => {
+            !may_have_metamethods(ast)
+                && matches!(
+                    op.as_str(),
+                    "+" | "-" | "*" | "/" | "//" | "%" | "^" | "&" | "|" | "~" | "<<" | ">>" | ".."
+                )
+        }
         // Calls are intentionally not inferred here. Besides avoiding a fresh
         // resolver/effect-analysis traversal for this size pass, direct calls
         // in return position can carry multiple values and are rejected by
@@ -730,28 +872,33 @@ fn transform_block(
         let previous = *lowered;
         let statement = transform_node(ast, res, analyzer, statement, pass, lowered);
         let start = ast.nodes.len();
-        let candidate =
-            if *lowered != previous && candidate_shape_possible(ast, statement, &pass.kind) {
-                // Descendant lowering may add expressions referenced by this statement.
-                // The original analyzer owns an older arena and cannot inspect them.
-                let source = ast.clone();
-                let current_resolution = resolve(&source, pass.root);
-                let current_analyzer =
-                    EffectAnalyzer::new(&source, &current_resolution, pass.root, true);
-                match pass.kind {
-                    ConditionalKind::Calls => {
-                        call_candidate(ast, &current_resolution, &current_analyzer, statement)
-                    }
-                    ConditionalKind::Assignments => {
-                        assignment_candidate(ast, &current_analyzer, statement)
-                    }
+        let candidate = if *lowered != previous
+            && candidate_shape_possible(ast, statement, &pass.kind)
+        {
+            // Descendant lowering may add expressions referenced by this statement.
+            // The original analyzer owns an older arena and cannot inspect them.
+            let source = ast.clone();
+            let current_resolution = resolve(&source, pass.root);
+            let current_analyzer =
+                EffectAnalyzer::new(&source, &current_resolution, pass.root, true);
+            match pass.kind {
+                ConditionalKind::Calls => call_candidate(
+                    ast,
+                    &current_resolution,
+                    &current_analyzer,
+                    pass.root,
+                    statement,
+                ),
+                ConditionalKind::Assignments => {
+                    assignment_candidate(ast, &current_analyzer, statement)
                 }
-            } else {
-                match pass.kind {
-                    ConditionalKind::Calls => call_candidate(ast, res, analyzer, statement),
-                    ConditionalKind::Assignments => assignment_candidate(ast, analyzer, statement),
-                }
-            };
+            }
+        } else {
+            match pass.kind {
+                ConditionalKind::Calls => call_candidate(ast, res, analyzer, pass.root, statement),
+                ConditionalKind::Assignments => assignment_candidate(ast, analyzer, statement),
+            }
+        };
         let transformation = match pass.kind {
             ConditionalKind::Calls => "conditional-call-lowering",
             ConditionalKind::Assignments => "conditional-assignment-lowering",
@@ -1039,5 +1186,37 @@ mod tests {
         let (ast, root) = parse_source(source).expect("parse");
         let expected = Printer::new(&ast, false).output(root);
         assert_eq!(return_output(source), expected);
+    }
+
+    #[test]
+    fn rejects_two_arg_math_min_with_trailing_call() {
+        let source = "local function nothing() end local function f(v) return v end if c then f(math.min(false, nothing())) else f(99) end";
+        let out = output(source, true);
+        assert!(out.contains("if c then"), "{out}");
+    }
+
+    #[test]
+    fn rejects_operator_truthiness_when_setmetatable_present() {
+        let source = "local t=setmetatable({},{__add=function()return false end}) if c then res=t+1 else res=42 end";
+        let out = output(source, false);
+        assert!(out.contains("if c then"), "{out}");
+    }
+
+    #[test]
+    fn rejects_conditionally_defined_global_callable() {
+        let source = "local function g(x) res=x end local function run(flag) if flag then function f(x) res=x+10 end end if true then f(1) else g(1) end end";
+        let out = output(source, true);
+        assert!(out.contains("else g(1)end"), "{out}");
+    }
+
+    #[test]
+    fn rejects_global_callable_when_called_before_decl_or_env_mutated() {
+        let called_early = "local function g(x) res=x end local function run() if true then f(1) else g(1) end end run() function f(x) res=x+10 end";
+        let out_early = output(called_early, true);
+        assert!(out_early.contains("else g(1)end"), "{out_early}");
+
+        let env_write = "local function g(x) res=x end function f(x) res=x+10 end _G.f=nil if true then f(1) else g(1) end";
+        let out_env = output(env_write, true);
+        assert!(out_env.contains("else g(1)end"), "{out_env}");
     }
 }

@@ -176,12 +176,48 @@ fn transform_block(ast: &mut Ast, res: &Resolution, block_id: NodeId, fused: &mu
     block_id
 }
 
+fn chunk_observes_number_subtype(ast: &Ast, node: NodeId) -> bool {
+    match ast.node(node) {
+        Node::Bin(op, _, _) if op == ".." => return true,
+        Node::Call(_, _, Some(method)) if ast.strings.get(*method) == "format" => return true,
+        Node::Name(sym) => {
+            if matches!(
+                ast.strings.get(*sym),
+                "tostring" | "print" | "setmetatable" | "_G" | "_ENV" | "debug" | "math" | "string"
+            ) {
+                return true;
+            }
+            return false;
+        }
+        Node::Index(obj, key, _) => {
+            if let (Node::Name(obj_sym), Node::Str(raw)) = (ast.node(*obj), ast.node(*key)) {
+                let base = ast.strings.get(*obj_sym);
+                let field = storm_lua_syntax::numeric::decode_lua_string(raw);
+                if base == "math" {
+                    return field.as_deref() == Some("type");
+                }
+                if base == "string" {
+                    return field.as_deref() == Some("format");
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut found = false;
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
+        if !found && chunk_observes_number_subtype(ast, child) {
+            found = true;
+        }
+    });
+    found
+}
+
 pub fn fuse_quotient_remainder_with_options(
     ast: &mut Ast,
     root: NodeId,
     aggressive: bool,
 ) -> PassResult {
-    if !aggressive {
+    if !aggressive || chunk_observes_number_subtype(ast, root) {
         return PassResult {
             root,
             saved: Some(0),
@@ -266,5 +302,48 @@ mod tests {
             Printer::new(&ast, false).output(result.root),
             "r=x%10 x=(x-r)/10"
         );
+    }
+
+    #[test]
+    fn skips_when_subtype_or_metatable_observable() {
+        for source in [
+            "local x=12345 r=x%10 x=(x-r)/10 t=math.type(x)",
+            "local x=12345 r=x%10 x=(x-r)/10 s=tostring(x)",
+            "local x=12345 r=x%10 x=(x-r)/10 m=setmetatable({}, {})",
+            "local x=12345 r=x%10 x=(x-r)/10 s=''..x",
+            "local x=12345 r=x%10 x=(x-r)/10 s=string.format('%s',x)",
+            "local m=math local x=12345 r=x%10 x=(x-r)/10 t=m.type(x)",
+            "local x=12345 r=x%10 x=(x-r)/10 g=_G",
+            "local x=12345 r=x%10 x=(x-r)/10 s=('%s'):format(x)",
+            "local x=12345 r=x%10 x=(x-r)/10 print(x)",
+        ] {
+            assert!(
+                output(source).contains("x=(x-r)/10"),
+                "should not fuse: {source} -> {}",
+                output(source)
+            );
+        }
+    }
+
+    #[test]
+    fn exact_mode_disables_quotient_remainder_fusion() {
+        let toggles = crate::config::resolve_pass_toggles(
+            &crate::pass_ids::PassToggles::new(),
+            crate::config::NumericMode::Exact,
+        );
+        assert!(!crate::config::pass_enabled(
+            &toggles,
+            "quotient-remainder-fusion"
+        ));
+        let options = crate::config::CompileOptions {
+            numeric_mode: crate::config::NumericMode::Exact,
+            ..Default::default()
+        };
+        let compiled = crate::search::compile_code(
+            "local x=12345 local r=x%10 x=(x-r)/10 return x*0x4000000000000000>0",
+            &options,
+        )
+        .expect("compile");
+        assert!(!compiled.code.contains("//"), "{}", compiled.code);
     }
 }

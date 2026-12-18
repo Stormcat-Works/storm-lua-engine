@@ -590,6 +590,18 @@ fn clone_subtree_with_replacements(
     replacements: &HashMap<BindingId, NodeId>,
     origins: &mut ReferenceOrigins,
 ) -> NodeId {
+    clone_subtree_with_replacements_ctx(target, source, res, node, replacements, origins, true)
+}
+
+fn clone_subtree_with_replacements_ctx(
+    target: &mut Ast,
+    source: &Ast,
+    res: &Resolution,
+    node: NodeId,
+    replacements: &HashMap<BindingId, NodeId>,
+    origins: &mut ReferenceOrigins,
+    expanding: bool,
+) -> NodeId {
     if matches!(source.node(node), Node::Name(_)) {
         if let Some(bid) = res.node_bid.get(node as usize).copied().flatten() {
             if let Some(replacement) = replacements.get(&bid) {
@@ -601,14 +613,185 @@ fn clone_subtree_with_replacements(
                     "function-parameter-substitution",
                     storm_lua_syntax::explanation::RelationRole::ParameterUse,
                 );
+                if expanding && matches!(target.node(copied), Node::Call(..) | Node::Vararg) {
+                    let origin = target.nodes.capture_origin(copied);
+                    let paren = target.push(Node::Paren(copied));
+                    target
+                        .nodes
+                        .finish_rewrite(paren, origin, "function-parameter-single-value");
+                    return paren;
+                }
                 return copied;
             }
         }
     }
     let original = source.node(node).clone();
-    let (mapped, _) = storm_lua_syntax::ast_utils::map_children(&original, &mut |child| {
-        clone_subtree_with_replacements(target, source, res, child, replacements, origins)
-    });
+    let mapped = match original {
+        Node::Call(callee, args, method) => {
+            let new_callee = clone_subtree_with_replacements_ctx(
+                target,
+                source,
+                res,
+                callee,
+                replacements,
+                origins,
+                false,
+            );
+            let last_idx = args.len().saturating_sub(1);
+            let new_args = args
+                .into_iter()
+                .enumerate()
+                .map(|(i, arg)| {
+                    clone_subtree_with_replacements_ctx(
+                        target,
+                        source,
+                        res,
+                        arg,
+                        replacements,
+                        origins,
+                        i == last_idx,
+                    )
+                })
+                .collect();
+            Node::Call(new_callee, new_args, method)
+        }
+        Node::Table(fields) => {
+            let last_idx = fields.len().saturating_sub(1);
+            let new_fields = fields
+                .into_iter()
+                .enumerate()
+                .map(|(i, field)| match field {
+                    TableField::Arr(v) => TableField::Arr(clone_subtree_with_replacements_ctx(
+                        target,
+                        source,
+                        res,
+                        v,
+                        replacements,
+                        origins,
+                        i == last_idx,
+                    )),
+                    TableField::Name(k, v) => TableField::Name(
+                        k,
+                        clone_subtree_with_replacements_ctx(
+                            target,
+                            source,
+                            res,
+                            v,
+                            replacements,
+                            origins,
+                            false,
+                        ),
+                    ),
+                    TableField::KVar(k, v) => TableField::KVar(
+                        clone_subtree_with_replacements_ctx(
+                            target,
+                            source,
+                            res,
+                            k,
+                            replacements,
+                            origins,
+                            false,
+                        ),
+                        clone_subtree_with_replacements_ctx(
+                            target,
+                            source,
+                            res,
+                            v,
+                            replacements,
+                            origins,
+                            false,
+                        ),
+                    ),
+                })
+                .collect();
+            Node::Table(new_fields)
+        }
+        Node::Return(exprs) => {
+            let last_idx = exprs.len().saturating_sub(1);
+            let new_exprs = exprs
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    clone_subtree_with_replacements_ctx(
+                        target,
+                        source,
+                        res,
+                        e,
+                        replacements,
+                        origins,
+                        i == last_idx,
+                    )
+                })
+                .collect();
+            Node::Return(new_exprs)
+        }
+        Node::Local(names, exprs) => {
+            let last_idx = exprs.len().saturating_sub(1);
+            let new_exprs = exprs
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    clone_subtree_with_replacements_ctx(
+                        target,
+                        source,
+                        res,
+                        e,
+                        replacements,
+                        origins,
+                        i == last_idx,
+                    )
+                })
+                .collect();
+            Node::Local(names, new_exprs)
+        }
+        Node::Assign(targets, exprs) => {
+            let new_targets = targets
+                .into_iter()
+                .map(|t| {
+                    clone_subtree_with_replacements_ctx(
+                        target,
+                        source,
+                        res,
+                        t,
+                        replacements,
+                        origins,
+                        false,
+                    )
+                })
+                .collect();
+            let last_idx = exprs.len().saturating_sub(1);
+            let new_exprs = exprs
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    clone_subtree_with_replacements_ctx(
+                        target,
+                        source,
+                        res,
+                        e,
+                        replacements,
+                        origins,
+                        i == last_idx,
+                    )
+                })
+                .collect();
+            Node::Assign(new_targets, new_exprs)
+        }
+        other => {
+            let (m, _) = storm_lua_syntax::ast_utils::map_children(&other, &mut |child| {
+                clone_subtree_with_replacements_ctx(
+                    target,
+                    source,
+                    res,
+                    child,
+                    replacements,
+                    origins,
+                    false,
+                )
+            });
+            m
+        }
+    };
     let copied = target.push(mapped);
     // Pure clone: only child IDs may differ (a replaced parameter subtree
     // shifts later siblings), so share the source origin slot instead of
@@ -832,11 +1015,29 @@ pub fn specialize_constant_arguments(
         let Node::Call(function, arguments, method) = target.node(node).clone() else {
             continue;
         };
-        let filtered = arguments
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, argument)| (!spec.remove.contains(&index)).then_some(argument))
-            .collect();
+        let orig_len = arguments.len();
+        let mut filtered = Vec::with_capacity(orig_len);
+        let mut last_kept_orig_idx = None;
+        for (index, argument) in arguments.into_iter().enumerate() {
+            if !spec.remove.contains(&index) {
+                filtered.push(argument);
+                last_kept_orig_idx = Some(index);
+            }
+        }
+        if let (Some(last_idx), Some(last_arg)) = (last_kept_orig_idx, filtered.last_mut()) {
+            if last_idx + 1 < orig_len
+                && matches!(target.node(*last_arg), Node::Call(..) | Node::Vararg)
+            {
+                let origin = target.nodes.capture_origin(*last_arg);
+                let wrapped = target.push(Node::Paren(*last_arg));
+                target.nodes.finish_rewrite(
+                    wrapped,
+                    origin,
+                    "constant-argument-specialization-single-value",
+                );
+                *last_arg = wrapped;
+            }
+        }
         target.nodes.rewrite(
             node,
             Node::Call(function, filtered, method),
@@ -1010,49 +1211,24 @@ fn numeric_literal_value(ast: &Ast, node: NodeId) -> Option<f64> {
     }
 }
 
-fn fold_inlined_expression(ast: &mut Ast, expression: NodeId, aggressive: bool) -> NodeId {
-    let return_node = ast.push(Node::Return(vec![expression]));
-    let block = ast.push(Node::Block(vec![return_node]));
-    let (folded, _) = super::literal_folding::fold_expressions(
-        ast,
-        block,
-        aggressive,
-        super::literal_folding::NumericTolerance::default(),
-    );
-    *ast = folded;
-    match ast.node(return_node) {
-        Node::Return(expressions) if expressions.len() == 1 => expressions[0],
-        _ => expression,
-    }
-}
-
-/// Like `fold_inlined_expression`, but reuses the caller's shared fold
-/// facts when given. `None` keeps the previous per-fold behaviour (used
-/// for untracked scratch folds, where no evaluation evidence is built).
+/// Fold an inlined expression reusing the caller's shared fold facts (which
+/// carry the enclosing chunk's `has_metatable` flag).
 fn fold_inlined_expression_with_shared(
     ast: &mut Ast,
     expression: NodeId,
     aggressive: bool,
-    shared: Option<&super::literal_folding::FoldSharedFacts>,
+    shared: &super::literal_folding::FoldSharedFacts,
 ) -> NodeId {
     let return_node = ast.push(Node::Return(vec![expression]));
     let block = ast.push(Node::Block(vec![return_node]));
-    let (folded, _) = match shared {
-        Some(shared) => super::literal_folding::fold_expressions_with_shared(
-            ast,
-            block,
-            aggressive,
-            super::literal_folding::NumericTolerance::default(),
-            true,
-            shared,
-        ),
-        None => super::literal_folding::fold_expressions(
-            ast,
-            block,
-            aggressive,
-            super::literal_folding::NumericTolerance::default(),
-        ),
-    };
+    let (folded, _) = super::literal_folding::fold_expressions_with_shared(
+        ast,
+        block,
+        aggressive,
+        super::literal_folding::NumericTolerance::default(),
+        true,
+        shared,
+    );
     *ast = folded;
     match ast.node(return_node) {
         Node::Return(expressions) if expressions.len() == 1 => expressions[0],
@@ -1112,10 +1288,15 @@ fn clone_scratch_body(
 
 /// Fold a subtree in its own scratch arena; return its value when it folds
 /// to a single atom, and `None` otherwise.
-fn scratch_fold_atom(source: &Ast, node: NodeId, aggressive: bool) -> Option<Node> {
+fn scratch_fold_atom(
+    source: &Ast,
+    node: NodeId,
+    aggressive: bool,
+    shared: &super::literal_folding::FoldSharedFacts,
+) -> Option<Node> {
     let mut mini = empty_scratch_ast(source);
     let cloned = clone_scratch_values(&mut mini, source, node);
-    let folded = fold_inlined_expression(&mut mini, cloned, aggressive);
+    let folded = fold_inlined_expression_with_shared(&mut mini, cloned, aggressive, shared);
     let value = mini.node(folded).clone();
     match value {
         Node::Num(_) | Node::Str(_) | Node::Bool(_) | Node::Nil => Some(value),
@@ -1430,17 +1611,17 @@ fn try_install_scratch_folded_call(
     let mut operand_values: Vec<Node> = Vec::new();
     match scratch.node(inlined).clone() {
         Node::Bin(_, left, right) => {
-            let Some(left_value) = scratch_fold_atom(&scratch, left, aggressive) else {
+            let Some(left_value) = scratch_fold_atom(&scratch, left, aggressive, shared) else {
                 return ScratchFoldOutcome::Fallback;
             };
-            let Some(right_value) = scratch_fold_atom(&scratch, right, aggressive) else {
+            let Some(right_value) = scratch_fold_atom(&scratch, right, aggressive, shared) else {
                 return ScratchFoldOutcome::Fallback;
             };
             operand_values.push(left_value);
             operand_values.push(right_value);
         }
         Node::Un(_, operand) => {
-            let Some(value) = scratch_fold_atom(&scratch, operand, aggressive) else {
+            let Some(value) = scratch_fold_atom(&scratch, operand, aggressive, shared) else {
                 return ScratchFoldOutcome::Fallback;
             };
             operand_values.push(value);
@@ -1448,7 +1629,7 @@ fn try_install_scratch_folded_call(
         _ => {}
     }
 
-    let simplified = fold_inlined_expression(&mut scratch, inlined, aggressive);
+    let simplified = fold_inlined_expression_with_shared(&mut scratch, inlined, aggressive, shared);
     let simplified_value = scratch.node(simplified).clone();
     if !matches!(
         simplified_value,
@@ -1674,8 +1855,7 @@ fn rewrite_literal_calls(
             &replacements,
             origins,
         );
-        let simplified =
-            fold_inlined_expression_with_shared(target, inlined, aggressive, Some(shared));
+        let simplified = fold_inlined_expression_with_shared(target, inlined, aggressive, shared);
         if matches!(target.node(simplified), Node::Call(..))
             && measure_expr(target, simplified) < measure_expr(target, node)
         {
@@ -1727,7 +1907,7 @@ fn rewrite_literal_calls(
                 origins,
             );
             let simplified =
-                fold_inlined_expression_with_shared(target, inlined, aggressive, Some(shared));
+                fold_inlined_expression_with_shared(target, inlined, aggressive, shared);
             if measure_expr(target, simplified) < measure_expr(target, node) {
                 install_expression(target, node, simplified, origins);
                 *folded += 1;
@@ -1786,7 +1966,8 @@ pub fn fold_literal_function_calls(ast: &mut Ast, root: NodeId, aggressive: bool
     let shared = super::literal_folding::FoldSharedFacts::new(
         aggressive,
         super::literal_folding::NumericTolerance::default(),
-    );
+    )
+    .with_metatable(super::literal_folding::ast_uses_metatables(&source, root));
     // One shared transformation string for every literal-call relate in
     // this pass: the recorded code is identical, only its allocation is shared.
     let inline_site_code: Arc<str> = Arc::from("function-inline-site");
@@ -2190,6 +2371,151 @@ fn inlined_body_timing_safe(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn param_used_in_closure(
+    ast: &Ast,
+    res: &Resolution,
+    node: NodeId,
+    param_bid: BindingId,
+    in_closure: bool,
+) -> bool {
+    let now_in_closure = in_closure || matches!(ast.node(node), Node::Function(..));
+    if now_in_closure
+        && matches!(ast.node(node), Node::Name(_))
+        && res.node_bid.get(node as usize).copied().flatten() == Some(param_bid)
+    {
+        return true;
+    }
+    let mut found = false;
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
+        if !found && param_used_in_closure(ast, res, child, param_bid, now_in_closure) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn argument_closure_safe(
+    source: &Ast,
+    res: &Resolution,
+    effects: &EffectAnalyzer<'_>,
+    source_argument: NodeId,
+) -> bool {
+    if is_literal(source, source_argument) {
+        return true;
+    }
+    // Reject fresh table/closure allocations (re-evaluating inside a closure
+    // breaks object identity on every invocation) and varargs (`...` is a
+    // syntax error inside a non-vararg closure).
+    if super::immutable_values::contains_fresh_reference(source, source_argument)
+        || walk_nodes(source, source_argument)
+            .into_iter()
+            .any(|id| matches!(source.node(id), Node::Vararg))
+    {
+        return false;
+    }
+    if !effects.is_droppable(source_argument) {
+        return false;
+    }
+    let effect = effects.effects_for_expr(source_argument);
+    effect.reads.iter().all(|bid| {
+        res.binding_write_counts
+            .get(*bid as usize)
+            .copied()
+            .unwrap_or(0)
+            == 0
+    })
+}
+
+/// True when `param_bid` is guaranteed to be evaluated before any other
+/// non-builtin read or side effect in `expr`.
+fn param_evaluated_first(
+    source: &Ast,
+    res: &Resolution,
+    effects: &EffectAnalyzer<'_>,
+    expr: NodeId,
+    param_bid: BindingId,
+) -> bool {
+    match source.node(expr) {
+        Node::Name(_) => res.node_bid.get(expr as usize).copied().flatten() == Some(param_bid),
+        Node::Paren(inner) | Node::Un(_, inner) => {
+            param_evaluated_first(source, res, effects, *inner, param_bid)
+        }
+        Node::Bin(_, lhs, _) | Node::Index(lhs, _, _) => {
+            param_evaluated_first(source, res, effects, *lhs, param_bid)
+        }
+        Node::Call(callee, args, None) => {
+            if param_evaluated_first(source, res, effects, *callee, param_bid) {
+                return true;
+            }
+            effects.resolve_builtin_reference(*callee).is_some()
+                && args
+                    .first()
+                    .is_some_and(|&arg| param_evaluated_first(source, res, effects, arg, param_bid))
+        }
+        _ => false,
+    }
+}
+
+/// True when substituting `source_argument` for `param_bid` in `body_expr`
+/// preserves evaluation order between `source_argument` and any subexpressions
+/// of `body_expr` that execute before `param_bid`.
+fn single_arg_order_safe(
+    source: &Ast,
+    res: &Resolution,
+    effects: &EffectAnalyzer<'_>,
+    body_expr: NodeId,
+    param_bid: BindingId,
+    source_argument: NodeId,
+) -> bool {
+    if is_literal(source, source_argument)
+        || param_evaluated_first(source, res, effects, body_expr, param_bid)
+    {
+        return true;
+    }
+    if !effects.is_movable(source_argument) {
+        return false;
+    }
+    let arg_effect = effects.effects_for_expr(source_argument);
+    if arg_effect.reads.is_empty() {
+        return true;
+    }
+    let body_effect = effects.effects_for_expr(body_expr);
+    !body_effect.calls
+        && !arg_effect
+            .reads
+            .iter()
+            .any(|read| body_effect.writes.contains(read))
+}
+
+fn param_used_in_conditional_branch(
+    ast: &Ast,
+    res: &Resolution,
+    node: NodeId,
+    param_bid: BindingId,
+    in_conditional: bool,
+) -> bool {
+    if in_conditional
+        && matches!(ast.node(node), Node::Name(_))
+        && res.node_bid.get(node as usize).copied().flatten() == Some(param_bid)
+    {
+        return true;
+    }
+    if let Node::Bin(op, lhs, rhs) = ast.node(node) {
+        if matches!(op.as_str(), "and" | "or") {
+            return param_used_in_conditional_branch(ast, res, *lhs, param_bid, in_conditional)
+                || param_used_in_conditional_branch(ast, res, *rhs, param_bid, true);
+        }
+    }
+    let mut found = false;
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
+        if !found && param_used_in_conditional_branch(ast, res, child, param_bid, in_conditional) {
+            found = true;
+        }
+    });
+    found
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rewrite_expression_helpers(
     source: &Ast,
     target: &mut Ast,
@@ -2202,7 +2528,7 @@ fn rewrite_expression_helpers(
     call_counts: &HashMap<BindingId, usize>,
     non_call_refs: &HashSet<BindingId>,
     node: NodeId,
-    aggressive: bool,
+    _aggressive: bool,
     whole_program: bool,
     origins: &mut ReferenceOrigins,
     inlined_counts: &mut HashMap<BindingId, usize>,
@@ -2222,7 +2548,7 @@ fn rewrite_expression_helpers(
             call_counts,
             non_call_refs,
             child,
-            aggressive,
+            _aggressive,
             whole_program,
             origins,
             inlined_counts,
@@ -2300,7 +2626,31 @@ fn rewrite_expression_helpers(
         if uses > 1 && !effects.is_movable(source_argument) {
             return;
         }
-        if !aggressive && uses == 0 && !effects.is_droppable(source_argument) {
+        if uses == 0 && !effects.is_droppable(source_argument) {
+            return;
+        }
+        if uses > 0
+            && param_used_in_closure(source, res, *expression, parameter_bid, false)
+            && !argument_closure_safe(source, res, effects, source_argument)
+        {
+            return;
+        }
+        if uses > 0
+            && param_used_in_conditional_branch(source, res, *expression, parameter_bid, false)
+            && !effects.is_droppable(source_argument)
+        {
+            return;
+        }
+        if uses > 0
+            && !single_arg_order_safe(
+                source,
+                res,
+                effects,
+                *expression,
+                parameter_bid,
+                source_argument,
+            )
+        {
             return;
         }
         replacements.insert(parameter_bid, arguments[index]);
@@ -2308,8 +2658,15 @@ fn rewrite_expression_helpers(
     if subtree_has_replaced_funcstat_root(source, res, *expression, &replacements) {
         return;
     }
-    let inlined =
-        clone_subtree_with_replacements(target, source, res, *expression, &replacements, origins);
+    let inlined = clone_subtree_with_replacements_ctx(
+        target,
+        source,
+        res,
+        *expression,
+        &replacements,
+        origins,
+        !statement_calls.contains(&node),
+    );
     let old_len = measure_expr(target, node);
     let new_len = measure_expr(target, inlined);
     let count = call_counts.get(&bid).copied().unwrap_or(1);
@@ -2452,6 +2809,33 @@ mod tests {
             _ => inline_expression_functions(&mut ast, root, true, true),
         };
         Printer::new(&ast, false).output(root)
+    }
+
+    #[test]
+    fn literal_call_folding_preserves_metatable_guard_for_reciprocals() {
+        let source = r#"
+local v = setmetatable({10}, { __mul = function(a, b) return a[1] * b end })
+local function f(c) return v * c end
+a = f(0.125)
+"#;
+        let out = output(source, 1);
+        assert!(!out.contains("v/8"), "{out}");
+
+        let compiled = crate::compile_code(
+            source,
+            &crate::CompileOptions {
+                environment: storm_lua_spec::environment::EnvironmentProfile::Extended,
+                host_bindings: vec!["setmetatable".to_string()],
+                mode: crate::CompileMode::Smallest,
+                ..Default::default()
+            },
+        )
+        .expect("compile");
+        assert!(
+            !compiled.code.contains("/8"),
+            "metatable reciprocal rewrite leaked in Smallest mode: {}",
+            compiled.code
+        );
     }
 
     #[test]
@@ -3032,6 +3416,40 @@ mod tests {
         inline_one_use_statement_and_tail_functions(&mut ast, root, 32);
         let out = Printer::new(&ast, false).output(root);
         assert!(!out.contains("function f"), "{out}");
+    }
+
+    #[test]
+    fn does_not_inline_fresh_table_or_vararg_into_closure() {
+        let table_src = "local function wrap(x) return function() return x end end local g = wrap({}) return g() == g()";
+        let (mut ast, root) = parse_source(table_src).expect("parse");
+        inline_expression_functions(&mut ast, root, true, true);
+        inline_one_use_expression_helpers(&mut ast, root, true);
+        let out = Printer::new(&ast, false).output(root);
+        assert!(out.contains("wrap{}"), "{out}");
+
+        let vararg_src = "local function outer(...) local function wrap(x) return function() return x end end return wrap(...) end";
+        let (mut ast, root) = parse_source(vararg_src).expect("parse");
+        inline_expression_functions(&mut ast, root, true, true);
+        inline_one_use_expression_helpers(&mut ast, root, true);
+        let out = Printer::new(&ast, false).output(root);
+        assert!(out.contains("wrap(...)"), "{out}");
+    }
+
+    #[test]
+    fn does_not_reverse_single_arg_evaluation_order() {
+        let src = "local a = 1 local function bump() a = 2 return 10 end local function f(x) return a + x end return f(bump())";
+        let (mut ast, root) = parse_source(src).expect("parse");
+        inline_expression_functions(&mut ast, root, true, true);
+        inline_one_use_expression_helpers(&mut ast, root, true);
+        let out = Printer::new(&ast, false).output(root);
+        assert!(out.contains("f(bump())"), "{out}");
+
+        let src2 = "local a = 1 local function g() a = 2 return 10 end local function f(x) return g() + x end return f(a)";
+        let (mut ast, root) = parse_source(src2).expect("parse");
+        inline_expression_functions(&mut ast, root, true, true);
+        inline_one_use_expression_helpers(&mut ast, root, true);
+        let out2 = Printer::new(&ast, false).output(root);
+        assert!(out2.contains("f(a)"), "{out2}");
     }
 }
 
@@ -3994,7 +4412,7 @@ pub fn inline_one_use_statement_and_tail_functions(
                             .iter()
                             .copied(),
                     );
-                    let Some(Node::Return(tail_values)) =
+                    let Some(Node::Return(mut tail_values)) =
                         alpha_tail.map(|tail| trial.node(tail).clone())
                     else {
                         continue;
@@ -4002,6 +4420,15 @@ pub fn inline_one_use_statement_and_tail_functions(
                     let Node::Assign(targets, _) = source.node(site.statement).clone() else {
                         continue;
                     };
+                    if tail_values.is_empty() {
+                        let nil_node = trial.push(Node::Nil);
+                        if let Some(tail) = alpha_tail {
+                            trial
+                                .nodes
+                                .relate_within(nil_node, tail, "inlined-tail-return");
+                        }
+                        tail_values.push(nil_node);
+                    }
                     let statement = trial.push(Node::Assign(targets, tail_values));
                     trial.nodes.derive_from(
                         statement,
@@ -4209,18 +4636,43 @@ pub fn inline_one_use_expression_helpers(
             if uses == 0 && !effects.is_droppable(source_argument) {
                 return;
             }
+            if uses > 0
+                && param_used_in_closure(source, res, *return_expr, parameter_bid, false)
+                && !argument_closure_safe(source, res, effects, source_argument)
+            {
+                return;
+            }
+            if uses > 0
+                && param_used_in_conditional_branch(source, res, *return_expr, parameter_bid, false)
+                && !effects.is_droppable(source_argument)
+            {
+                return;
+            }
+            if uses > 0
+                && !single_arg_order_safe(
+                    source,
+                    res,
+                    effects,
+                    *return_expr,
+                    parameter_bid,
+                    source_argument,
+                )
+            {
+                return;
+            }
             replacements.insert(parameter_bid, arguments[index]);
         }
         if subtree_has_replaced_funcstat_root(source, res, *return_expr, &replacements) {
             return;
         }
-        let replacement = clone_subtree_with_replacements(
+        let replacement = clone_subtree_with_replacements_ctx(
             target,
             source,
             res,
             *return_expr,
             &replacements,
             origins,
+            !statement_calls.contains(&node),
         );
         // A statement call may only become another call; anything else
         // would print as a bare expression statement and fail to reparse.

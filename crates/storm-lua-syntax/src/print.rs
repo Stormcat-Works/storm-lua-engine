@@ -61,8 +61,8 @@ pub(crate) fn trimmed_nil_rhs_len(
 /// Whether a condition expression is provably free of observable effects
 /// and cannot throw, so skipping its evaluation is unobservable. This
 /// mirrors the effect model's rules for these node kinds
-/// (storm-lua-analysis effects: `and`/`or`/`==`/`~=` and `not` add no
-/// throw, Index always throws, calls and arithmetic/concatenation may
+/// (storm-lua-analysis effects: `and`/`or` and `not` add no throw;
+/// `==`/`~=` may invoke `__eq` metamethods, Index always throws, calls and arithmetic/concatenation may
 /// throw or call). A table constructor is safe only when every field is
 /// an Arr/Name field with a safe value: a computed KVar key could be nil,
 /// which throws. Function creation and vararg reads have no effects.
@@ -78,7 +78,7 @@ fn is_effect_free_condition(ast: &Ast, cond: NodeId) -> bool {
         Node::Vararg => true,
         Node::Function(..) => true,
         Node::Bin(op, left, right) => {
-            matches!(op.as_str(), "and" | "or" | "==" | "~=")
+            matches!(op.as_str(), "and" | "or")
                 && is_effect_free_condition(ast, *left)
                 && is_effect_free_condition(ast, *right)
         }
@@ -218,7 +218,7 @@ pub(crate) fn block_items(
                 // printer blocks on the unrenamed tree) become
                 // distinct names there. Without a substitution the
                 // stock path below is unchanged.
-                let (overlap, mentions) = match name_resolver {
+                let (overlap, mentions, defines_env) = match name_resolver {
                     Some(resolver) => {
                         let group_spellings: Vec<&str> = members
                             .iter()
@@ -246,7 +246,8 @@ pub(crate) fn block_items(
                         });
                         let mentions =
                             rhs_mentions_mapped(ast, &member.kept, &group_spellings, resolver);
-                        (overlap, mentions)
+                        let defines_env = group_spellings.contains(&"_ENV");
+                        (overlap, mentions, defines_env)
                     }
                     None => {
                         let group_names: Vec<crate::ast::SymbolId> = members
@@ -255,7 +256,8 @@ pub(crate) fn block_items(
                             .collect();
                         let overlap = member.names.iter().any(|n| group_names.contains(n));
                         let mentions = rhs_mentions(ast, &member.kept, &group_names);
-                        (overlap, mentions)
+                        let defines_env = group_names.iter().any(|&n| ast.strings.get(n) == "_ENV");
+                        (overlap, mentions, defines_env)
                     }
                 };
                 let expands = member.kept.is_empty()
@@ -265,7 +267,7 @@ pub(crate) fn block_items(
                         }
                         None => false,
                     };
-                open && !overlap && !mentions && !expands
+                open && !overlap && !mentions && !defines_env && !expands
             }
             _ => false,
         };
@@ -330,7 +332,7 @@ fn is_dead_if_statement(ast: &Ast, statement: NodeId) -> bool {
 /// unwrapped: parentheses add no value. The printer's render_num
 /// preserves the integer/float subtype, so an integer spelling here is
 /// an integer step in the printed code too.
-fn is_int_one_step(ast: &Ast, step: NodeId) -> bool {
+pub(crate) fn is_int_one_step(ast: &Ast, step: NodeId) -> bool {
     let step = match ast.node(step) {
         Node::Paren(inner) => return is_int_one_step(ast, *inner),
         _ => step,
@@ -347,11 +349,43 @@ fn is_int_one_step(ast: &Ast, step: NodeId) -> bool {
     !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) && raw.trim_start_matches('0') == "1"
 }
 
+fn ends_with_numeric_token(a: &str) -> bool {
+    let bytes = a.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b == b'.' {
+            // Stop before `..` (concatenation/vararg) so `x..1.` is recognized
+            // as ending with the numeric token `1.` rather than walking into `x`.
+            if start >= 2 && bytes[start - 2] == b'.' {
+                break;
+            }
+            start -= 1;
+        } else if b.is_ascii_alphanumeric() || b == b'_' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    start < bytes.len() && bytes[start].is_ascii_digit()
+}
+
 fn needs_sep(a: &str, b: &str) -> bool {
     let (Some(x), Some(y)) = (a.chars().next_back(), b.chars().next()) else {
         return false;
     };
-    needs_sep_chars(x, y)
+    if needs_sep_chars(x, y) {
+        return true;
+    }
+    // Trailing-dot float (e.g. `1.` or `0x1.`) before letters/digits/identifiers,
+    // or hex numeral ending in `a-f`/`A-F` (e.g. `0xa` or `0x10000000000000a`) before `.`.
+    if x == '.' && (y.is_ascii_alphanumeric() || y == '_') && ends_with_numeric_token(a) {
+        return true;
+    }
+    if x.is_ascii_hexdigit() && y == '.' && ends_with_numeric_token(a) {
+        return true;
+    }
+    false
 }
 
 fn needs_sep_chars(x: char, y: char) -> bool {
@@ -362,6 +396,11 @@ fn needs_sep_chars(x: char, y: char) -> bool {
         return true;
     }
     if x == '.' && y == '.' {
+        return true;
+    }
+    // A `[` followed by `[` or `=` can form a long-bracket opener (`[[`, `[=[`),
+    // e.g. `t[ [[...]] ]` or `t[ [=[...]=] ]`.
+    if x == '[' && (y == '[' || y == '=') {
         return true;
     }
     // A number followed by `..` must not be printed as `1..`: the lexer can
@@ -395,6 +434,7 @@ fn lexical_boundary_may_retokenize(left: u8, right: u8) -> bool {
         // simply takes the validation path; over-validation is safe,
         // under-validation would emit unloadable text.
         || (left == b'.' && (right.is_ascii_alphabetic() || right == b'_'))
+        || (left.is_ascii_hexdigit() && right == b'.')
 }
 
 // Operator gaps use a zero-cost separator newline when separator newlines are
@@ -901,7 +941,13 @@ impl<'a> Printer<'a> {
                 key
             };
         }
-        self.expr(id, 0)
+        let expr = self.expr(id, 0);
+        if expr.text.starts_with('[') {
+            let sp = self.sep();
+            fragments!(sp, expr)
+        } else {
+            expr
+        }
     }
     fn cat(&mut self, mut a: Fragment<'a>, b: Fragment<'a>) -> Fragment<'a> {
         if b.text.is_empty() {
@@ -1642,24 +1688,35 @@ fn emit_compact_tokens(
 ) -> Result<(), crate::lexer::LexError> {
     use crate::lexer::{Lexer, TokenKind};
     let mut lexer = Lexer::new(source);
-    let mut last = None;
-    loop {
-        let token = lexer.next_borrowed()?;
-        if token.k == TokenKind::Eof {
-            break;
-        }
-        let value = match token.k {
-            TokenKind::Str => crate::numeric::render_quoted(token.v),
-            TokenKind::Num => render_num(token.v),
-            _ => Cow::Borrowed(token.v),
+    let mut last: Option<char> = None;
+    let mut prev_is_num = false;
+    let mut current = lexer.next_borrowed()?;
+    while current.k != TokenKind::Eof {
+        let next = lexer.next_borrowed()?;
+        let (value, is_num) = match current.k {
+            TokenKind::Str => (crate::numeric::render_quoted(current.v), false),
+            TokenKind::Num => {
+                let rendered = render_num(current.v);
+                if rendered.starts_with('-') && next.k != TokenKind::Eof && next.v == "^" {
+                    (Cow::Owned(format!("({rendered})")), false)
+                } else {
+                    (rendered, true)
+                }
+            }
+            _ => (Cow::Borrowed(current.v), false),
         };
         if let (Some(left), Some(right)) = (last, value.chars().next()) {
-            if needs_sep_chars(left, right) {
+            let num_sep = prev_is_num
+                && ((left == '.' && (right.is_ascii_alphanumeric() || right == '_'))
+                    || (left.is_ascii_hexdigit() && right == '.'));
+            if num_sep || needs_sep_chars(left, right) {
                 emit(" ");
             }
         }
         emit(&value);
         last = value.chars().next_back().or(last);
+        prev_is_num = is_num;
+        current = next;
     }
     Ok(())
 }
@@ -1785,6 +1842,7 @@ fn lexical_minify_renamed_impl(
         let mut output = String::with_capacity(source.len());
         let mut end = 0;
         let mut previous = None::<u8>;
+        let mut previous_is_num = false;
         let mut needs_validation = false;
         let mut copies = Vec::with_capacity(if track { tokens.len() } else { 0 });
         for token in tokens.iter().filter(|t| t.k != TokenKind::Eof) {
@@ -1804,6 +1862,9 @@ fn lexical_minify_renamed_impl(
                     || (x == b'-' && y == b'-')
                     || (x == b'.' && y == b'.')
                     || (x.is_ascii_digit() && y == b'.')
+                    || (previous_is_num
+                        && ((x == b'.' && (y.is_ascii_alphanumeric() || y == b'_'))
+                            || (x.is_ascii_hexdigit() && y == b'.')))
             });
             if before == output.len() && !output.is_empty() {
                 if spaced || needs_boundary {
@@ -1818,6 +1879,7 @@ fn lexical_minify_renamed_impl(
             let generated_start = output.len();
             output.push_str(piece);
             previous = piece.as_bytes().last().copied().or(previous);
+            previous_is_num = token.k == TokenKind::Num;
             end = token.p + token.v.len();
             if track {
                 copies.push(crate::provenance::CopiedToken {
@@ -1890,6 +1952,7 @@ fn lexical_minify_impl(
         let mut output = String::with_capacity(source.len());
         let mut end = 0;
         let mut previous = None::<u8>;
+        let mut previous_is_num = false;
         let mut needs_validation = false;
         let mut copies = Vec::with_capacity(if track { tokens.len() } else { 0 });
         for token in tokens.iter().filter(|t| t.k != TokenKind::Eof) {
@@ -1907,6 +1970,9 @@ fn lexical_minify_impl(
                     || (x == b'-' && y == b'-')
                     || (x == b'.' && y == b'.')
                     || (x.is_ascii_digit() && y == b'.')
+                    || (previous_is_num
+                        && ((x == b'.' && (y.is_ascii_alphanumeric() || y == b'_'))
+                            || (x.is_ascii_hexdigit() && y == b'.')))
             });
             if before == output.len() && !output.is_empty() {
                 if spaced || needs_boundary {
@@ -1921,6 +1987,7 @@ fn lexical_minify_impl(
             let generated_start = output.len();
             output.push_str(token.v);
             previous = token.v.as_bytes().last().copied().or(previous);
+            previous_is_num = token.k == TokenKind::Num;
             end = token.p + token.v.len();
             if track {
                 copies.push(crate::provenance::CopiedToken {
@@ -2111,19 +2178,21 @@ mod emission_tests {
 
     #[test]
     fn dead_if_with_effect_free_condition_prints_like_no_statement() {
-        // Dropped: bare Name, literal, and/or/==/not chains over safe
+        // Dropped: bare Name, literal, and/or/not chains over safe
         // operands, and a vararg condition.
         let dropped = [
             "if a then end",
             "if true then end",
             "if a and b then end",
-            "if a == b then end",
             "if not a then end",
             "if ... then end",
         ];
-        // Kept: calls, index reads (may throw on a nil base), arithmetic,
-        // concatenation, computed table keys, and non-empty branches.
+        // Kept: equality (may invoke __eq), calls, index reads (may throw on
+        // a nil base), arithmetic, concatenation, computed table keys, and
+        // non-empty branches.
         let kept = [
+            "if a == b then end",
+            "if a ~= b then end",
             "if f() then end",
             "if a.b then end",
             "if a + b then end",
@@ -2563,9 +2632,9 @@ mod streamed_lexical_tests {
     fn lexical_fast_guard_covers_operator_and_literal_pair_retokenization() {
         use crate::lexer::{Lexer, TokenKind};
         let atoms = [
-            "a", "if", "1", "1.", "0x10", "'s'", "[=[s]=]", "+", "-", "*", "/", "%", "^", "#", "&",
-            "~", "|", "<", ">", "=", "(", ")", "{", "}", "[", "]", ";", ":", ",", ".", "...", "//",
-            "<<", ">>", "==", "~=", "<=", ">=", "::", "..",
+            "a", "if", "1", "1.", "0x10", "0xa", "'s'", "[=[s]=]", "+", "-", "*", "/", "%", "^",
+            "#", "&", "~", "|", "<", ">", "=", "(", ")", "{", "}", "[", "]", ";", ":", ",", ".",
+            "...", "//", "<<", ">>", "==", "~=", "<=", ">=", "::", "..",
         ];
         let signature = |text: &str| {
             let mut lexer = Lexer::new(text);
@@ -2745,5 +2814,221 @@ mod plain_name_dispatch_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod audit_regression_tests {
+    use super::*;
+    use crate::parser::parse_source;
+    use crate::size::measure_size;
+
+    #[test]
+    fn s02_local_env_is_never_merged_with_following_locals() {
+        let src = r#"y = "outer"
+local t = { y = "inner" }
+local _ENV = t
+local x = y
+return x"#;
+        let (ast, root) = parse_source(src).unwrap();
+        let printed = Printer::new(&ast, false).output(root);
+        assert!(
+            !printed.contains("_ENV,x"),
+            "must not merge local _ENV with subsequent local: {printed}"
+        );
+        assert_eq!(measure_size(&ast, root), printed.len());
+    }
+
+    #[test]
+    fn s03_dead_if_preserves_eq_and_ne_conditions() {
+        for src in ["if a == b then end", "if a ~= b then end"] {
+            let (ast, root) = parse_source(src).unwrap();
+            let printed = Printer::new(&ast, false).output(root);
+            assert!(
+                printed.contains("if"),
+                "equality condition must not be dropped: {src} -> {printed}"
+            );
+            assert_eq!(measure_size(&ast, root), printed.len());
+        }
+    }
+
+    #[test]
+    fn s04_lexical_separators_for_trailing_dot_floats_and_hex_before_dot() {
+        let cases = [
+            "return 1. and 2",
+            "local x if true then x = 1. end return x",
+            r#"return 0x10000000000000a .. "x""#,
+            r#"return 0xa .. "x""#,
+        ];
+        for src in cases {
+            let (ast, root) = parse_source(src).unwrap();
+            for zero in [false, true] {
+                let printed = Printer::new(&ast, zero).output(root);
+                assert!(
+                    parse_source(&printed).is_ok(),
+                    "Printer(zero={zero}) emitted unloadable Lua for {src:?}: {printed:?}"
+                );
+                if !zero {
+                    assert_eq!(
+                        measure_size(&ast, root),
+                        printed.len(),
+                        "measure_size mismatch for {src:?}: {printed:?}"
+                    );
+                }
+            }
+            let tok_min = token_minify(src).unwrap();
+            assert!(
+                parse_source(&tok_min).is_ok(),
+                "token_minify emitted unloadable Lua for {src:?}: {tok_min:?}"
+            );
+            let lex_min = lexical_minify(src).unwrap();
+            assert!(
+                parse_source(&lex_min).is_ok(),
+                "lexical_minify emitted unloadable Lua for {src:?}: {lex_min:?}"
+            );
+        }
+        // Ensure plain identifier concat does not gain an unnecessary space
+        let (ast, root) = parse_source("return a .. b").unwrap();
+        assert_eq!(Printer::new(&ast, false).output(root), "return a..b");
+    }
+
+    #[test]
+    fn s05_bracket_key_starting_with_long_string_in_compound_expr_gets_space() {
+        let cases = [
+            "local t = {}
+local x = 'x'
+return t[ [[a
+b
+c
+d
+e]] .. x ]",
+            "local x = 'x'
+return { [ [[a
+b
+c
+d
+e]] .. x ] = 42 }",
+        ];
+        for src in cases {
+            let (ast, root) = parse_source(src).unwrap();
+            let printed = Printer::new(&ast, false).output(root);
+            assert!(
+                !printed.contains("[[["),
+                "missing disambiguating space before long string in bracket key: {printed:?}"
+            );
+            assert!(
+                parse_source(&printed).is_ok(),
+                "emitted unloadable Lua: {printed:?}"
+            );
+            assert_eq!(measure_size(&ast, root), printed.len());
+        }
+    }
+
+    #[test]
+    fn s06_token_minify_preserves_power_precedence_for_negative_hex_ints() {
+        let out1 = token_minify("return 0xffffffffffffffff ^ 2").unwrap();
+        assert_eq!(out1, "return(-1)^2");
+        assert!(parse_source(&out1).is_ok());
+
+        let out2 = token_minify("return 0xfffffffffffffffe ^ 2").unwrap();
+        assert_eq!(out2, "return(-2)^2");
+
+        let out3 = token_minify("return 2 ^ 0xffffffffffffffff ^ 2").unwrap();
+        assert_eq!(out3, "return 2^(-1)^2");
+
+        // Without trailing `^`, no parens are needed
+        let out4 = token_minify("return 0xffffffffffffffff").unwrap();
+        assert_eq!(out4, "return-1");
+    }
+
+    #[test]
+    fn r1_ends_with_numeric_token_stops_at_concat_operator() {
+        let cases = [
+            ("return x .. 1. and 2", "return x..1. and 2"),
+            ("return x .. 1. or 2", "return x..1. or 2"),
+            (
+                "return x .. 0x10000000000000a .. y",
+                "return x..0x10000000000000a ..y",
+            ),
+        ];
+        for (src, expected) in cases {
+            let (ast, root) = parse_source(src).unwrap();
+            let printed = Printer::new(&ast, false).output(root);
+            assert_eq!(printed, expected, "unexpected print for {src:?}");
+            assert!(
+                parse_source(&printed).is_ok(),
+                "emitted unloadable Lua for {src:?}: {printed:?}"
+            );
+            assert_eq!(
+                measure_size(&ast, root),
+                printed.len(),
+                "size mismatch for {src:?} -> {printed:?}"
+            );
+            let tok = token_minify(src).unwrap();
+            assert!(
+                parse_source(&tok).is_ok(),
+                "token_minify emitted unloadable Lua for {src:?}: {tok:?}"
+            );
+            assert_eq!(
+                token_minified_utf16_len(src).unwrap(),
+                tok.encode_utf16().count(),
+                "token_minified_utf16_len mismatch for {src:?}"
+            );
+        }
+        // Plain identifier after `..` still must not gain an unnecessary space.
+        let (ast, root) = parse_source("return x .. a .. y").unwrap();
+        let printed = Printer::new(&ast, false).output(root);
+        assert_eq!(printed, "return x..a..y");
+        assert_eq!(measure_size(&ast, root), printed.len());
+    }
+
+    #[test]
+    fn r1_token_minify_separates_bracket_before_long_string_and_matches_utf16_len() {
+        let cases = [
+            "return t[ [[a
+b
+c
+d
+e]] ]",
+            "return t[ [=[a]]
+b
+c
+d
+e]=] ]",
+            "return { [ [[a
+b
+c
+d
+e]] ] = 1 }",
+            "return { [ [=[a]]
+b
+c
+d
+e]=] ] = 1 }",
+        ];
+        for src in cases {
+            let minified = token_minify(src).unwrap();
+            assert!(
+                !minified.contains("[[[") && !minified.contains("[[=["),
+                "missing space between `[` and long-bracket string for {src:?}: {minified:?}"
+            );
+            assert!(
+                parse_source(&minified).is_ok(),
+                "token_minify emitted unloadable Lua for {src:?}: {minified:?}"
+            );
+            assert_eq!(
+                token_minified_utf16_len(src).unwrap(),
+                minified.encode_utf16().count(),
+                "token_minified_utf16_len mismatch for {src:?}: {minified:?}"
+            );
+        }
+        // Synthetic `[` + `=` boundary must also stay separated.
+        let bracket_eq = token_minify("[ =").unwrap();
+        assert_eq!(bracket_eq, "[ =");
+        assert_eq!(
+            token_minified_utf16_len("[ =").unwrap(),
+            bracket_eq.encode_utf16().count()
+        );
     }
 }

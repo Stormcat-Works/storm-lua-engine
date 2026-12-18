@@ -393,8 +393,34 @@ impl<'a> Ctx<'a> {
                     self.lvalue(*target, env, sid);
                     if matches!(self.ast.nodes[*target as usize], Node::Name(_)) {
                         if let Some(bid) = self.node_bid[*target as usize] {
-                            self.bindings[bid as usize].function_node = Some(*fn_);
-                            self.bindings[bid as usize].decl_node = Some(s);
+                            let is_local = self.bindings[bid as usize].kind == BindingKind::Local;
+                            let is_initialized_local = is_local
+                                && self.bindings[bid as usize].decl_node.is_some_and(|decl| {
+                                    matches!(self.ast.nodes[decl as usize], Node::Local(_, ref es) if {
+                                        let expands = es.last().is_some_and(|last| {
+                                            matches!(
+                                                self.ast.nodes[*last as usize],
+                                                Node::Call(..) | Node::Vararg
+                                            )
+                                        });
+                                        self.node_bids[decl as usize]
+                                            .iter()
+                                            .position(|&b| b == bid)
+                                            .is_some_and(|idx| idx < es.len() || expands)
+                                    })
+                                });
+                            // Record unique Funcstat identity; unconditional-dominance / may-throw
+                            // checks are enforced separately in EffectAnalyzer and passes.
+                            if !is_initialized_local
+                                && self.bindings[bid as usize].function_node.is_none()
+                            {
+                                self.bindings[bid as usize].function_node = Some(*fn_);
+                                if !is_local {
+                                    self.bindings[bid as usize].decl_node = Some(s);
+                                }
+                            } else {
+                                self.bindings[bid as usize].function_node = None;
+                            }
                         }
                     }
                     self.function_node(*fn_, env, sid);
@@ -481,6 +507,41 @@ pub fn resolve(ast: &Ast, root: NodeId) -> Resolution {
             if let Some(b) = ctx.node_bid[i] {
                 binding_write_counts[b as usize] += 1;
             }
+        }
+    }
+    // Clear function_node for any binding that is reassigned or defined more than once,
+    // so downstream analyses/optimizers never assume a single immutable function body.
+    for (bid, binding) in ctx.bindings.iter_mut().enumerate().skip(1) {
+        if binding.function_node.is_none() {
+            continue;
+        }
+        let writes = binding_write_counts[bid];
+        let single_def = match binding.kind {
+            BindingKind::Localfunc => writes == 0,
+            BindingKind::Global => writes == 1,
+            BindingKind::Local => {
+                // Only valid if the Local had no initializer (including multi-return expansion)
+                // and was written exactly once by a same-scope Funcstat.
+                let initialized_at_decl = binding.decl_node.is_some_and(|decl| {
+                    matches!(ctx.ast.nodes[decl as usize], Node::Local(_, ref es) if {
+                        let expands = es.last().is_some_and(|last| {
+                            matches!(
+                                ctx.ast.nodes[*last as usize],
+                                Node::Call(..) | Node::Vararg
+                            )
+                        });
+                        ctx.node_bids[decl as usize]
+                            .iter()
+                            .position(|&b| b == bid as BindingId)
+                            .is_some_and(|idx| idx < es.len() || expands)
+                    })
+                });
+                !initialized_at_decl && writes == 1
+            }
+            _ => false,
+        };
+        if !single_def {
+            binding.function_node = None;
         }
     }
     Resolution {

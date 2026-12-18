@@ -1001,7 +1001,7 @@ mod canonical_tests {
             "local function twice(x)return x*2 end function onTick()local unused=99 output.setNumber(1,twice(input.getNumber(1))+2*3)end",
             "-- 雪😀\r\nfunction onTick()output.setNumber(1,property.getNumber('速度'))end\r\n",
             "local function f(a,b)return a+b end x=f(1,200)y=f(3,200)",
-            "local unused=99 if false then output.setNumber(1,1)end",
+            "local unused=99 if false then x=1 end",
             "local _ENV=_ENV -- same lexical contract\nfunction onTick()output.setNumber(1,2)end",
             "",
         ] {

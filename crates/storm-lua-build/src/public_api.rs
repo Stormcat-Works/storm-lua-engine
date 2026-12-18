@@ -159,6 +159,18 @@ impl ApiCompileOptions {
                 return Err(format!("unknown optimization pass: {key}"));
             }
         }
+        if let Some(value) = self.numeric_tolerance {
+            if !value.abs.is_finite()
+                || value.abs < 0.0
+                || !value.rel.is_finite()
+                || value.rel < 0.0
+            {
+                return Err(
+                    "invalid-options: numericTolerance abs and rel must be finite and non-negative"
+                        .into(),
+                );
+            }
+        }
         let inferred_numeric_mode = self.numeric_mode.unwrap_or_else(|| {
             if self
                 .numeric_tolerance
@@ -180,6 +192,13 @@ impl ApiCompileOptions {
                 abs: value.abs,
                 rel: value.rel,
             })
+        };
+        let search_beam_width = match self.search_beam_width {
+            Some(w) if !w.is_finite() => {
+                return Err("invalid-options: searchBeamWidth must be a finite number".into());
+            }
+            Some(w) => w.trunc().clamp(1.0, 16.0) as u32,
+            None => 4,
         };
         Ok(CompileOptions {
             origin_source: self.source_map.unwrap_or(false).then(|| {
@@ -210,11 +229,7 @@ impl ApiCompileOptions {
                 ApiSearchMode::Exhaustive => SearchMode::Exhaustive,
                 ApiSearchMode::Fast => SearchMode::Fast,
             },
-            search_beam_width: self
-                .search_beam_width
-                .unwrap_or(4.0)
-                .trunc()
-                .clamp(1.0, 16.0) as u32,
+            search_beam_width,
             target_size: self.target_size,
         })
     }
@@ -394,6 +409,8 @@ fn options_error_code(error: &str) -> &'static str {
         codes::INVALID_SOURCE_NAME
     } else if error.starts_with("invalid-environment:") {
         codes::INVALID_ENVIRONMENT
+    } else if error.starts_with("invalid-options:") {
+        "invalid-options"
     } else {
         codes::UNKNOWN_OPTIMIZATION_PASS
     }
@@ -478,6 +495,14 @@ fn hazards_from_parsed(
         Severity::Error,
         None,
     );
+    if options.environment == storm_lua_spec::environment::EnvironmentProfile::Game {
+        for mut diag in
+            sw_restrict::scan_phase_restrictions("", ast, root, positions, Severity::Error)
+        {
+            diag.module = None;
+            diagnostics.push(diag);
+        }
+    }
     if let Some(reason) = storm_lua_analysis::environment_checks::lexical_reason(
         ast,
         options.environment,
@@ -863,7 +888,7 @@ impl ApiProjectCompileResult {
 /// テキストをそのまま転写するため、対応する行内では元ソースと同じ意味を保つ）。
 /// **逆引きできない場合は位置を捏造せず、`module`/`range` を落として位置なし診断にする**
 /// （悪性フォールバック回避: 誤った位置を出すくらいなら位置なしの方が安全）。
-fn remap_diagnostics_to_modules(
+pub(crate) fn remap_diagnostics_to_modules(
     diagnostics: Vec<Diagnostic>,
     project: &LuaProject,
     link: &LinkResult,
@@ -955,23 +980,100 @@ pub fn compile_project(
     if structural.has_blocking_error(project) {
         return ApiProjectCompileResult::structural_failure(structural.diagnostics);
     }
-    // Analyze each original module once for linking and restriction diagnostics.
-    // Unreachable module diagnostics are retained, with the same blocking rule.
+    // Analyze each original module once for environment diagnostics, plus used ambient
+    // modules (C-15). Phase restrictions for reachable modules are checked on the linked
+    // AST below so cross-module helpers called from onTick/onDraw work without false
+    // positives (C-04); unreachable modules keep per-module phase diagnostics for parity.
     let mut restrictions = Vec::new();
-    let written_globals = collect_written_global_names(structural.modules.values());
+    let reachable_modules = &structural.reachable_modules;
+    // C-15: Compute used ambient modules (transitive closure from reachable modules)
+    // first so `written_globals` reflects only reachable modules and injected ambient
+    // sources, never unreachable modules (SLE-08).
+    let mut used_ambient: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    let mut ambient_queue: std::collections::VecDeque<(String, String)> =
+        std::collections::VecDeque::new();
+    for key in reachable_modules {
+        if let Some(analysis) = structural.modules.get(key) {
+            for usage in &analysis.ambient_usages {
+                let amb_key = (usage.root.clone(), usage.member.clone());
+                if used_ambient.insert(amb_key.clone()) {
+                    ambient_queue.push_back(amb_key);
+                }
+            }
+        }
+    }
+    while let Some(amb_key) = ambient_queue.pop_front() {
+        if let Some(analysis) = structural.ambient_modules.get(&amb_key) {
+            for usage in &analysis.ambient_usages {
+                let next = (usage.root.clone(), usage.member.clone());
+                if used_ambient.insert(next.clone()) {
+                    ambient_queue.push_back(next);
+                }
+            }
+        }
+    }
+    let written_globals = collect_written_global_names(
+        structural
+            .modules
+            .iter()
+            .filter(|(key, _)| reachable_modules.contains(key.as_str()))
+            .map(|(_, analysis)| analysis)
+            .chain(
+                structural
+                    .ambient_modules
+                    .iter()
+                    .filter(|(pair, _)| used_ambient.contains(*pair))
+                    .map(|(_, analysis)| analysis),
+            ),
+    );
     for (key, analysis) in &structural.modules {
-        restrictions.extend(sw_restrict::scan_module_in_environment(
-            key,
-            analysis,
-            &written_globals,
-            Severity::Error,
+        restrictions.extend(storm_lua_analysis::environment_checks::diagnostics(
+            &analysis.ast,
+            analysis.root,
+            Some(&analysis.positions),
             core_options.environment,
             &core_options.host_bindings,
+            &written_globals,
+            Severity::Error,
+            Some(key.as_str()),
         ));
+        if !reachable_modules.contains(key.as_str())
+            && core_options.environment == storm_lua_spec::environment::EnvironmentProfile::Game
+        {
+            restrictions.extend(sw_restrict::scan_phase_restrictions(
+                key,
+                &analysis.ast,
+                analysis.root,
+                &analysis.positions,
+                Severity::Error,
+            ));
+        }
     }
-    if restrictions
-        .iter()
-        .any(|d| structural.is_blocking(project, d))
+    let mut ambient_blocking_error = false;
+    for amb_key in &used_ambient {
+        if let Some(analysis) = structural.ambient_modules.get(amb_key) {
+            let synthetic = format!("{}.{}", amb_key.0, amb_key.1);
+            let amb_diags = storm_lua_analysis::environment_checks::diagnostics(
+                &analysis.ast,
+                analysis.root,
+                Some(&analysis.positions),
+                core_options.environment,
+                &core_options.host_bindings,
+                &written_globals,
+                Severity::Error,
+                Some(synthetic.as_str()),
+            );
+            if amb_diags.iter().any(|d| d.severity == Severity::Error) {
+                ambient_blocking_error = true;
+            }
+            restrictions.extend(amb_diags);
+        }
+    }
+    if ambient_blocking_error
+        || restrictions
+            .iter()
+            .any(|d| structural.is_blocking(project, d))
     {
         let mut diagnostics = structural.diagnostics;
         diagnostics.extend(restrictions);
@@ -980,6 +1082,39 @@ pub fn compile_project(
     let mut link = crate::link::link_analyzed_project(&prepared.project, structural);
     if let Err(error) = prepared.exclude_removed_ranges(&mut link) {
         return ApiProjectCompileResult::compile_failure(error);
+    }
+    if let Some(linked_src) = link.linked_source.as_deref() {
+        if let Ok((linked_ast, linked_root, linked_positions)) =
+            parse_source_with_diagnostic_positions(linked_src)
+        {
+            let linked_written = written_globals_in_ast(&linked_ast, linked_root);
+            let mut linked_diags = storm_lua_analysis::environment_checks::diagnostics(
+                &linked_ast,
+                linked_root,
+                Some(&linked_positions),
+                core_options.environment,
+                &core_options.host_bindings,
+                &linked_written,
+                Severity::Error,
+                None,
+            );
+            if core_options.environment == storm_lua_spec::environment::EnvironmentProfile::Game {
+                linked_diags.extend(sw_restrict::scan_phase_restrictions(
+                    "",
+                    &linked_ast,
+                    linked_root,
+                    &linked_positions,
+                    Severity::Error,
+                ));
+            }
+            let remapped = remap_diagnostics_to_modules(linked_diags, project, &link);
+            if remapped.iter().any(|d| d.severity == Severity::Error) {
+                let mut diagnostics = link.diagnostics;
+                diagnostics.extend(restrictions);
+                diagnostics.extend(remapped);
+                return ApiProjectCompileResult::structural_failure(diagnostics);
+            }
+        }
     }
     // Load legality is judged per used module on its source, before any
     // pass can launder it (candidate S14, project path). Link wrapping
@@ -1114,6 +1249,20 @@ fn prepare_metadata<'a>(
         .map_err(|(name, error)| vec![Diagnostic::error("build-metadata", error).with_module(name)])
 }
 
+fn written_globals_in_ast(
+    ast: &storm_lua_syntax::Ast,
+    root: storm_lua_syntax::NodeId,
+) -> std::collections::HashSet<String> {
+    let resolution = storm_lua_analysis::resolver::resolve(ast, root);
+    let mut names = std::collections::HashSet::new();
+    for &(symbol, bid) in &resolution.globals {
+        if resolution.binding_write_counts[bid as usize] > 0 {
+            names.insert(ast.strings.get(symbol).to_string());
+        }
+    }
+    names
+}
+
 /// LB include-once build. Separate from the existing return-valued static linker.
 pub fn compile_lifeboat(
     project: &LuaProject,
@@ -1121,7 +1270,12 @@ pub fn compile_lifeboat(
 ) -> ApiProjectCompileResult {
     let core = match options.compile.to_core() {
         Ok(value) => value,
-        Err(error) => return ApiProjectCompileResult::compile_failure(error),
+        Err(error) => {
+            return ApiProjectCompileResult::structural_failure(vec![Diagnostic::error(
+                options_error_code(&error),
+                error,
+            )])
+        }
     };
     let prepared = match prepare_metadata(project, options.metadata_tag.as_deref()) {
         Ok(value) => value,
@@ -1147,15 +1301,51 @@ pub fn compile_lifeboat(
             ..Default::default()
         },
     );
-    let mut diagnostics = remap_diagnostics_to_modules(analysis.diagnostics, project, &link);
+    let is_game_env = core.environment == storm_lua_spec::environment::EnvironmentProfile::Game;
+    let mut raw_diagnostics: Vec<Diagnostic> = analysis
+        .diagnostics
+        .into_iter()
+        .filter(|d| {
+            d.code != codes::SW_UNAVAILABLE_GLOBAL
+                && (!is_game_env
+                    || !matches!(
+                        d.code,
+                        codes::INPUT_OUTSIDE_ONTICK
+                            | codes::OUTPUT_OUTSIDE_ONTICK
+                            | codes::SCREEN_OUTSIDE_ONDRAW
+                    ))
+        })
+        .collect();
+    // Run mandatory build checks at Severity::Error directly on the linked AST so
+    // warning-only `--@storm ignore(...)` comments cannot suppress them (SLE-07),
+    // and gate phase restrictions on EnvironmentProfile::Game (SLE-12).
+    if let Ok((linked_ast, linked_root, linked_positions)) =
+        parse_source_with_diagnostic_positions(source)
+    {
+        let linked_written = written_globals_in_ast(&linked_ast, linked_root);
+        raw_diagnostics.extend(storm_lua_analysis::environment_checks::diagnostics(
+            &linked_ast,
+            linked_root,
+            Some(&linked_positions),
+            core.environment,
+            &core.host_bindings,
+            &linked_written,
+            Severity::Error,
+            Some("linked"),
+        ));
+        if is_game_env {
+            raw_diagnostics.extend(sw_restrict::scan_phase_restrictions(
+                "linked",
+                &linked_ast,
+                linked_root,
+                &linked_positions,
+                Severity::Error,
+            ));
+        }
+    }
+    let mut diagnostics = remap_diagnostics_to_modules(raw_diagnostics, project, &link);
     for diagnostic in &mut diagnostics {
-        if matches!(
-            diagnostic.code,
-            "sw-unavailable-global"
-                | "syntax-error"
-                | "sw-screen-outside-ondraw"
-                | "sw-input-outside-ontick"
-        ) {
+        if diagnostic.code == codes::SYNTAX_ERROR {
             diagnostic.severity = Severity::Error;
         }
     }
@@ -1664,17 +1854,58 @@ mod shared_project_analysis_tests {
             Err(error) => return ApiProjectCompileResult::structural_failure(error),
         };
         let structural = analyze_structure(&prepared.project);
-        let written_globals = collect_written_global_names(structural.modules.values());
+        let reachable_modules = &structural.reachable_modules;
+        let written_globals = collect_written_global_names(
+            structural
+                .modules
+                .iter()
+                .filter(|(key, _)| reachable_modules.contains(key.as_str()))
+                .map(|(_, analysis)| analysis),
+        );
         for (key, analysis) in &structural.modules {
             link.diagnostics
-                .extend(sw_restrict::scan_module_in_environment(
-                    key,
-                    analysis,
-                    &written_globals,
-                    Severity::Error,
+                .extend(storm_lua_analysis::environment_checks::diagnostics(
+                    &analysis.ast,
+                    analysis.root,
+                    Some(&analysis.positions),
                     core_options.environment,
                     &core_options.host_bindings,
+                    &written_globals,
+                    Severity::Error,
+                    Some(key.as_str()),
                 ));
+            if !reachable_modules.contains(key.as_str())
+                && core_options.environment == storm_lua_spec::environment::EnvironmentProfile::Game
+            {
+                link.diagnostics
+                    .extend(sw_restrict::scan_phase_restrictions(
+                        key,
+                        &analysis.ast,
+                        analysis.root,
+                        &analysis.positions,
+                        Severity::Error,
+                    ));
+            }
+        }
+        if core_options.environment == storm_lua_spec::environment::EnvironmentProfile::Game {
+            if let Some(linked_src) = link.linked_source.as_deref() {
+                if let Ok((linked_ast, linked_root, linked_positions)) =
+                    parse_source_with_diagnostic_positions(linked_src)
+                {
+                    let phase_diags = sw_restrict::scan_phase_restrictions(
+                        "",
+                        &linked_ast,
+                        linked_root,
+                        &linked_positions,
+                        Severity::Error,
+                    );
+                    let remapped = remap_diagnostics_to_modules(phase_diags, project, &link);
+                    if remapped.iter().any(|d| d.severity == Severity::Error) {
+                        link.diagnostics.extend(remapped);
+                        return ApiProjectCompileResult::structural_failure(link.diagnostics);
+                    }
+                }
+            }
         }
         // ok/失敗判定は entry から到達するモジュールの error のみで決める（タスク2）。
         // 到達不能モジュールの error は診断に残したまま、リンクは成功扱いを続ける。

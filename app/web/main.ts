@@ -2,6 +2,7 @@ import './style.css';
 import {MapPanel} from './map-panel.js';
 import {inspectionState,parseWorkspace,historyRecords,savedFrame} from '../shared/workspace.js';
 import {readState,writeState} from './storage.js';
+import {RuntimeClient} from './runtime-client.js';
 import {artifact} from '../shared/source-map.js';
 import {CanvasPresenter} from '@stormcat-works/storm-lua-engine/canvas';
 import {CompilerWorkerClient} from '@stormcat-works/storm-lua-engine/compiler-worker';
@@ -107,12 +108,6 @@ function renderResults():void {
  const lastRow=root.lastElementChild as HTMLElement|null;root.scrollTop=lastRow?.offsetTop??0;
 }
 function latestCode():string|undefined {for(const result of history.slice().reverse()){if(result.value&&typeof result.value==='object'){const v=result.value as Record<string,unknown>;if(v['ok']===true&&typeof v['code']==='string')return v['code'];}}return undefined;}
-class RuntimeClient {
- #counter=1;readonly #pending=new Map<number,{resolve(v:unknown):void;reject(e:Error):void}>();
- constructor(readonly worker:Worker){worker.addEventListener('message',e=>{const r=e.data as {id?:number;ok?:boolean;value?:unknown;error?:string};if(r.id===undefined)return;const p=this.#pending.get(r.id);if(!p)return;this.#pending.delete(r.id);if(r.ok)p.resolve(r.value);else p.reject(new Error(r.error??'Worker失敗'));});worker.addEventListener('error',e=>this.dispose(new Error(e.message)));worker.addEventListener('messageerror',()=>this.dispose(new Error('Workerの値を読み取れません')));}
- request(command:Command):Promise<unknown>{const id=this.#counter++;return new Promise((resolve,reject)=>{this.#pending.set(id,{resolve,reject});try{this.worker.postMessage({kind:'command',id,command});}catch(error){this.#pending.delete(id);reject(error);}});}
- dispose(error=new Error('実行を中断しました')):void {for(const p of this.#pending.values())p.reject(error);this.#pending.clear();this.worker.terminate();}
-}
 let runtime:RuntimeClient|undefined,compiler:CompilerWorkerClient|undefined,compilerWorker:Worker|undefined;
 const pendingInitializations = new Set<(reason: Error) => void>();
 function ready(worker:Worker,options:unknown):Promise<void>{
@@ -120,7 +115,7 @@ function ready(worker:Worker,options:unknown):Promise<void>{
   const cleanup=()=>{worker.removeEventListener('message',done);worker.removeEventListener('error',fail);worker.removeEventListener('messageerror',decodeFailure);pendingInitializations.delete(cancel);};
   const cancel=(reason:Error)=>{cleanup();reject(reason);};
   const done=(event:MessageEvent)=>{if(event.data?.kind==='ready'){cleanup();resolve();}};
-  const fail=(event:ErrorEvent)=>cancel(new Error(event.message));
+  const fail=(event:ErrorEvent)=>cancel(new Error(event.message||'Worker失敗'));
   const decodeFailure=()=>cancel(new Error('Worker初期化の応答を読み取れません'));
   pendingInitializations.add(cancel);worker.addEventListener('message',done);worker.addEventListener('error',fail);worker.addEventListener('messageerror',decodeFailure);
   try{worker.postMessage({kind:'init',options});}catch(error){cancel(new Error(errorMessage(error)));}
@@ -136,15 +131,19 @@ async function ensureCompiler():Promise<CompilerWorkerClient>{
  if(compilerReady)return compilerReady;
  const base=new URL('./engine/',document.baseURI);const w=new Worker(new URL('./compiler.worker.ts',import.meta.url),{type:'module'});
  compilerWorker=w;const client=new CompilerWorkerClient(w);compiler=client;
- compilerReady=ready(w,{moduleUrl:new URL('compiler/compiler.js',base).href,wasmUrl:new URL('compiler/compiler_bg.wasm',base).href}).then(()=>client);
- return compilerReady;
+ const clear=()=>{if(compiler===client){compiler=undefined;compilerWorker=undefined;compilerReady=undefined;}w.terminate();};
+ w.addEventListener('error',clear);w.addEventListener('messageerror',clear);
+ const pending=ready(w,{moduleUrl:new URL('compiler/compiler.js',base).href,wasmUrl:new URL('compiler/compiler_bg.wasm',base).href}).then(()=>client,error=>{clear();client.dispose(error instanceof Error?error:new Error(errorMessage(error)));w.terminate();throw error;});
+ compilerReady=pending;
+ return pending;
 }
 async function ensureRuntime():Promise<RuntimeClient>{
  if(runtimeReady)return runtimeReady;
  const base=new URL('./engine/',document.baseURI),w=new Worker(new URL('./runtime.worker.ts',import.meta.url),{type:'module'});
- const client=new RuntimeClient(w);runtime=client;
- runtimeReady=ready(w,{runtime:{moduleUrl:new URL('storm_lua_wasm.js',base).href,wasmUrl:new URL('storm_lua_wasm.wasm',base).href},compiler:{moduleUrl:new URL('compiler/compiler.js',base).href,wasmUrl:new URL('compiler/compiler_bg.wasm',base).href},raster:{wasmUrl:new URL('screen.wasm',base).href}}).then(()=>client);
- return runtimeReady;
+ const client=new RuntimeClient(w,()=>{if(runtime===client){runtime=undefined;runtimeReady=undefined;}});runtime=client;
+ const pending=ready(w,{runtime:{moduleUrl:new URL('storm_lua_wasm.js',base).href,wasmUrl:new URL('storm_lua_wasm.wasm',base).href},compiler:{moduleUrl:new URL('compiler/compiler.js',base).href,wasmUrl:new URL('compiler/compiler_bg.wasm',base).href},raster:{wasmUrl:new URL('screen.wasm',base).href}}).then(()=>client,error=>{client.dispose(error instanceof Error?error:new Error(errorMessage(error)));throw error;});
+ runtimeReady=pending;
+ return pending;
 }
 async function mapTask<T>(task:(current:()=>boolean)=>Promise<T>):Promise<T>{
  if(working)throw new Error('別の操作を実行中です');const token=generation;busy(true);clearError();status('実行中','running');

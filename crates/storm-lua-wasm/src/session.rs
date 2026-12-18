@@ -278,19 +278,30 @@ impl Session {
     ) -> Result<Status, BridgeError> {
         self.idle()?;
         self.vm.vehicle()?;
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return Err(BridgeError::new(
+                Status::InvalidArgument,
+                "invalid monitor size",
+            ));
+        }
         let twice = margin.checked_mul(2).ok_or(ScreenError::InvalidSize)?;
         let output = (
             width.checked_add(twice).ok_or(ScreenError::InvalidSize)?,
             height.checked_add(twice).ok_or(ScreenError::InvalidSize)?,
         );
-        self.advance_epoch()?;
-        if self
+        let new_raster = if self
             .raster
             .as_ref()
             .is_none_or(|r| r.dimensions() != output || r.margin() != margin)
         {
             let mut raster = ScreenRaster::with_margin(width, height, margin)?;
             raster.set_map_provider(self.map_host.map(map_provider));
+            Some(raster)
+        } else {
+            None
+        };
+        self.advance_epoch()?;
+        if let Some(raster) = new_raster {
             self.raster = Some(raster);
         }
         let raster = self
@@ -353,5 +364,71 @@ impl Session {
                 Ok(outcome(value))
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::services::create_vehicle;
+
+    #[test]
+    fn w02_invalid_draw_dimensions_preserve_epoch_raster_and_drawing_state() {
+        let handle = create_vehicle(100_000, 4 * 1024 * 1024, 0, b"{}").expect("create_vehicle");
+        let handle = handle as u32;
+        with(handle, |s| {
+            s.vm.load(b"function onDraw() end", "=w02_test")
+                .map_err(convert)
+        })
+        .expect("load");
+        let status = with(handle, |s| s.call_draw("onDraw", &[], 32, 32)).expect("initial draw");
+        assert_eq!(status, Status::Ok);
+
+        let (epoch_before, raster_before, drawing_before) = with(handle, |s| {
+            Ok((
+                s.epoch,
+                s.raster.as_ref().map(|r| (r.dimensions(), r.margin())),
+                s.drawing,
+            ))
+        })
+        .expect("inspect before");
+        assert_eq!(raster_before, Some(((32, 32), 0)));
+        assert!(drawing_before);
+
+        // Zero dimensions without margin
+        let err = with(handle, |s| s.call_draw("onDraw", &[], 0, 0)).expect_err("0x0 must fail");
+        assert_eq!(err.status, Status::InvalidArgument);
+
+        // Zero logical width with non-zero margin
+        let err = with(handle, |s| s.call_draw_with_margin("onDraw", &[], 0, 10, 5))
+            .expect_err("0x10 margin 5 must fail");
+        assert_eq!(err.status, Status::InvalidArgument);
+
+        // Exceeds 4096 logical width
+        let err =
+            with(handle, |s| s.call_draw("onDraw", &[], 4097, 32)).expect_err("4097x32 must fail");
+        assert_eq!(err.status, Status::InvalidArgument);
+
+        // Valid logical dimensions but margin pushes output over 4096
+        let err = with(handle, |s| {
+            s.call_draw_with_margin("onDraw", &[], 4096, 32, 1)
+        })
+        .expect_err("4096 + margin 1 must fail");
+        assert_eq!(err.status, Status::InvalidArgument);
+
+        let (epoch_after, raster_after, drawing_after) = with(handle, |s| {
+            Ok((
+                s.epoch,
+                s.raster.as_ref().map(|r| (r.dimensions(), r.margin())),
+                s.drawing,
+            ))
+        })
+        .expect("inspect after");
+        assert_eq!(epoch_after, epoch_before);
+        assert_eq!(raster_after, raster_before);
+        assert_eq!(drawing_after, drawing_before);
+
+        dispose(handle).expect("dispose");
     }
 }

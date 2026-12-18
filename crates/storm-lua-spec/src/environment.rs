@@ -45,6 +45,35 @@ pub const GAME_UNAVAILABLE: &[&str] = &[
     "collectgarbage",
     "package",
     "_G",
+    "utf8",
+    "_VERSION",
+    "setfenv",
+    "getfenv",
+    "bit32",
+];
+/// Globals belonging exclusively to non-Vehicle environments (verified from binary `register_functions()`).
+pub const VEHICLE_UNAVAILABLE_CROSS_ENV: &[&str] =
+    &["server", "matrix", "g_savedata", "parser", "component"];
+/// Globals belonging exclusively to non-Addon environments (verified from binary `register_functions()`).
+pub const ADDON_UNAVAILABLE_CROSS_ENV: &[&str] = &[
+    "screen",
+    "output",
+    "input",
+    "map",
+    "async",
+    "parser",
+    "component",
+];
+/// Globals belonging exclusively to non-Component environments (verified from binary `register_functions()`).
+pub const COMPONENT_UNAVAILABLE_CROSS_ENV: &[&str] = &[
+    "server",
+    "g_savedata",
+    "property",
+    "screen",
+    "output",
+    "input",
+    "map",
+    "async",
 ];
 /// Builtin roots visible to a Vehicle script, including the restricted logging table.
 pub const VEHICLE_ROOTS: &[&str] = &[
@@ -57,16 +86,17 @@ impl EnvironmentProfile {
         GAME_UNAVAILABLE.contains(&name)
             && !(self == Self::Extended && EXTENDED_FUNCTIONS.contains(&name))
     }
-    /// Addon-specific base-function availability. `select` は実ゲームでは
-    /// Vehicle/Addonの両クラスとも不在のため、現在は `is_unavailable` と同一です。
-    pub fn is_addon_unavailable(self, name: &str) -> bool {
-        self.is_unavailable(name)
+    /// Vehicle-specific unavailable globals (shared unavailable builtins plus cross-environment roots).
+    pub fn is_vehicle_unavailable(self, name: &str) -> bool {
+        self.is_unavailable(name) || VEHICLE_UNAVAILABLE_CROSS_ENV.contains(&name)
     }
-    /// Component Mod base-function availability. select is absent from the
-    /// shared game environment itself (E13), so this currently matches
-    /// the base predicate.
+    /// Addon-specific unavailable globals (shared unavailable builtins plus cross-environment roots).
+    pub fn is_addon_unavailable(self, name: &str) -> bool {
+        self.is_unavailable(name) || ADDON_UNAVAILABLE_CROSS_ENV.contains(&name)
+    }
+    /// Component Mod unavailable globals (shared unavailable builtins plus cross-environment roots).
     pub fn is_component_unavailable(self, name: &str) -> bool {
-        self.is_unavailable(name)
+        self.is_unavailable(name) || COMPONENT_UNAVAILABLE_CROSS_ENV.contains(&name)
     }
     /// Stable wire/profile identifier.
     pub fn as_str(self) -> &'static str {
@@ -117,3 +147,104 @@ pub const COMPONENT_CALLBACKS: &[&str] = &[
     "onRender",
     "onRemoveFromSimulation",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_unavailable_includes_absent_lua_53_and_51_globals() {
+        for name in ["utf8", "_VERSION", "setfenv", "getfenv", "bit32"] {
+            assert!(
+                GAME_UNAVAILABLE.contains(&name),
+                "{name} must be in GAME_UNAVAILABLE"
+            );
+            assert!(EnvironmentProfile::Game.is_unavailable(name));
+            assert!(EnvironmentProfile::Extended.is_unavailable(name));
+        }
+    }
+
+    #[test]
+    fn vehicle_unavailable_flags_base_and_cross_env_globals() {
+        for name in [
+            "server",
+            "matrix",
+            "g_savedata",
+            "parser",
+            "component",
+            "utf8",
+            "os",
+        ] {
+            assert!(
+                EnvironmentProfile::Game.is_vehicle_unavailable(name),
+                "expected {name} to be unavailable in Vehicle"
+            );
+        }
+        for name in [
+            "screen", "output", "input", "map", "async", "property", "math",
+        ] {
+            assert!(
+                !EnvironmentProfile::Game.is_vehicle_unavailable(name),
+                "expected {name} to be available in Vehicle"
+            );
+        }
+        assert!(!EnvironmentProfile::Extended.is_vehicle_unavailable("pcall"));
+        assert!(EnvironmentProfile::Extended.is_vehicle_unavailable("server"));
+    }
+
+    #[test]
+    fn addon_unavailable_flags_base_and_cross_env_globals() {
+        for name in [
+            "screen",
+            "output",
+            "input",
+            "map",
+            "async",
+            "parser",
+            "component",
+            "_VERSION",
+            "io",
+        ] {
+            assert!(
+                EnvironmentProfile::Game.is_addon_unavailable(name),
+                "expected {name} to be unavailable in Addon"
+            );
+        }
+        for name in ["server", "matrix", "g_savedata", "property", "math"] {
+            assert!(
+                !EnvironmentProfile::Game.is_addon_unavailable(name),
+                "expected {name} to be available in Addon"
+            );
+        }
+        assert!(!EnvironmentProfile::Extended.is_addon_unavailable("pcall"));
+        assert!(EnvironmentProfile::Extended.is_addon_unavailable("screen"));
+    }
+
+    #[test]
+    fn component_unavailable_flags_base_and_cross_env_globals() {
+        for name in [
+            "server",
+            "g_savedata",
+            "property",
+            "screen",
+            "output",
+            "input",
+            "map",
+            "async",
+            "bit32",
+        ] {
+            assert!(
+                EnvironmentProfile::Game.is_component_unavailable(name),
+                "expected {name} to be unavailable in Component"
+            );
+        }
+        for name in ["matrix", "parser", "component", "math", "string"] {
+            assert!(
+                !EnvironmentProfile::Game.is_component_unavailable(name),
+                "expected {name} to be available in Component"
+            );
+        }
+        assert!(!EnvironmentProfile::Extended.is_component_unavailable("pcall"));
+        assert!(EnvironmentProfile::Extended.is_component_unavailable("server"));
+    }
+}

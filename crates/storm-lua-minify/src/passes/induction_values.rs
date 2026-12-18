@@ -79,6 +79,7 @@ fn fold_integer_induction_calls_impl(
         res,
         &integer_bids,
         root,
+        false,
         &mut folded,
     );
     (new_ast, new_root, folded)
@@ -98,6 +99,7 @@ pub fn fold_integer_induction_calls(ast: &mut Ast, root: NodeId) -> PassResult {
 }
 
 /// 再帰的書き換え。`source_ast` は解析用の不変参照、`new_ast` は書き換え先（TS mapNode）。
+#[allow(clippy::too_many_arguments)]
 fn rewrite(
     new_ast: &mut Ast,
     source_ast: &Ast,
@@ -105,10 +107,27 @@ fn rewrite(
     res: &Resolution,
     integer_bids: &[bool],
     id: NodeId,
+    in_callstat: bool,
     folded: &mut usize,
 ) -> NodeId {
     let node = new_ast.nodes[id as usize].clone();
     match &node {
+        Node::Callstat(call) => {
+            let new_call = rewrite(
+                new_ast,
+                source_ast,
+                analyzer,
+                res,
+                integer_bids,
+                *call,
+                true,
+                folded,
+            );
+            new_ast
+                .nodes
+                .rewrite(id, Node::Callstat(new_call), "integer-loop-call-folding");
+            id
+        }
         Node::Call(fn_, args, method) => {
             let new_fn = rewrite(
                 new_ast,
@@ -117,6 +136,7 @@ fn rewrite(
                 res,
                 integer_bids,
                 *fn_,
+                false,
                 folded,
             );
             let mut new_args = Vec::with_capacity(args.len());
@@ -128,11 +148,14 @@ fn rewrite(
                     res,
                     integer_bids,
                     *a,
+                    false,
                     folded,
                 ));
             }
             // 引数 1 つ・メソッドなし・fn が math.floor・引数が誘導変数のとき fold
-            if new_args.len() == 1
+            // Callstat 直下の呼び出しは非呼び出し式に置換すると構文エラーになるため除外
+            if !in_callstat
+                && new_args.len() == 1
                 && method.is_none()
                 && analyzer.resolve_builtin_reference(*fn_) == Some("math.floor".to_string())
             {
@@ -151,7 +174,16 @@ fn rewrite(
         }
         _ => {
             let (new_node, _) = storm_lua_syntax::ast_utils::map_children(&node, &mut |c| {
-                rewrite(new_ast, source_ast, analyzer, res, integer_bids, c, folded)
+                rewrite(
+                    new_ast,
+                    source_ast,
+                    analyzer,
+                    res,
+                    integer_bids,
+                    c,
+                    false,
+                    folded,
+                )
             });
             new_ast
                 .nodes

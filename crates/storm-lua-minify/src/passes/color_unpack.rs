@@ -161,68 +161,76 @@ pub fn specialize_color_unpack_helpers(ast: &mut Ast, root: NodeId) -> PassResul
         helpers.insert(info.bid, info.clone());
     }
 
-    // `node_write` only marks writes to the table binding itself.  Indexed
-    // writes (including a simple alias) must also invalidate specialization:
-    // table.unpack observes the current element values at call time.
-    let mut aliases = HashMap::<BindingId, BindingId>::new();
+    // A color table binding is safe to constant-unpack only if it is never
+    // reassigned, never indexed-written, and never escapes (via local/assign
+    // aliasing, table.insert/table.remove/arbitrary calls, table literals,
+    // returns, etc.). Only direct read-only positions preserve immutability.
+    let mut written_index_nodes = HashSet::<NodeId>::new();
     for node in &nodes {
-        let Node::Assign(targets, expressions) = source.node(*node) else {
-            continue;
-        };
-        for (target, expression) in targets.iter().zip(expressions) {
-            if !matches!(source.node(*target), Node::Name(_))
-                || !matches!(source.node(*expression), Node::Name(_))
-            {
-                continue;
+        match source.node(*node) {
+            Node::Assign(targets, _) => {
+                for target in targets {
+                    if matches!(source.node(*target), Node::Index(..)) {
+                        written_index_nodes.insert(*target);
+                    }
+                }
             }
-            let (Some(target_bid), Some(source_bid)) =
-                (bid_of(&res, *target), bid_of(&res, *expression))
-            else {
-                continue;
-            };
-            if table_bindings.contains_key(&source_bid) {
-                aliases.insert(target_bid, source_bid);
+            Node::Funcstat(target, _) => {
+                if matches!(source.node(*target), Node::Index(..)) {
+                    written_index_nodes.insert(*target);
+                }
             }
+            _ => {}
         }
     }
-    let root_table = |mut bid: BindingId| {
-        let mut seen = HashSet::new();
-        while let Some(next) = aliases.get(&bid).copied() {
-            if !seen.insert(bid) {
-                break;
+    let mut safe_name_nodes = HashSet::<NodeId>::new();
+    for node in &nodes {
+        match source.node(*node) {
+            Node::Call(function, arguments, None) => {
+                if arguments.len() == 1 && matches!(source.node(arguments[0]), Node::Name(_)) {
+                    let is_helper = matches!(source.node(*function), Node::Name(_))
+                        && bid_of(&res, *function).is_some_and(|bid| helpers.contains_key(&bid));
+                    if is_helper {
+                        safe_name_nodes.insert(arguments[0]);
+                    }
+                }
+                if !arguments.is_empty()
+                    && matches!(source.node(arguments[0]), Node::Name(_))
+                    && analyzer.resolve_builtin_reference(*function).as_deref()
+                        == Some("table.unpack")
+                {
+                    safe_name_nodes.insert(arguments[0]);
+                }
             }
-            bid = next;
+            Node::Index(object, _, _)
+                if !written_index_nodes.contains(node)
+                    && matches!(source.node(*object), Node::Name(_)) =>
+            {
+                safe_name_nodes.insert(*object);
+            }
+            Node::Un(op, operand)
+                if op == "#" && matches!(source.node(*operand), Node::Name(_)) =>
+            {
+                safe_name_nodes.insert(*operand);
+            }
+            _ => {}
         }
-        bid
-    };
+    }
     let mut mutable_tables = HashSet::<BindingId>::new();
     for node in &nodes {
-        if matches!(source.node(*node), Node::Name(_))
-            && res.node_write.get(*node as usize).copied().unwrap_or(false)
-        {
-            if let Some(bid) = bid_of(&res, *node).map(root_table) {
-                if table_bindings.contains_key(&bid) {
-                    mutable_tables.insert(bid);
-                }
-            }
+        if !matches!(source.node(*node), Node::Name(_)) {
+            continue;
         }
-        let Node::Assign(targets, _) = source.node(*node) else {
+        let Some(bid) = bid_of(&res, *node) else {
             continue;
         };
-        for target in targets {
-            let mut target_nodes = Vec::new();
-            storm_lua_syntax::ast_utils::walk(&source, *target, &mut |id| target_nodes.push(id));
-            for target_node in target_nodes {
-                let Node::Index(object, _, _) = source.node(target_node) else {
-                    continue;
-                };
-                let Some(bid) = bid_of(&res, *object).map(root_table) else {
-                    continue;
-                };
-                if table_bindings.contains_key(&bid) {
-                    mutable_tables.insert(bid);
-                }
-            }
+        if !table_bindings.contains_key(&bid) {
+            continue;
+        }
+        if res.node_write.get(*node as usize).copied().unwrap_or(false)
+            || !safe_name_nodes.contains(node)
+        {
+            mutable_tables.insert(bid);
         }
     }
     table_bindings.retain(|bid, _| !mutable_tables.contains(bid));

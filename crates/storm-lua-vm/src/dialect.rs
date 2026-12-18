@@ -90,7 +90,7 @@ pub fn rewrite(source: &[u8]) -> Result<Cow<'_, [u8]>, String> {
 fn rewrite_impl(source: &[u8]) -> Cow<'_, [u8]> {
     let mut current: Vec<u8> = source.to_vec();
     // (b) は1回の包みごとに再解析する（オフセットがずれるため）。
-    for _ in 0..64 {
+    for _ in 0..1024 {
         let Some(tokens) = tokenize(&current) else {
             break;
         };
@@ -245,15 +245,15 @@ fn tokenize(source: &[u8]) -> Option<Vec<Token>> {
     let mut toks = Vec::new();
     let mut i = 0usize;
     let n = source.len();
-    // shebang は PUC と同様に読み飛ばす。
-    if n > 0 && source[0] == b'#' {
-        while i < n && source[i] != b'\n' {
-            i += 1;
-        }
-    }
-    // UTF-8 BOM
+    // UTF-8 BOM は shebang より先に読み飛ばす（PUC と同様）。
     if source.starts_with(b"\xef\xbb\xbf") {
         i = 3;
+    }
+    // shebang は PUC と同様に読み飛ばす。
+    if i < n && source[i] == b'#' {
+        while i < n && source[i] != b'\n' && source[i] != b'\r' {
+            i += 1;
+        }
     }
     while i < n {
         let c = source[i];
@@ -270,7 +270,7 @@ fn tokenize(source: &[u8]) -> Option<Vec<Token>> {
                         continue;
                     }
                 }
-                while j < n && source[j] != b'\n' {
+                while j < n && source[j] != b'\n' && source[j] != b'\r' {
                     j += 1;
                 }
                 i = j;
@@ -281,9 +281,40 @@ fn tokenize(source: &[u8]) -> Option<Vec<Token>> {
                 while j < n {
                     match source[j] {
                         b'\\' => {
-                            j += 2;
+                            j += 1;
+                            if j >= n {
+                                return None;
+                            }
+                            match source[j] {
+                                b'\r' => {
+                                    j += 1;
+                                    if j < n && source[j] == b'\n' {
+                                        j += 1;
+                                    }
+                                }
+                                b'\n' => {
+                                    j += 1;
+                                    if j < n && source[j] == b'\r' {
+                                        j += 1;
+                                    }
+                                }
+                                b'z' => {
+                                    j += 1;
+                                    while j < n
+                                        && matches!(
+                                            source[j],
+                                            b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c
+                                        )
+                                    {
+                                        j += 1;
+                                    }
+                                }
+                                _ => {
+                                    j += 1;
+                                }
+                            }
                         }
-                        b'\n' => return None,
+                        b'\n' | b'\r' => return None,
                         x if x == c => {
                             j += 1;
                             closed = true;
@@ -313,16 +344,22 @@ fn tokenize(source: &[u8]) -> Option<Vec<Token>> {
                 });
                 i = end;
             }
-            b'0'..=b'9' => {
+            b'0'..=b'9' | b'.'
+                if c.is_ascii_digit() || (i + 1 < n && source[i + 1].is_ascii_digit()) =>
+            {
+                let is_hex =
+                    c == b'0' && i + 1 < n && (source[i + 1] == b'x' || source[i + 1] == b'X');
                 let mut j = i;
                 while j < n {
                     let d = source[j];
                     if d.is_ascii_alphanumeric() || d == b'.' || d == b'_' {
                         j += 1;
-                        if (d == b'e' || d == b'E' || d == b'p' || d == b'P')
-                            && j < n
-                            && (source[j] == b'+' || source[j] == b'-')
-                        {
+                        let is_exp = if is_hex {
+                            d == b'p' || d == b'P'
+                        } else {
+                            d == b'e' || d == b'E'
+                        };
+                        if is_exp && j < n && (source[j] == b'+' || source[j] == b'-') {
                             j += 1;
                         }
                     } else {
@@ -402,8 +439,12 @@ fn long_bracket_end(source: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     j += 1;
-    if j < n && source[j] == b'\n' {
+    if j < n && (source[j] == b'\n' || source[j] == b'\r') {
+        let first = source[j];
         j += 1;
+        if j < n && (source[j] == b'\n' || source[j] == b'\r') && source[j] != first {
+            j += 1;
+        }
     }
     let mut k = j;
     while k < n {
@@ -494,11 +535,17 @@ enum Target {
         base_last: usize,
         key: IndexKey,
         /// base が単一の名前トークンで、その束縛が同一関数のローカル
-        /// または upvalue のとき true。PUC はその場合 base をストア時点で
-        /// 読む（レジスタ／セル）ため、右辺より先に凍結してはならない
-        /// （Q09）。鎖の途中やグローバル名の base は左辺走査で実体化
-        /// されるため false（凍結が正しい）。
+        /// または upvalue のとき true（括弧付き単一ローカル `(t)` も
+        /// PUC の `luaK_dischargevars` が `VLOCAL` を維持するため true）。
+        /// PUC はその場合 base をストア時点で読む（レジスタ／セル）ため、
+        /// 右辺より先に凍結してはならない（Q09）。鎖の途中、グローバル名、
+        /// 括弧付き upvalue や呼出式 base は左辺走査で実体化されるため
+        /// false（凍結が正しい）。
         base_late: bool,
+        /// base が（何重かの括弧を剥がして）単一の名前の場合、その名前
+        /// トークンの範囲。括弧付き単一ローカル base の競合判定と
+        /// スナップショットに使う。
+        base_name_span: Option<(usize, usize)>,
         /// キーが単一の名前トークンで、その束縛が同一関数のローカルの
         /// とき true。PUC はその場合キーをストア時点でレジスタから読む。
         /// upvalue／グローバルのキーは左辺走査でレジスタへ読み出される
@@ -1097,6 +1144,7 @@ impl<'a> Parser<'a> {
                     base_last: base_span.1,
                     key: IndexKey::Dot(key),
                     base_late: false,
+                    base_name_span: None,
                     key_late: false,
                     key_name_span: None,
                 });
@@ -1114,6 +1162,7 @@ impl<'a> Parser<'a> {
                     base_last: base_span.1,
                     key: IndexKey::Bracket(j + 1, key_end),
                     base_late: false,
+                    base_name_span: None,
                     key_late: false,
                     key_name_span: None,
                 });
@@ -1138,30 +1187,34 @@ impl<'a> Parser<'a> {
         match current {
             Some(mut t) => {
                 // 最終形について Q09 の評価時点分類を行う。
-                let (base_late, key_late, key_name_span) = match &t {
+                let (base_late, base_name_span, key_late, key_name_span) = match &t {
                     Target::Index {
                         base_first,
                         base_last,
                         key,
                         ..
                     } => {
-                        let base_name = if *base_last == *base_first + 1
-                            && self.toks[*base_first].kind == Tok::Name
-                        {
-                            Some(self.tok_text(*base_first))
-                        } else {
-                            None
-                        };
-                        let base_late = match base_name {
-                            Some(name) => {
+                        let base_name_span =
+                            stripped_single_name(self.source, self.toks, *base_first, *base_last);
+                        let base_parenthesized = self.is_op(*base_first, "(");
+                        let base_late = match base_name_span {
+                            Some((f, _)) => {
+                                let name = self.tok_text(f);
                                 let resolved = self.resolve(name);
-                                matches!(resolved, Resolved::Local | Resolved::Upvalue)
-                                    // 暗黙の `_ENV` base は環境 upvalue
-                                    // そのものであり、PUC はストア時点で
-                                    // 読む（T06 形状B）。ローカルの
-                                    // `_ENV` で覆われている場合は通常の
-                                    // ローカル base として既に late。
-                                    || (name == "_ENV" && resolved == Resolved::Global)
+                                if base_parenthesized {
+                                    // PUC の `primaryexp` は `)` で `luaK_dischargevars` を呼ぶ。
+                                    // `VLOCAL` はレジスタ参照のまま残るが、`VUPVAL` / `VINDEXED`
+                                    // は左辺走査でレジスタへ実体化される。
+                                    resolved == Resolved::Local
+                                } else {
+                                    matches!(resolved, Resolved::Local | Resolved::Upvalue)
+                                        // 暗黙の `_ENV` base は環境 upvalue
+                                        // そのものであり、PUC はストア時点で
+                                        // 読む（T06 形状B）。ローカルの
+                                        // `_ENV` で覆われている場合は通常の
+                                        // ローカル base として既に late。
+                                        || (name == "_ENV" && resolved == Resolved::Global)
+                                }
                             }
                             None => false,
                         };
@@ -1178,18 +1231,20 @@ impl<'a> Parser<'a> {
                             Some((f, _)) => self.resolve(self.tok_text(f)) == Resolved::Local,
                             None => false,
                         };
-                        (base_late, key_late, key_name_span)
+                        (base_late, base_name_span, key_late, key_name_span)
                     }
-                    Target::Name { .. } => (false, false, None),
+                    Target::Name { .. } => (false, None, false, None),
                 };
                 if let Target::Index {
                     base_late: b,
+                    base_name_span: bn,
                     key_late: k,
                     key_name_span: s,
                     ..
                 } = &mut t
                 {
                     *b = base_late;
+                    *bn = base_name_span;
                     *k = key_late;
                     *s = key_name_span;
                 }
@@ -1659,6 +1714,171 @@ fn target_identity(source: &[u8], toks: &[Token], t: &Target) -> String {
     }
 }
 
+enum StaticKey {
+    String(Vec<u8>),
+    Number(f64),
+    Dynamic,
+}
+
+fn strip_parens_range(source: &[u8], toks: &[Token], mut f: usize, mut l: usize) -> (usize, usize) {
+    while l > f + 1
+        && toks[f].kind == Tok::Op
+        && text(source, &toks[f]) == "("
+        && toks[l - 1].kind == Tok::Op
+        && text(source, &toks[l - 1]) == ")"
+    {
+        let mut depth = 0usize;
+        let mut matched_end = false;
+        for (idx, tok) in toks[f..l].iter().enumerate() {
+            if tok.kind == Tok::Op {
+                match text(source, tok) {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            matched_end = idx == (l - f - 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !matched_end {
+            break;
+        }
+        f += 1;
+        l -= 1;
+    }
+    (f, l)
+}
+
+fn parse_simple_lua_string(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() >= 2 && (raw[0] == b'"' || raw[0] == b'\'') && raw[raw.len() - 1] == raw[0] {
+        let inner = &raw[1..raw.len() - 1];
+        if inner.contains(&b'\\') {
+            return None;
+        }
+        return Some(inner.to_vec());
+    }
+    if raw.starts_with(b"[") {
+        let mut eq = 0usize;
+        while 1 + eq < raw.len() && raw[1 + eq] == b'=' {
+            eq += 1;
+        }
+        let open_len = eq + 2;
+        if raw.len() >= 2 * open_len && raw[open_len - 1] == b'[' {
+            let mut start = open_len;
+            let end = raw.len() - open_len;
+            if start < end && (raw[start] == b'\n' || raw[start] == b'\r') {
+                let first = raw[start];
+                start += 1;
+                if start < end
+                    && (raw[start] == b'\n' || raw[start] == b'\r')
+                    && raw[start] != first
+                {
+                    start += 1;
+                }
+            }
+            let mut normalized = Vec::with_capacity(end - start);
+            let mut k = start;
+            while k < end {
+                match raw[k] {
+                    b'\n' => {
+                        normalized.push(b'\n');
+                        k += if k + 1 < end && raw[k + 1] == b'\r' {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                    b'\r' => {
+                        normalized.push(b'\n');
+                        k += if k + 1 < end && raw[k + 1] == b'\n' {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                    b => {
+                        normalized.push(b);
+                        k += 1;
+                    }
+                }
+            }
+            return Some(normalized);
+        }
+    }
+    None
+}
+
+fn parse_lua_number_key(raw: &str) -> Option<f64> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        if !hex.contains('.') && !hex.contains('p') && !hex.contains('P') {
+            return u64::from_str_radix(hex, 16).ok().map(|v| v as f64);
+        }
+        return None;
+    }
+    raw.parse::<f64>().ok()
+}
+
+fn static_index_key(source: &[u8], toks: &[Token], key: &IndexKey) -> StaticKey {
+    match key {
+        IndexKey::Dot(name) => StaticKey::String(name.as_bytes().to_vec()),
+        IndexKey::Bracket(f, l) => {
+            let (sf, sl) = strip_parens_range(source, toks, *f, *l);
+            if sl == sf + 1 {
+                match toks[sf].kind {
+                    Tok::Str => parse_simple_lua_string(&source[toks[sf].start..toks[sf].end])
+                        .map_or(StaticKey::Dynamic, StaticKey::String),
+                    Tok::Number => parse_lua_number_key(text(source, &toks[sf]))
+                        .map_or(StaticKey::Dynamic, StaticKey::Number),
+                    _ => StaticKey::Dynamic,
+                }
+            } else {
+                StaticKey::Dynamic
+            }
+        }
+    }
+}
+
+fn static_keys_may_equal(a: &StaticKey, b: &StaticKey) -> bool {
+    match (a, b) {
+        (StaticKey::String(x), StaticKey::String(y)) => x == y,
+        (StaticKey::Number(x), StaticKey::Number(y)) => x == y,
+        (StaticKey::String(_), StaticKey::Number(_))
+        | (StaticKey::Number(_), StaticKey::String(_)) => false,
+        _ => true,
+    }
+}
+
+fn count_lua_newlines(bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                count += 1;
+                i += if i + 1 < bytes.len() && bytes[i + 1] == b'\r' {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'\r' => {
+                count += 1;
+                i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
+            }
+            _ => i += 1,
+        }
+    }
+    count
+}
+
 fn collect_assign_edits(
     source: &[u8],
     toks: &[Token],
@@ -1698,6 +1918,19 @@ fn collect_assign_edits(
                 .iter()
                 .map(|t| target_identity(source, toks, t))
                 .collect();
+            let target_keys: Vec<Option<StaticKey>> = stmt
+                .targets
+                .iter()
+                .map(|t| match t {
+                    Target::Index { key, .. } => Some(static_index_key(source, toks, key)),
+                    Target::Name { name, resolved }
+                        if *resolved == Resolved::Global && name != "_ENV" =>
+                    {
+                        Some(StaticKey::String(name.as_bytes().to_vec()))
+                    }
+                    Target::Name { .. } => None,
+                })
+                .collect();
             let mut seen: HashSet<String> = HashSet::new();
             let mut has_dup = false;
             for id in &identities {
@@ -1706,18 +1939,18 @@ fn collect_assign_edits(
                 }
             }
             if !has_dup {
-                continue;
-            }
-            // Index の base は Name 起点チェーンに限る（括弧式 base は不採用）
-            let mut ok = true;
-            for t in &stmt.targets {
-                if let Target::Index { base_first, .. } = t {
-                    if toks[*base_first].kind != Tok::Name {
-                        ok = false;
+                'alias: for i in 0..target_keys.len() {
+                    if let Some(key_i) = &target_keys[i] {
+                        for key_j in target_keys.iter().skip(i + 1).flatten() {
+                            if static_keys_may_equal(key_i, key_j) {
+                                has_dup = true;
+                                break 'alias;
+                            }
+                        }
                     }
                 }
             }
-            if !ok {
+            if !has_dup {
                 continue;
             }
             let stmt_start = toks[stmt.first].start;
@@ -1792,17 +2025,35 @@ fn collect_assign_edits(
             for (ti, t) in stmt.targets.iter().enumerate() {
                 match t {
                     Target::Name { name, resolved } => {
-                        if env_rebind && *resolved == Resolved::Global && name != "_ENV" {
+                        let is_global = *resolved == Resolved::Global && name != "_ENV";
+                        let aliases_index = is_global
+                            && target_keys[ti].as_ref().is_some_and(|key_i| {
+                                stmt.targets.iter().enumerate().any(|(j, u)| {
+                                    matches!(u, Target::Index { .. })
+                                        && target_keys[j].as_ref().is_some_and(|key_j| {
+                                            static_keys_may_equal(key_i, key_j)
+                                        })
+                                })
+                            });
+                        if is_global && (env_rebind || aliases_index) {
                             pair_counter += 1;
                             let p = pair_counter;
-                            frozen_fills.push((ti, 0, 2 * p - 1, b"_ENV".to_vec()));
+                            let late_base = if env_rebind {
+                                frozen_fills.push((ti, 0, 2 * p - 1, b"_ENV".to_vec()));
+                                None
+                            } else if let Some(j) = conflict_target(ti + 1, "_ENV") {
+                                frozen_fills.push((j, 2, 2 * p - 1, b"_ENV".to_vec()));
+                                None
+                            } else {
+                                Some(b"_ENV".to_vec())
+                            };
                             plans.push(TargetPlan {
                                 name: None,
                                 pair: p,
-                                late_base: None,
+                                late_base,
                                 late_key: None,
                                 dot_key: Some(name.clone()),
-                                static_dedup: true,
+                                static_dedup: !aliases_index,
                             });
                         } else {
                             plans.push(TargetPlan {
@@ -1820,14 +2071,16 @@ fn collect_assign_edits(
                         base_last,
                         key,
                         base_late,
+                        base_name_span,
                         key_late,
                         key_name_span,
                     } => {
                         pair_counter += 1;
                         let p = pair_counter;
                         let late_base = if *base_late {
-                            // base_late の base は単一の名前トークン。
-                            let base_name = text(source, &toks[*base_first]);
+                            // base_late の base は単一の名前（括弧付きローカルを含む）。
+                            let (nf, nl) = base_name_span.unwrap_or((*base_first, *base_last));
+                            let base_name = text(source, &toks[nf]);
                             match conflict_target(ti + 1, base_name) {
                                 // 同一文の後続で base 自身が代入される:
                                 // PUC は左辺走査で退避する（R02）。
@@ -1836,11 +2089,11 @@ fn collect_assign_edits(
                                         j,
                                         2,
                                         2 * p - 1,
-                                        slice_tokens(source, toks, *base_first, *base_last),
+                                        slice_tokens(source, toks, nf, nl),
                                     ));
                                     None
                                 }
-                                None => Some(slice_tokens(source, toks, *base_first, *base_last)),
+                                None => Some(slice_tokens(source, toks, nf, nl)),
                             }
                         } else {
                             frozen_fills.push((
@@ -2023,11 +2276,8 @@ fn collect_assign_edits(
                     replacement.extend_from_slice(format!("{prefix}s{}", idx + 1).as_bytes());
                 }
                 replacement.extend_from_slice(b" end");
-                let orig_newlines = source[stmt_start..stmt_end]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count();
-                let new_newlines = replacement.iter().filter(|&&b| b == b'\n').count();
+                let orig_newlines = count_lua_newlines(&source[stmt_start..stmt_end]);
+                let new_newlines = count_lua_newlines(&replacement);
                 replacement.extend(std::iter::repeat_n(
                     b'\n',
                     orig_newlines.saturating_sub(new_newlines),
@@ -2095,9 +2345,15 @@ fn collect_assign_edits(
                 }
                 let mut guards: Vec<usize> = Vec::new();
                 if !plan.static_dedup {
-                    for j in idx + 1..stmt.targets.len() {
-                        if identities[j] == identities[idx] {
-                            guards.push(j);
+                    if let Some(key_i) = &target_keys[idx] {
+                        for j in idx + 1..stmt.targets.len() {
+                            if !plans[j].static_dedup {
+                                if let Some(key_j) = &target_keys[j] {
+                                    if static_keys_may_equal(key_i, key_j) {
+                                        guards.push(j);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2144,11 +2400,8 @@ fn collect_assign_edits(
             // 範囲にあった改行の不足分を、文の境界である末尾（生成した
             // ストアの後ろ・空文の前）に空白として補い、チャンク全体の
             // 行数を保存する。
-            let orig_newlines = source[stmt_start..stmt_end]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count();
-            let new_newlines = replacement.iter().filter(|&&b| b == b'\n').count();
+            let orig_newlines = count_lua_newlines(&source[stmt_start..stmt_end]);
+            let new_newlines = count_lua_newlines(&replacement);
             replacement.extend(std::iter::repeat_n(
                 b'\n',
                 orig_newlines.saturating_sub(new_newlines),
@@ -2970,5 +3223,201 @@ mod tests {
         // 候補S11 の数値変種: `local y=9::cont::` は `9end` になっていた。
         let src = "local s = 0 for i = 1, 2 do goto cont local y = 9::cont:: ; end return s";
         assert!(run(src));
+    }
+
+    #[test]
+    fn dialect_cr_line_comment_still_rewrites_duplicate_assignment() {
+        let src = format!("{EXPECT} --a\rx,x=1,2\nexpect(x == 2)");
+        assert!(run(&src));
+    }
+
+    #[test]
+    fn dialect_string_escapes_z_and_crlf_still_rewrite_duplicate_assignment() {
+        let src1 = format!("{EXPECT} local s='\\z\n  ' x,x=1,2 expect(x == 2)");
+        assert!(run(&src1));
+        let src2 = format!("{EXPECT} local s='a\\\r\nb' x,x=1,2 expect(x == 2)");
+        assert!(run(&src2));
+    }
+
+    #[test]
+    fn dialect_aliased_table_keys_dot_bracket_dynamic_and_numeric() {
+        for case in [
+            "local t={} t.a,t['a']=1,2 expect(t.a == 2)",
+            "local t={} t.a,t[\"a\"]=1,2 expect(t.a == 2)",
+            "local t={} local i='a' t[i],t.a=1,2 expect(t.a == 2)",
+            "local t={} t[1],t[1.0]=1,2 expect(t[1] == 2)",
+            "local t={} local u=t t.a,u.a=1,2 expect(t.a == 2)",
+        ] {
+            let src = format!("{EXPECT} {case}");
+            assert!(run(&src), "failed case: {case}");
+        }
+        // Distinct static keys must remain unrewritten.
+        assert!(matches!(
+            rewrite(b"local t={} t.a,t.b=1,2\n"),
+            Ok(Cow::Borrowed(_))
+        ));
+        assert!(matches!(
+            rewrite(b"local t={} t[1],t[2]=1,2\n"),
+            Ok(Cow::Borrowed(_))
+        ));
+    }
+
+    #[test]
+    fn dialect_preserves_line_numbers_across_cr_newlines() {
+        let src = b"x,x=1,\r2\rmissing()";
+        let rewritten = rewrite(src).unwrap();
+        let lua = mlua::Lua::new();
+        let err = lua
+            .load(rewritten.as_ref())
+            .set_name("=cr_lines")
+            .exec()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cr_lines:3:"), "expected line 3, got: {err}");
+    }
+
+    #[test]
+    fn dialect_wraps_more_than_64_gotos_over_locals() {
+        let mut src = String::from("local total = 0\n");
+        for i in 0..70 {
+            src.push_str(&format!(
+                "do goto L{i} local z = {i} ::L{i}:: total = total + 1 end\n"
+            ));
+        }
+        src.push_str("return total == 70");
+        assert!(run(&src));
+    }
+
+    #[test]
+    fn dialect_hex_literal_ending_in_e_does_not_swallow_plus_minus() {
+        let src1 =
+            format!("{EXPECT} local y = 0x1e+(1) expect(y == 31) x, x = 1, 2 expect(x == 2)");
+        assert!(run(&src1));
+        let src2 = format!(
+            "{EXPECT} local function f() return 2 end local y = 0xfe-f() expect(y == 252) x, x = 1, 2 expect(x == 2)"
+        );
+        assert!(run(&src2));
+        let src3 = format!(
+            "{EXPECT} local y = 0x1.8p+2 + 1e-1 expect(y == 6.1) x, x = 1, 2 expect(x == 2)"
+        );
+        assert!(run(&src3));
+    }
+
+    #[test]
+    fn dialect_long_string_keys_normalize_newlines_for_aliasing() {
+        for raw_key in [&b"[[a\r\nb]]"[..], &b"[[a\n\rb]]"[..], &b"[[a\rb]]"[..]] {
+            let mut src = Vec::new();
+            src.extend_from_slice(EXPECT.as_bytes());
+            src.extend_from_slice(b" local t={} t[ ");
+            src.extend_from_slice(raw_key);
+            src.extend_from_slice(b" ],t[ [[a\nb]] ]=1,2 expect(t['a\\nb'] == 2) return true");
+            let rewritten = rewrite(&src).unwrap();
+            assert!(
+                matches!(rewritten, Cow::Owned(_)),
+                "expected rewrite for key {:?}",
+                String::from_utf8_lossy(raw_key)
+            );
+            let lua = mlua::Lua::new();
+            let ok: bool = lua.load(rewritten.as_ref()).eval().unwrap();
+            assert!(ok);
+        }
+    }
+
+    #[test]
+    fn dialect_global_name_vs_env_index_aliasing() {
+        for case in [
+            "a, _ENV.a = 1, 2 expect(a == 2)",
+            "_ENV.a, a = 1, 2 expect(a == 2)",
+            "local t = _ENV a, t.a = 1, 2 expect(a == 2)",
+            "local t = _ENV t.a, a = 1, 2 expect(a == 2)",
+            "local t = _ENV local k = 'a' a, t[k] = 1, 2 expect(a == 2)",
+            "local t = {} a, t.a = 1, 2 expect(a == 1 and t.a == 2)",
+            "local t = _ENV _ENV, t.a, a = {}, 1, 2 expect(t.a == 2)",
+            "local t = _ENV _ENV, a, t.a = {}, 1, 2 expect(t.a == 2)",
+            "local t = _ENV a, _ENV, t.a = 1, {}, 2 expect(t.a == 2)",
+            "local t = {} local _ENV = t a, _ENV, t.a = 1, {}, 2 expect(t.a == 2)",
+        ] {
+            let src = format!("{EXPECT} {case}");
+            assert!(run(&src), "failed case: {case}");
+        }
+        // Unrelated globals / locals must remain unrewritten.
+        assert!(matches!(rewrite(b"a, b = 1, 2\n"), Ok(Cow::Borrowed(_))));
+        assert!(matches!(
+            rewrite(b"local a = 0 a, _ENV.a = 1, 2\n"),
+            Ok(Cow::Borrowed(_))
+        ));
+        assert!(matches!(rewrite(b"a, t.b = 1, 2\n"), Ok(Cow::Borrowed(_))));
+    }
+
+    #[test]
+    fn dialect_utf8_bom_before_shebang_still_rewrites() {
+        let mut src = Vec::new();
+        src.extend_from_slice(b"\xef\xbb\xbf#!/usr/bin/env lua\n");
+        src.extend_from_slice(EXPECT.as_bytes());
+        src.extend_from_slice(b"\nx,x=1,2 expect(x == 2) return true");
+        let rewritten = rewrite(&src).unwrap();
+        assert!(matches!(rewritten, Cow::Owned(_)));
+        // Strip BOM + shebang to execute in mlua::Lua::load (chunk loader).
+        let after_shebang = rewritten
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| &rewritten[p + 1..])
+            .unwrap();
+        let lua = mlua::Lua::new();
+        let ok: bool = lua.load(after_shebang).eval().unwrap();
+        assert!(ok);
+    }
+
+    #[test]
+    fn dialect_leading_dot_float_literals_do_not_abort_rewrite() {
+        for case in [
+            "local k = .5 x, x = 1, 2 expect(k == 0.5 and x == 2)",
+            "local t = {} t[.5], t[0.5] = 1, 2 expect(t[0.5] == 2)",
+            "local k = .5e-1 + .5E+2 expect(k == 50.05) x, x = 1, 2 expect(x == 2)",
+            "local s = 'a' .. 'b' expect(s == 'ab') x, x = 1, 2 expect(x == 2)",
+        ] {
+            let src = format!("{EXPECT} {case}");
+            assert!(run(&src), "failed case: {case}");
+        }
+    }
+
+    #[test]
+    fn dialect_parenthesized_base_duplicate_store_sle06() {
+        for case in [
+            // SLE-06 repro 1: parenthesized base aliasing bare base
+            "local t = {}; t.x, (t).x = 1, 2 expect(t.x == 2)",
+            "local t = {}; (t).x, t.x = 1, 2 expect(t.x == 2)",
+            "local t = {}; ((t)).k, (t).k = 1, 2 expect(t.k == 2)",
+            "local t = {}; (t)['x'], ((t)).x = 1, 2 expect(t.x == 2)",
+            // SLE-06 repro 2: unrelated parenthesized target must not disable rewrite
+            "local t = {}; local x; x, x, (t).k = 1, 2, 3 expect(x == 2 and t.k == 3)",
+            // Call bases returning the same table (last-wins) and exact LHS->RHS eval order
+            "local t = {} local log = '' local function f() log = log .. 'f' return t end local function g() log = log .. 'g' return t end local function r1() log = log .. '1' return 1 end local function r2() log = log .. '2' return 2 end (f()).x, (g()).x = r1(), r2() expect(t.x == 2 and log == 'fg12')",
+            // Call bases returning distinct tables (both stores occur)
+            "local t1, t2 = {}, {} local function f() return t1 end local function g() return t2 end (f()).x, (g()).x = 1, 2 expect(t1.x == 1 and t2.x == 2)",
+            // Nested parens around call base
+            "local t = {} local function get_t() return t end ((get_t())).x, t.x = 1, 2 expect(t.x == 2)",
+            // Parenthesized local base stays late-read (VLOCAL) when mutated by RHS
+            "local t1, t2 = {}, {} local t = t1 local function swap() t = t2 return 1 end (t).x, (t).x = swap(), 2 expect(t1.x == nil and t2.x == 2)",
+            // Parenthesized local base with conflict target in same assignment freezes before rebind
+            "local t1, t2 = {}, {} local t = t1; (t).x, t, (t1).x = 1, t2, 2 expect(t1.x == 2 and t == t2 and t2.x == nil)",
+            // Parenthesized upvalue base discharges during LHS scan (unlike bare upvalue)
+            "local t1, t2 = {}, {} local t = t1 local function swap() t = t2 return 1 end local function inner() (t).x, (t).x = swap(), 2 end inner() expect(t1.x == 2 and t2.x == nil)",
+        ] {
+            let src = format!("{EXPECT} {case}");
+            assert!(run(&src), "failed case: {case}");
+        }
+
+        // Multiline parenthesized base preserves exact newline count.
+        let multiline = b"local t = {};\n(\n  t\n).x, (\n  t\n).x = 1, 2\nreturn t.x\n";
+        let rewritten = rewrite(multiline).unwrap();
+        assert!(matches!(rewritten, Cow::Owned(_)));
+        assert_eq!(
+            super::count_lua_newlines(multiline),
+            super::count_lua_newlines(rewritten.as_ref())
+        );
+        let lua = mlua::Lua::new();
+        let val: i64 = lua.load(rewritten.as_ref()).eval().unwrap();
+        assert_eq!(val, 2);
     }
 }

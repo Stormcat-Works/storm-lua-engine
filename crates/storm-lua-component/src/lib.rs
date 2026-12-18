@@ -151,7 +151,7 @@ impl Component {
 
     /// VM が回復不能な失敗状態かどうか。
     pub fn is_failed(&self) -> bool {
-        self.vm.is_failed()
+        self.stage == Stage::Failed || self.vm.is_failed()
     }
 
     /// ブレークポイント等で中断中かどうか。
@@ -193,6 +193,7 @@ impl Component {
         if name.len() > 1024 {
             return Err(invalid("component source name is too large"));
         }
+        storm_lua_vm::source::validate_chunk_name(name)?;
         self.stage = Stage::Loading;
         self.entry_status = ComponentStatus::LoadFailed;
         let result = self.vm.execute(source, name);
@@ -260,6 +261,9 @@ impl Component {
             return result;
         }
         if let Err(error) = &result {
+            if error.kind == ErrorKind::InvalidArgument && !self.vm.is_failed() {
+                return result;
+            }
             if error.kind != ErrorKind::Lua || self.vm.is_failed() {
                 self.stage = Stage::Failed;
                 return result;

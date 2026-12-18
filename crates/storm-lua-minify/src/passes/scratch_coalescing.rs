@@ -60,6 +60,16 @@ fn scoped_read_count(ast: &Ast, resolution: &Resolution, node: NodeId, bid: Bind
     count
 }
 
+fn expr_allocates(ast: &Ast, node: NodeId) -> bool {
+    let mut allocates = false;
+    storm_lua_syntax::ast_utils::walk(ast, node, &mut |id| {
+        if matches!(ast.node(id), Node::Table(..) | Node::Function(..)) {
+            allocates = true;
+        }
+    });
+    allocates
+}
+
 fn control_flow_barrier(node: &Node) -> bool {
     matches!(
         node,
@@ -69,11 +79,124 @@ fn control_flow_barrier(node: &Node) -> bool {
             | Node::Fornum(..)
             | Node::Forin(..)
             | Node::Do(..)
+            | Node::Label(_)
+            | Node::Goto(_)
+            | Node::Break
     )
+}
+
+fn chunk_has_dynamic_globals(ast: &Ast, root: NodeId) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |id| {
+        if !found {
+            if let Node::Name(sym) = ast.node(id) {
+                if matches!(
+                    ast.strings.get(*sym),
+                    "_ENV" | "_G" | "load" | "loadstring" | "getfenv" | "setfenv"
+                ) {
+                    found = true;
+                }
+            }
+        }
+    });
+    found
+}
+
+fn total_reads_in_chunk(ast: &Ast, resolution: &Resolution, root: NodeId, bid: BindingId) -> usize {
+    let mut count = 0usize;
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |id| {
+        if matches!(ast.node(id), Node::Name(_))
+            && node_bid(resolution, id) == Some(bid)
+            && !is_write(resolution, id)
+        {
+            count += 1;
+        }
+    });
+    count
+}
+
+fn is_global_isolated_builtin(builtin: &str) -> bool {
+    builtin.starts_with("output.")
+        || builtin.starts_with("screen.")
+        || builtin.starts_with("input.")
+        || builtin.starts_with("property.")
+        || builtin.starts_with("math.")
+        || builtin.starts_with("bit32.")
+}
+
+fn statement_has_non_builtin_call(ast: &Ast, analyzer: &EffectAnalyzer<'_>, node: NodeId) -> bool {
+    if matches!(ast.node(node), Node::Function(..)) {
+        return false;
+    }
+    if let Node::Call(callee, _, method) = ast.node(node) {
+        if method.is_some() {
+            return true;
+        }
+        let safe = analyzer
+            .resolve_builtin_reference(*callee)
+            .is_some_and(|b| is_global_isolated_builtin(&b));
+        if !safe {
+            return true;
+        }
+    }
+    let mut children = Vec::new();
+    storm_lua_syntax::ast_utils::for_each_child_key(ast, node, &mut |_, child| {
+        children.push(child)
+    });
+    children
+        .into_iter()
+        .any(|child| statement_has_non_builtin_call(ast, analyzer, child))
+}
+
+fn statement_has_closure_reading(
+    ast: &Ast,
+    resolution: &Resolution,
+    node: NodeId,
+    bid: BindingId,
+) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, node, &mut |id| {
+        if !found && matches!(ast.node(id), Node::Function(..)) {
+            storm_lua_syntax::ast_utils::walk(ast, id, &mut |inner| {
+                if !found
+                    && matches!(ast.node(inner), Node::Name(_))
+                    && node_bid(resolution, inner) == Some(bid)
+                    && !is_write(resolution, inner)
+                {
+                    found = true;
+                }
+            });
+        }
+    });
+    found
+}
+
+fn statement_overwrites_binding(
+    ast: &Ast,
+    resolution: &Resolution,
+    statement: NodeId,
+    bid: BindingId,
+) -> bool {
+    if let Node::Assign(targets, _) = ast.node(statement) {
+        targets
+            .iter()
+            .any(|t| matches!(ast.node(*t), Node::Name(_)) && node_bid(resolution, *t) == Some(bid))
+    } else {
+        false
+    }
+}
+
+fn statement_declares_symbol(ast: &Ast, statement: NodeId, symbol: SymbolId) -> bool {
+    match ast.node(statement) {
+        Node::Local(names, _) => names.contains(&symbol),
+        Node::Localfunc(name, _) => *name == symbol,
+        _ => false,
+    }
 }
 
 fn collect_plans(
     ast: &Ast,
+    root: NodeId,
     resolution: &Resolution,
     analyzer: &EffectAnalyzer<'_>,
     block: NodeId,
@@ -81,6 +204,7 @@ fn collect_plans(
     let Node::Block(statements) = ast.node(block) else {
         return Vec::new();
     };
+    let dynamic_globals = chunk_has_dynamic_globals(ast, root);
     let mut plans = Vec::new();
     let mut effect = empty_effects();
     for (at, assignment_id) in statements.iter().copied().enumerate() {
@@ -108,6 +232,19 @@ fn collect_plans(
                 if keeper_bid == duplicate_bid {
                     continue;
                 }
+                // Repeated targets in the same parallel assignment have order-dependent
+                // final values; never coalesce when either slot appears more than once.
+                let keeper_count = targets
+                    .iter()
+                    .filter(|t| node_bid(resolution, **t) == Some(keeper_bid))
+                    .count();
+                let dup_count = targets
+                    .iter()
+                    .filter(|t| node_bid(resolution, **t) == Some(duplicate_bid))
+                    .count();
+                if keeper_count > 1 || dup_count > 1 {
+                    continue;
+                }
                 let keeper_binding = &resolution.bindings[keeper_bid as usize];
                 let duplicate_binding = &resolution.bindings[duplicate_bid as usize];
                 let keeper_name = ast.strings.get(keeper_binding.name);
@@ -115,6 +252,7 @@ fn collect_plans(
                 if !is_scratch_name(keeper_name)
                     || !is_scratch_name(duplicate_name)
                     || !ast_same(ast, expressions[keep], expressions[remove])
+                    || expr_allocates(ast, expressions[keep])
                 {
                     continue;
                 }
@@ -123,37 +261,78 @@ fn collect_plans(
                 // the duplicate RHS evaluation, so only genuinely inert
                 // expressions are eligible.
                 analyzer.effects_for_expr_into(expressions[keep], &mut effect);
-                let expression_effect = &effect;
-                if expression_effect.calls
-                    || expression_effect.ordered
-                    || !expression_effect.writes.is_empty()
-                {
+                if effect.calls || effect.ordered || !effect.writes.is_empty() {
+                    continue;
+                }
+                let keep_reads = effect.reads.clone();
+                // Intervening expressions in `keep + 1 .. remove` execute between
+                // `expressions[keep]` and `expressions[remove]` (left-to-right).
+                // If any intervening expression can mutate state read by `keep`
+                // (or call a function that might mutate bindings/fields), the two
+                // evaluations may produce different values.
+                let mut intervening_hazard = false;
+                for &mid in &expressions[keep + 1..remove] {
+                    analyzer.effects_for_expr_into(mid, &mut effect);
+                    if effect.calls
+                        || effect.ordered
+                        || effect.writes.iter().any(|w| keep_reads.contains(w))
+                    {
+                        intervening_hazard = true;
+                        break;
+                    }
+                }
+                if intervening_hazard {
                     continue;
                 }
 
+                let Node::Name(keeper_symbol) = ast.node(keeper) else {
+                    unreachable!();
+                };
                 let mut reads = 0usize;
                 let mut blocked = false;
+                let mut overwritten = false;
+                let mut scanned_may_throw = false;
                 let mut scanned = Vec::new();
                 for statement in statements.iter().copied().skip(at + 1) {
-                    if control_flow_barrier(ast.node(statement)) {
+                    if control_flow_barrier(ast.node(statement))
+                        || statement_declares_symbol(ast, statement, *keeper_symbol)
+                        || statement_has_closure_reading(ast, resolution, statement, duplicate_bid)
+                        || statement_has_non_builtin_call(ast, analyzer, statement)
+                    {
                         blocked = true;
                         break;
                     }
                     let use_count = scoped_read_count(ast, resolution, statement, duplicate_bid);
+                    analyzer.effects_for_statement_into(statement, &mut effect);
+                    scanned_may_throw |= effect.may_throw;
+                    let overwrites_dup =
+                        statement_overwrites_binding(ast, resolution, statement, duplicate_bid);
+                    let writes_dup = effect.writes.contains(&duplicate_bid);
+                    let writes_keeper = effect.writes.contains(&keeper_bid);
+                    if overwrites_dup {
+                        scanned.push((statement, use_count));
+                        reads += use_count;
+                        overwritten = !scanned_may_throw;
+                        break;
+                    }
+                    if writes_dup || writes_keeper {
+                        break;
+                    }
                     scanned.push((statement, use_count));
                     reads += use_count;
-                    analyzer.effects_for_statement_into(statement, &mut effect);
-                    if effect.writes.contains(&keeper_bid) || effect.writes.contains(&duplicate_bid)
-                    {
+                    if matches!(ast.node(statement), Node::Return(..)) {
                         break;
                     }
                 }
                 if blocked || reads == 0 {
                     continue;
                 }
-                let Node::Name(keeper_symbol) = ast.node(keeper) else {
-                    unreachable!();
-                };
+                if !overwritten
+                    && (dynamic_globals
+                        || total_reads_in_chunk(ast, resolution, root, duplicate_bid) != reads)
+                {
+                    continue;
+                }
                 plans.push(Plan {
                     assignment_index: at,
                     remove_index: remove,
@@ -175,6 +354,9 @@ fn clone_replacing_reads(
     keeper_symbol: SymbolId,
 ) -> NodeId {
     let original = ast.node(node).clone();
+    if matches!(original, Node::Function(..)) {
+        return node;
+    }
     if matches!(original, Node::Name(_))
         && node_bid(resolution, node) == Some(duplicate_bid)
         && !is_write(resolution, node)
@@ -328,7 +510,7 @@ pub fn coalesce_equal_scratch_values(ast: &mut Ast, root: NodeId) -> PassResult 
                         if !candidate_shape(ast, block) {
                             return None;
                         }
-                        let plans = collect_plans(ast, &resolution, &analyzer, block);
+                        let plans = collect_plans(ast, root, &resolution, &analyzer, block);
                         (!plans.is_empty()).then_some((next + offset, block, plans))
                     })
             };
@@ -397,6 +579,54 @@ mod tests {
             "__fs0,__fs1=1,1 if input.getBool(1)then output.setNumber(1,__fs1)end"
         );
     }
+
+    #[test]
+    fn rejects_when_keeper_overwritten_before_later_duplicate_read() {
+        let source = "__s1,__s2=x,x a=__s2 __s1=999 b=__s2";
+        assert_eq!(output(source), source);
+    }
+
+    #[test]
+    fn rejects_when_duplicate_global_is_live_after_function() {
+        let source = "function f(x)__s1,__s2=x,x return __s2 end f(42)output.setNumber(1,__s2)";
+        assert_eq!(output(source), source);
+    }
+
+    #[test]
+    fn rejects_when_intervening_user_call_may_read_duplicate() {
+        let source = "function g()return __s2 end __s1,__s2=10,10 a=g()b=__s2";
+        assert_eq!(output(source), source);
+    }
+
+    #[test]
+    fn rejects_across_label_and_goto() {
+        let source = "__s1,__s2=1,2 if cond then goto L end __s1,__s2=3,3::L::a=__s2";
+        assert_eq!(output(source), source);
+    }
+
+    #[test]
+    fn rejects_when_closure_captures_duplicate() {
+        let source = "__s1,__s2=x,x a,f=__s2,function()return __s2 end";
+        assert_eq!(output(source), source);
+    }
+
+    #[test]
+    fn allows_coalescing_when_duplicate_is_overwritten_before_keeper() {
+        let source = "__s1,__s2=x,x a=__s2 __s2=0 b=__s2";
+        assert_eq!(output(source), "__s1=x a=__s1 __s2=0 b=__s2");
+    }
+
+    #[test]
+    fn rejects_when_local_shadows_keeper_in_scanned() {
+        let source = "__s1,__s2=x,x local __s1=999 output.setNumber(1,__s2)";
+        assert_eq!(output(source), source);
+    }
+
+    #[test]
+    fn rejects_when_overwriting_statement_may_throw() {
+        let source = "function f(x,t)__s1,__s2=x,x a=__s2 __s2=t.k end output.setNumber(1,__s2)";
+        assert_eq!(output(source), source);
+    }
 }
 
 #[cfg(test)]
@@ -409,7 +639,7 @@ mod analysis_reuse_tests {
         let resolution = resolve(ast, root);
         let plans = {
             let analyzer = EffectAnalyzer::new(ast, &resolution, root, true);
-            collect_plans(ast, &resolution, &analyzer, block)
+            collect_plans(ast, root, &resolution, &analyzer, block)
         };
         apply_plans(ast, &resolution, block, plans)
     }

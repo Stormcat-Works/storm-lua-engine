@@ -135,7 +135,17 @@ impl StructuralAnalysis {
         }
         match d.module.as_deref() {
             None => true,
-            Some(m) => !project.modules.contains_key(m) || self.reachable_modules.contains(m),
+            Some(m) => {
+                // Any module key colliding with an ambient namespace root is always blocking,
+                // even when the colliding regular module is not required by entry.
+                let collides_with_ambient = d.code == codes::INVALID_MODULE_KEY
+                    && project
+                        .ambient
+                        .contains_key(m.split('.').next().unwrap_or(m));
+                collides_with_ambient
+                    || !project.modules.contains_key(m)
+                    || self.reachable_modules.contains(m)
+            }
         }
     }
 }

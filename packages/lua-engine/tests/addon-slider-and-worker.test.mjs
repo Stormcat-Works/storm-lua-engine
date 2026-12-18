@@ -154,7 +154,7 @@ test('W-04: serveCompiler clears rejected loadCompiler promise so subsequent req
   const options = {
     get moduleUrl() {
       calls += 1;
-      return 'file:///nonexistent-compiler-module-' + calls + '.mjs';
+      return new URL('./nonexistent-compiler-module-' + calls + '.mjs', import.meta.url).href;
     },
   };
   const stop = serveCompiler(serverEnd, options);

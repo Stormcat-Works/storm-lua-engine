@@ -63,7 +63,7 @@ Addon は `engine.createAddon({ server })`、Component Mod は `engine.createCom
 
 ```toml
 [dependencies]
-storm-lua-microcontroller = { git = "https://github.com/Stormcat-Works/storm-lua-engine", tag = "v0.5.1" }
+storm-lua-microcontroller = { git = "https://github.com/Stormcat-Works/storm-lua-engine", tag = "v0.6.0" }
 ```
 
 具体的な組み込み例は [conformance/examples/addon_host.rs](conformance/examples/addon_host.rs) を参照してください。

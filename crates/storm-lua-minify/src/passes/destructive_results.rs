@@ -143,7 +143,26 @@ fn contains_binding(ast: &Ast, res: &Resolution, node: NodeId, bid: BindingId) -
     found
 }
 
+fn chunk_env_and_pcall_flags(ast: &Ast, root: NodeId) -> (bool, bool) {
+    let mut has_dynamic_env = false;
+    let mut has_pcall = false;
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |id| {
+        if let Node::Name(name) = ast.node(id) {
+            match ast.strings.get(*name) {
+                "_G" | "_ENV" | "debug" => has_dynamic_env = true,
+                "pcall" | "xpcall" => has_pcall = true,
+                _ => {}
+            }
+        }
+    });
+    (has_dynamic_env, has_pcall)
+}
+
 fn find_candidates(ast: &Ast, root: NodeId, res: &Resolution) -> Vec<Candidate> {
+    let (has_dynamic_env, has_pcall) = chunk_env_and_pcall_flags(ast, root);
+    if has_dynamic_env {
+        return Vec::new();
+    }
     let mut candidates = Vec::new();
     let analyzer = storm_lua_analysis::effects::EffectAnalyzer::new(ast, res, root, true);
     let mut effects_pool: Vec<storm_lua_analysis::effects::Effects> = Vec::new();
@@ -202,6 +221,7 @@ fn find_candidates(ast: &Ast, root: NodeId, res: &Resolution) -> Vec<Candidate> 
         if !matches!(target.kind, BindingKind::Global)
             || target.fixed
             || contains_binding(ast, res, function_node, target_bid)
+            || target_name_shadowed_for_function(ast, res, function_node, target_bid, target.name)
         {
             continue;
         }
@@ -215,6 +235,7 @@ fn find_candidates(ast: &Ast, root: NodeId, res: &Resolution) -> Vec<Candidate> 
         if effects.reads.contains(&target_bid)
             || effects.writes.contains(&target_bid)
             || effects.calls
+            || (has_pcall && effects.may_throw)
         {
             continue;
         }
@@ -227,6 +248,60 @@ fn find_candidates(ast: &Ast, root: NodeId, res: &Resolution) -> Vec<Candidate> 
         });
     }
     candidates
+}
+
+fn target_name_shadowed_for_function(
+    ast: &Ast,
+    res: &Resolution,
+    function_node: NodeId,
+    target_bid: BindingId,
+    target_symbol: storm_lua_syntax::ast::SymbolId,
+) -> bool {
+    let mut shadowed = false;
+    storm_lua_syntax::ast_utils::walk(ast, function_node, &mut |node| {
+        if shadowed {
+            return;
+        }
+        if let Some(sid) = res.node_scope_id.get(node as usize).copied().flatten() {
+            if res
+                .scope(sid)
+                .bindings
+                .iter()
+                .any(|&bid| bid != target_bid && res.binding(bid).name == target_symbol)
+            {
+                shadowed = true;
+                return;
+            }
+        }
+        if let Some(bids) = res.node_bids.get(node as usize) {
+            if bids
+                .iter()
+                .any(|&bid| bid != target_bid && res.binding(bid).name == target_symbol)
+            {
+                shadowed = true;
+            }
+        }
+    });
+    if shadowed {
+        return true;
+    }
+    let mut cur = res
+        .node_scope_id
+        .get(function_node as usize)
+        .copied()
+        .flatten();
+    while let Some(sid) = cur {
+        let scope = res.scope(sid);
+        if scope
+            .bindings
+            .iter()
+            .any(|&bid| bid != target_bid && res.binding(bid).name == target_symbol)
+        {
+            return true;
+        }
+        cur = scope.parent;
+    }
+    false
 }
 
 fn rewrite_expression(
@@ -508,5 +583,44 @@ mod tests {
     fn rejects_non_assignment_calls() {
         let source = "a=0 function f(x)x=x+1 return x end a=f(1)output.setNumber(1,f(2))";
         assert!(output(source).contains("function f(x)"));
+    }
+
+    #[test]
+    fn rejects_when_target_name_is_shadowed_inside_or_enclosing_function() {
+        let inner_shadow =
+            "res=0 local function f(x) local res=99 x=x+res return x end res=f(1) res=f(2)";
+        assert!(
+            output(inner_shadow).contains("function f(x)"),
+            "{}",
+            output(inner_shadow)
+        );
+        let outer_shadow =
+            "res=0 local function make() local res=99 return function(x) x=x+res return x end end local f=make() res=f(1) res=f(2)";
+        assert!(
+            output(outer_shadow).contains("function(x)"),
+            "{}",
+            output(outer_shadow)
+        );
+        let block_shadow =
+            "res=0 do local res=99 local function f(x) x=x+1 return x end _G_call=f end";
+        let _ = output(block_shadow);
+    }
+
+    #[test]
+    fn rejects_dynamic_env_and_throwing_body_under_pcall() {
+        let with_env = "res=0 function f(x) x=x+1 return x end res=f(1) res=f(2) out=_G['res']";
+        assert!(
+            output(with_env).contains("function f(x)"),
+            "{}",
+            output(with_env)
+        );
+
+        let with_pcall_throw =
+            "res=0 function f(x) x=x+1 y=nil+1 return x end pcall(function() res=f(1) end) res=f(2)";
+        assert!(
+            output(with_pcall_throw).contains("function f(x)"),
+            "{}",
+            output(with_pcall_throw)
+        );
     }
 }

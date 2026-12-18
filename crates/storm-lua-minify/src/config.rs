@@ -16,6 +16,7 @@ pub const EXACT_UNSAFE_PASSES: &[&str] = &[
     "constant-folding",
     "numeric-literal-approximation",
     "binding-unit-rescaling",
+    "quotient-remainder-fusion",
     "interval-origin-shifting",
     "literal-call-folding",
     "split-sign-recomposition-elimination",

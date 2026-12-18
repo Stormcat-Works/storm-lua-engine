@@ -84,7 +84,7 @@ fn exact_use(
     let exact_call = if let Node::Call(function, _, _) = ast.node(node) {
         matches!(
             analyzer.resolve_builtin_reference(*function).as_deref(),
-            Some("string.pack" | "string.unpack")
+            Some("string.pack" | "string.unpack" | "math.type" | "tostring")
         )
     } else {
         false
@@ -100,6 +100,118 @@ fn exact_use(
             || (matches!(ast.node(node), Node::Fornum(..)) && matches!(key, "a" | "b" | "c"))
             || (matches!(ast.node(node), Node::Index(..)) && key == "key");
         found = exact_use(ast, res, analyzer, child, bid, child_exact);
+    });
+    found
+}
+
+fn chunk_observes_number_subtype(ast: &Ast, node: NodeId) -> bool {
+    match ast.node(node) {
+        Node::Bin(op, _, _) if op == ".." => return true,
+        Node::Call(_, _, Some(method)) if ast.strings.get(*method) == "format" => return true,
+        Node::Name(sym) => {
+            if matches!(
+                ast.strings.get(*sym),
+                "tostring" | "print" | "setmetatable" | "_G" | "_ENV" | "debug" | "math" | "string"
+            ) {
+                return true;
+            }
+            return false;
+        }
+        Node::Index(obj, key, _) => {
+            if let (Node::Name(obj_sym), Node::Str(raw)) = (ast.node(*obj), ast.node(*key)) {
+                let base = ast.strings.get(*obj_sym);
+                let field = storm_lua_syntax::numeric::decode_lua_string(raw);
+                if base == "math" {
+                    return field.as_deref() == Some("type");
+                }
+                if base == "string" {
+                    return field.as_deref() == Some("format");
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut found = false;
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
+        if !found && chunk_observes_number_subtype(ast, child) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn contains_bid_read(ast: &Ast, res: &Resolution, node: NodeId, bid: BindingId) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, node, &mut |n| {
+        if !found
+            && matches!(ast.node(n), Node::Name(_))
+            && !res.node_write.get(n as usize).copied().unwrap_or(false)
+            && res.node_bid.get(n as usize).copied().flatten() == Some(bid)
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+fn contains_goto(ast: &Ast, node: NodeId) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, node, &mut |n| {
+        if matches!(ast.node(n), Node::Goto(_)) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Require the single-write `Assign` to be an unconditional top-level statement in
+/// `root` (not inside `if`/loop/nested function), with no `goto` before it and no
+/// read of `bid` before it (including in its own RHS).
+fn assign_dominates_all_reads(
+    ast: &Ast,
+    res: &Resolution,
+    root: NodeId,
+    stmt: NodeId,
+    bid: BindingId,
+) -> bool {
+    let Node::Block(top_stmts) = ast.node(root) else {
+        return false;
+    };
+    let Some(decl_idx) = top_stmts.iter().position(|&s| s == stmt) else {
+        return false;
+    };
+    for &s in &top_stmts[..decl_idx] {
+        if contains_goto(ast, s) || contains_bid_read(ast, res, s, bid) {
+            return false;
+        }
+    }
+    if let Node::Assign(targets, expressions) = ast.node(stmt) {
+        if expressions
+            .iter()
+            .any(|&expr| contains_bid_read(ast, res, expr, bid))
+            || targets
+                .iter()
+                .any(|&target| contains_bid_read(ast, res, target, bid))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn uses_floor_or_mod_on_bid(ast: &Ast, res: &Resolution, root: NodeId, bid: BindingId) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |node| {
+        if found {
+            return;
+        }
+        if let Node::Bin(op, left, right) = ast.node(node) {
+            if matches!(op.as_str(), "//" | "%")
+                && (count_bid(ast, res, *left, bid) > 0 || count_bid(ast, res, *right, bid) > 0)
+            {
+                found = true;
+            }
+        }
     });
     found
 }
@@ -264,7 +376,7 @@ pub fn rescale_bindings_with_options(
     measure_renamed: bool,
     max_rounds: usize,
 ) -> PassResult {
-    if !aggressive {
+    if !aggressive || chunk_observes_number_subtype(ast, root) {
         return PassResult {
             root,
             saved: Some(0),
@@ -320,12 +432,18 @@ pub fn rescale_bindings_with_options(
                 let Some(bid) = res.node_bid.get(*target as usize).copied().flatten() else {
                     continue;
                 };
+                if let Some(iv) = storm_lua_syntax::numeric::integer_literal_value(raw) {
+                    if iv.unsigned_abs() > (1u64 << 53) || (iv as f64) as i64 != iv {
+                        continue;
+                    }
+                }
                 let value = num_val(raw);
                 let binding = res.binding(bid);
                 if binding.fixed
                     || !value.is_finite()
                     || value == 0.0
                     || writes.get(bid as usize).copied().unwrap_or(0) != 1
+                    || !assign_dominates_all_reads(&source, &res, current_root, node, bid)
                 {
                     continue;
                 }
@@ -368,8 +486,25 @@ pub fn rescale_bindings_with_options(
                 let Node::Num(raw) = source.node(*right) else {
                     continue;
                 };
+                if let Some(dv) = storm_lua_syntax::numeric::integer_literal_value(raw) {
+                    if dv.unsigned_abs() > (1u64 << 53) || (dv as f64) as i64 != dv {
+                        continue;
+                    }
+                }
                 let divisor = num_val(raw);
                 if !divisor.is_finite() || divisor.fract() != 0.0 || divisor.abs() < 2.0 {
+                    continue;
+                }
+                let scaled = initializer.value / divisor;
+                if !scaled.is_finite()
+                    || (scaled * divisor) != initializer.value
+                    || (num_val(&short_num(scaled)) * divisor) != initializer.value
+                {
+                    continue;
+                }
+                if scaled.fract() != 0.0
+                    && uses_floor_or_mod_on_bid(&source, &res, current_root, initializer.bid)
+                {
                     continue;
                 }
                 let entry = divisors
@@ -455,5 +590,53 @@ mod tests {
     fn requires_single_write_initializer() {
         let source = "size=192 size=96 output.setNumber(1,size/2)";
         assert!(!output(source).contains("size=48"));
+    }
+
+    #[test]
+    fn rejects_non_dominating_assign_in_branch_or_after_read() {
+        let conditional = "if cond then size=192 end function onTick()x=input.getNumber(1)output.setNumber(1,size/2+x*size/2)output.setNumber(2,size/2)end";
+        assert!(!output(conditional).contains("size=96"));
+
+        let earlier_read = "prev=size size=192 function onTick()x=input.getNumber(1)output.setNumber(1,size/2+x*size/2)output.setNumber(2,size/2)end";
+        assert!(!output(earlier_read).contains("size=96"));
+    }
+
+    #[test]
+    fn rejects_inexact_roundtrip_and_subtype_observation() {
+        // 1/49 * 49 != 1 in IEEE 754
+        let inexact =
+            "v=1 function onTick()output.setNumber(1,v/49+v/49+v/49+v/49)output.setNumber(2,v)end";
+        assert!(output(inexact).contains("v=1"), "{}", output(inexact));
+
+        // math.type / tostring can observe float vs integer subtype changes
+        let with_math_type = "size=192 function onTick()x=input.getNumber(1)output.setNumber(1,size/2+x*size/2)t=math.type(size/2)end";
+        assert!(output(with_math_type).contains("size=192"));
+
+        let with_tostring = "size=192 function onTick()x=input.getNumber(1)output.setNumber(1,size/2+x*size/2)s=tostring(size/2)end";
+        assert!(output(with_tostring).contains("size=192"));
+
+        // Concat, string.format, aliased math, and _G/_ENV/debug also observe subtype/global
+        for src in [
+            "size=192 function onTick()x=input.getNumber(1)output.setNumber(1,size/2+x*size/2)s=''..(size/2)end",
+            "size=192 function onTick()x=input.getNumber(1)output.setNumber(1,size/2+x*size/2)s=string.format('%s',size/2)end",
+            "local m=math size=192 function onTick()x=input.getNumber(1)output.setNumber(1,size/2+x*size/2)t=m.type(size/2)end",
+            "size=192 function onTick()x=input.getNumber(1)output.setNumber(1,size/2+x*size/2)v=_G.size end",
+            "size=192 function onTick()x=input.getNumber(1)output.setNumber(1,size/2+x*size/2)s=('%s'):format(size/2)end",
+            "size=192 function onTick()x=input.getNumber(1)output.setNumber(1,size/2+x*size/2)print(size/2)end",
+        ] {
+            assert!(output(src).contains("size=192"), "{src} -> {}", output(src));
+        }
+
+        // 64-bit integer literal > 2^53 must not lose precision through f64
+        let large_int = "v=9007199254740993 function onTick()output.setNumber(1,v/2+v/2+v/2)output.setNumber(2,v)end";
+        assert!(
+            output(large_int).contains("9007199254740993"),
+            "{}",
+            output(large_int)
+        );
+
+        // LHS target sub-expression reading `size` before assignment completes
+        let lhs_read = "t[size],size=1,192 function onTick()x=input.getNumber(1)output.setNumber(1,size/2+x*size/2)output.setNumber(2,size/2)end";
+        assert!(output(lhs_read).contains("192"), "{}", output(lhs_read));
     }
 }

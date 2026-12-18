@@ -21,6 +21,27 @@ pub fn module_key_to_path(key: &str) -> String {
     format!("{}.lua", key.replace('.', "/"))
 }
 
+/// Disambiguate colliding source-map paths (e.g. `a.b` vs `a/b`) without
+/// overwriting `sourcesContent` or emitting duplicate `sources` entries.
+pub(crate) fn unique_source_path(key: &str, used_paths: &mut BTreeSet<String>) -> String {
+    let candidate = module_key_to_path(key);
+    if used_paths.insert(candidate.clone()) {
+        return candidate;
+    }
+    let raw_candidate = format!("{key}.lua");
+    if used_paths.insert(raw_candidate.clone()) {
+        return raw_candidate;
+    }
+    let mut n = 2usize;
+    loop {
+        let disambiguated = format!("{candidate}#{n}");
+        if used_paths.insert(disambiguated.clone()) {
+            return disambiguated;
+        }
+        n += 1;
+    }
+}
+
 /// ambient 合成キー `"root.member"` の元ソーステキストを取得する
 /// （`kind: environmentOnly` はエクスポート対象コードから参照されたら `environment-only-api`
 /// エラーになりリンク自体が失敗するため、`link_project` が成功した結果にはここへ来ない）。
@@ -58,6 +79,7 @@ pub fn generate_source_map(project: &LuaProject, link: &LinkResult) -> Option<St
     let generated_index = LineIndex::new(generated);
     let mut builder = SourceMapBuilder::new(None);
     let mut sources = BTreeMap::new();
+    let mut used_paths = BTreeSet::new();
     for key in link
         .ranges
         .iter()
@@ -66,18 +88,31 @@ pub fn generate_source_map(project: &LuaProject, link: &LinkResult) -> Option<St
     {
         sources.entry(key.as_str()).or_insert_with(|| {
             let text = source_text(project, key).expect("linked source snapshot");
-            let id = builder.add_source(&module_key_to_path(key));
+            let path = unique_source_path(key, &mut used_paths);
+            let id = builder.add_source(&path);
             builder.set_source_contents(id, Some(text));
             (id, LineIndex::new(text))
         });
     }
     let mut anchors = BTreeSet::from([0, generated.len()]);
-    anchors.extend(
-        generated
-            .bytes()
-            .enumerate()
-            .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
-    );
+    let gen_bytes = generated.as_bytes();
+    let mut idx = 0;
+    while idx < gen_bytes.len() {
+        let b = gen_bytes[idx];
+        if b == b'\n' || b == b'\r' {
+            if idx + 1 < gen_bytes.len()
+                && matches!(gen_bytes[idx + 1], b'\n' | b'\r')
+                && gen_bytes[idx + 1] != b
+            {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            anchors.insert(idx);
+        } else {
+            idx += 1;
+        }
+    }
     for range in &link.ranges {
         anchors.insert(range.output_start_byte);
         anchors.insert(range.output_end_byte);

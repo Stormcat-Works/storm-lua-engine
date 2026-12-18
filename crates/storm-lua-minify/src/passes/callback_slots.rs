@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use crate::pass::PassResult;
 use crate::scope_rename::measure_renamed_size;
 use storm_lua_analysis::resolver::{resolve, BindingId};
-use storm_lua_syntax::ast::{Ast, Node, NodeId};
+use storm_lua_syntax::ast::{Ast, Node, NodeId, SymbolId};
 
 #[derive(Clone)]
 struct Definition {
@@ -51,12 +51,15 @@ fn scan_calls(
         return;
     }
     match ast.node(node) {
+        // Nested closures may escape (e.g. saved in an upvalue/global by onTick
+        // and invoked during onDraw), so attribute their calls to root owner 0
+        // to prevent phase-slot reuse from clobbering their callees.
         Node::Function(_, _, body) => scan_calls(
             ast,
             res,
             definitions,
             *body,
-            owner,
+            0,
             false,
             calls,
             non_call_references,
@@ -269,6 +272,72 @@ fn candidate_for_count(
     (target, candidate_root)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn can_relocate_into_callback(
+    source: &Ast,
+    res: &storm_lua_analysis::resolver::Resolution,
+    entry: &Definition,
+    target_order: usize,
+    target_params: &HashSet<SymbolId>,
+    top_local_decl_order: &HashMap<BindingId, usize>,
+    top_local_names_by_sym: &HashMap<SymbolId, Vec<usize>>,
+) -> bool {
+    let Node::Funcstat(_, function) = source.node(entry.statement) else {
+        return false;
+    };
+    let Node::Function(_, _, body) = source.node(*function) else {
+        return false;
+    };
+    let mut ok = true;
+    storm_lua_syntax::ast_utils::walk(source, *body, &mut |node| {
+        if !ok {
+            return;
+        }
+        let Node::Name(sym) = source.node(node) else {
+            return;
+        };
+        let opt_bid = res.node_bid.get(node as usize).copied().flatten();
+        if opt_bid == Some(entry.bid) {
+            return;
+        }
+        if let Some(bid) = opt_bid {
+            if res.binding(bid).scope != 0 {
+                return;
+            }
+        }
+        // Free variable of `entry` (in chunk scope 0).
+        if target_params.contains(sym) {
+            ok = false;
+            return;
+        }
+        if let Some(&decl_order) = opt_bid.and_then(|b| top_local_decl_order.get(&b)) {
+            // Captured top-level local must be declared before the target callback,
+            // and no intervening top-level local with the same name may shadow it.
+            if decl_order >= target_order {
+                ok = false;
+                return;
+            }
+            if top_local_names_by_sym.get(sym).is_some_and(|orders| {
+                orders
+                    .iter()
+                    .any(|&idx| decl_order < idx && idx < target_order)
+            }) {
+                ok = false;
+            }
+        } else {
+            // Global variable: must not be shadowed by any top-level local in scope
+            // at the target callback.
+            if top_local_names_by_sym
+                .get(sym)
+                .is_some_and(|orders| orders.iter().any(|&idx| idx < target_order))
+            {
+                ok = false;
+            }
+        }
+    });
+    ok
+}
+
 pub fn slot_callback_exclusive_functions(ast: &mut Ast, root: NodeId) -> PassResult {
     let Node::Block(statements) = ast.node(root) else {
         return PassResult {
@@ -282,8 +351,40 @@ pub fn slot_callback_exclusive_functions(ast: &mut Ast, root: NodeId) -> PassRes
     let mut definitions = HashMap::new();
     let mut tick_bid = None;
     let mut draw_bid = None;
+    let mut tick_orders = Vec::<usize>::new();
+    let mut draw_orders = Vec::<usize>::new();
+    let mut tick_params = HashSet::<SymbolId>::new();
+    let mut draw_params = HashSet::<SymbolId>::new();
+    let mut top_local_decl_order = HashMap::<BindingId, usize>::new();
+    let mut top_local_names_by_sym = HashMap::<SymbolId, Vec<usize>>::new();
     for (order, statement) in statements.iter().enumerate() {
-        let Node::Funcstat(target, _) = source.node(*statement) else {
+        match source.node(*statement) {
+            Node::Local(names, _) => {
+                if let Some(bids) = res.node_bids.get(*statement as usize) {
+                    for &bid in bids {
+                        top_local_decl_order.insert(bid, order);
+                    }
+                }
+                for &sym in names {
+                    top_local_names_by_sym.entry(sym).or_default().push(order);
+                }
+                continue;
+            }
+            Node::Localfunc(sym, _) => {
+                let bid = res
+                    .node_bids
+                    .get(*statement as usize)
+                    .and_then(|bids| bids.first().copied())
+                    .or_else(|| res.node_bid.get(*statement as usize).copied().flatten());
+                if let Some(bid) = bid {
+                    top_local_decl_order.insert(bid, order);
+                }
+                top_local_names_by_sym.entry(*sym).or_default().push(order);
+                continue;
+            }
+            _ => {}
+        }
+        let Node::Funcstat(target, function) = source.node(*statement) else {
             continue;
         };
         if !matches!(source.node(*target), Node::Name(_)) {
@@ -296,8 +397,16 @@ pub fn slot_callback_exclusive_functions(ast: &mut Ast, root: NodeId) -> PassRes
         let name = source.strings.get(binding.name);
         if name == "onTick" {
             tick_bid = Some(bid);
+            tick_orders.push(order);
+            if let Node::Function(params, _, _) = source.node(*function) {
+                tick_params.extend(params.iter().copied());
+            }
         } else if name == "onDraw" {
             draw_bid = Some(bid);
+            draw_orders.push(order);
+            if let Node::Function(params, _, _) = source.node(*function) {
+                draw_params.extend(params.iter().copied());
+            }
         } else if !binding.fixed {
             definitions.insert(
                 bid,
@@ -381,8 +490,33 @@ pub fn slot_callback_exclusive_functions(ast: &mut Ast, root: NodeId) -> PassRes
         let tick = tick_reachable.contains(&entry.bid);
         let draw = draw_reachable.contains(&entry.bid);
         if tick && !draw {
-            tick_only.push(entry.clone());
-        } else if draw && !tick {
+            if tick_orders.iter().all(|&order| {
+                can_relocate_into_callback(
+                    &source,
+                    &res,
+                    entry,
+                    order,
+                    &tick_params,
+                    &top_local_decl_order,
+                    &top_local_names_by_sym,
+                )
+            }) {
+                tick_only.push(entry.clone());
+            }
+        } else if draw
+            && !tick
+            && draw_orders.iter().all(|&order| {
+                can_relocate_into_callback(
+                    &source,
+                    &res,
+                    entry,
+                    order,
+                    &draw_params,
+                    &top_local_decl_order,
+                    &top_local_names_by_sym,
+                )
+            })
+        {
             draw_only.push(entry.clone());
         }
     }
@@ -471,5 +605,35 @@ function onDraw() screen.drawText(1,1,drawHelper()) end
         let result = slot_callback_exclusive_functions(&mut ast, root);
         let output = Printer::new(&ast, false).output(result.root);
         assert!(output.starts_with("function tickHelper"), "{output}");
+    }
+
+    #[test]
+    fn rejects_helpers_called_from_nested_closures() {
+        let globals = (0..55)
+            .map(|index| format!("s{index}=0"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let source = format!(
+            "{globals} local cb function tickHelper(x)return x+1 end function drawHelper(x)return x+2 end function onTick()cb=function()return tickHelper(1)end end function onDraw()if cb then output.setNumber(1,cb())end screen.drawText(0,0,drawHelper(2))end"
+        );
+        let (mut ast, root) = parse_source(&source).expect("parse");
+        let result = slot_callback_exclusive_functions(&mut ast, root);
+        let output = Printer::new(&ast, false).output(result.root);
+        assert!(!output.contains("__stormmin_phase_function_0"), "{output}");
+    }
+
+    #[test]
+    fn checks_shadowing_across_all_duplicate_callback_definitions() {
+        let globals = (0..55)
+            .map(|index| format!("s{index}=0"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let source = format!(
+            "{globals} x=10 function tickHelper()return x end function drawHelper()return 2 end function onTick()end local x=99 function onTick()output.setNumber(1,tickHelper())end function onDraw()screen.drawText(0,0,drawHelper())end"
+        );
+        let (mut ast, root) = parse_source(&source).expect("parse");
+        let result = slot_callback_exclusive_functions(&mut ast, root);
+        let output = Printer::new(&ast, false).output(result.root);
+        assert!(!output.contains("__stormmin_phase_function_0"), "{output}");
     }
 }

@@ -351,7 +351,7 @@ impl HookControl {
         }
         self.deadline = limits
             .time_limit
-            .map(|limit| std::time::Instant::now() + limit);
+            .and_then(|limit| std::time::Instant::now().checked_add(limit));
     }
     /// フックのカウントイベントごとに呼び、時間制限の超過を記録します。
     pub(crate) fn note_instructions(&mut self, quantum: u32) {
@@ -444,12 +444,14 @@ impl Vm {
         )?;
         #[cfg(feature = "debug")]
         let debugger = crate::debug::Debugger::new(&lua)?;
+        let syntax_site = Arc::default();
         let synchronous_owner = Arc::new(());
         let synchronous = synchronous::Context::new(
             &lua,
             &environment,
             Arc::clone(&control),
             limits,
+            Arc::clone(&syntax_site),
             Arc::downgrade(&synchronous_owner),
         );
         let failed = Arc::clone(&synchronous.failed);
@@ -467,7 +469,7 @@ impl Vm {
             _synchronous_owner: synchronous_owner,
             environment_profile,
             logs,
-            syntax_site: Arc::default(),
+            syntax_site,
             host_paths: Vec::new(),
             host_provenance: std::collections::HashMap::new(),
             snapshot_capture_paths: Default::default(),
@@ -847,7 +849,7 @@ impl Vm {
             state.carry_step = carry;
             state.skip_first_line = true;
             if let Some(rem) = state.paused_remaining.take() {
-                state.deadline = Some(std::time::Instant::now() + rem);
+                state.deadline = std::time::Instant::now().checked_add(rem);
                 state.time_countdown = if rem.is_zero() {
                     1
                 } else {
@@ -995,5 +997,119 @@ mod tests {
         assert!(vm.idle_thread.is_none());
         assert_eq!(vm.call("step").unwrap(), RunOutcome::Completed);
         assert_eq!(vm.global("count").unwrap(), LuaValue::Integer(11));
+    }
+
+    #[test]
+    fn time_limit_duration_max_does_not_overflow_panic() {
+        let limits = ExecutionLimits {
+            time_limit: Some(std::time::Duration::MAX),
+            ..ExecutionLimits::default()
+        };
+        let mut vm = Vm::new(limits).unwrap();
+        assert_eq!(
+            vm.execute(b"x = 1 + 2", "=max_limit").unwrap(),
+            RunOutcome::Completed
+        );
+        assert_eq!(vm.global("x").unwrap(), LuaValue::Integer(3));
+        assert!(!vm.is_failed());
+    }
+
+    #[test]
+    fn synchronous_callback_timeout_does_not_fail_vm() {
+        let limits = ExecutionLimits {
+            time_limit: Some(std::time::Duration::from_millis(1)),
+            ..ExecutionLimits::default()
+        };
+        let mut vm = Vm::new(limits).unwrap();
+        vm.execute(
+            b"function loop_fn() while true do end end\nfunction ok_fn() x = 42 end",
+            "=sync_timeout",
+        )
+        .unwrap();
+        let sync = vm.synchronous_callbacks();
+        let err = sync.call("loop_fn", &[]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Lua);
+        assert_eq!(
+            err.trace.as_ref().and_then(|t| t.stage),
+            Some(LuaErrorStage::Timeout)
+        );
+        assert!(!vm.is_failed());
+        assert_eq!(sync.call("ok_fn", &[]).unwrap(), RunOutcome::Completed);
+        assert_eq!(vm.global("x").unwrap(), LuaValue::Integer(42));
+    }
+
+    #[test]
+    fn synchronous_callback_require_syntax_error_reports_location() {
+        let loader = crate::source::RequireLoader::new(|name| {
+            if name == "bad" {
+                Ok(crate::source::SourceChunk {
+                    source: b"local a = 1\nlocal = 2\n".to_vec(),
+                    name: "@bad.lua".into(),
+                })
+            } else {
+                Err(VmError::new(ErrorKind::Lua, "not found"))
+            }
+        });
+        let mut vm = Vm::with_environment(
+            ExecutionLimits::default(),
+            storm_lua_spec::environment::EnvironmentProfile::Extended,
+        )
+        .unwrap();
+        vm.install_require_loader(&loader).unwrap();
+        vm.execute(b"function entry() require('bad') end", "=entry")
+            .unwrap();
+        let err = vm.synchronous_callbacks().call("entry", &[]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Lua);
+        let trace = err.trace.as_ref().unwrap();
+        assert_eq!(trace.stage, Some(LuaErrorStage::Syntax));
+        assert_eq!(
+            trace.location,
+            Some(crate::logging::LogLocation {
+                chunk: "@bad.lua".into(),
+                line: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn require_invalid_arguments_raise_lua_error_without_failing_vm() {
+        let loader =
+            crate::source::RequireLoader::new(|_| Err(VmError::new(ErrorKind::Lua, "not found")));
+        let mut vm = Vm::with_environment(
+            ExecutionLimits::default(),
+            storm_lua_spec::environment::EnvironmentProfile::Extended,
+        )
+        .unwrap();
+        vm.install_require_loader(&loader).unwrap();
+        for (code, chunk) in [
+            (&b"require(123)"[..], "=req_num"),
+            (&b"require('')"[..], "=req_empty"),
+            (&b"require('a\0b')"[..], "=req_nul"),
+            (&b"require(string.rep('a', 1025))"[..], "=req_long"),
+        ] {
+            let err = vm.execute(code, chunk).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Lua, "chunk={chunk} err={err:?}");
+            assert!(!vm.is_failed(), "chunk={chunk} unexpectedly failed VM");
+        }
+        assert_eq!(
+            vm.execute(b"ok = 7", "=after_req").unwrap(),
+            RunOutcome::Completed
+        );
+        assert_eq!(vm.global("ok").unwrap(), LuaValue::Integer(7));
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn evaluate_watch_with_trailing_line_comment_succeeds() {
+        let mut vm = Vm::new(ExecutionLimits::default()).unwrap();
+        vm.set_breakpoints(vec![("=watch_comment".to_string(), 2)])
+            .unwrap();
+        assert_eq!(
+            vm.execute(b"local x = 41\nlocal y = x + 1\n", "=watch_comment")
+                .unwrap(),
+            RunOutcome::Suspended
+        );
+        let value = vm.evaluate_watch(0, "x + 1 -- check").unwrap();
+        assert_eq!(value, crate::debug::DebugValue::Integer(42));
     }
 }

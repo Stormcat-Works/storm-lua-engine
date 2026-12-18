@@ -889,3 +889,40 @@ fn called_function_identity_survives_aliases_nested_phases_restore_and_later_glo
         LuaValue::record([("ok", LuaValue::Bool(true))])
     );
 }
+
+#[cfg(feature = "debug")]
+#[test]
+fn resume_when_not_suspended_does_not_fail_addon() {
+    use storm_lua_vm::runner::StepMode;
+    let mut addon = Addon::new(AddonConfig::default()).unwrap();
+    addon
+        .load(b"function onCreate() end", "=addon.lua")
+        .unwrap();
+    let err = addon.resume(StepMode::Continue).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidArgument);
+    assert!(!addon.is_failed());
+    assert_eq!(addon.start().unwrap(), RunOutcome::Completed);
+
+    let err2 = addon.resume_with(StepMode::Continue, true).unwrap_err();
+    assert_eq!(err2.kind, ErrorKind::InvalidArgument);
+    assert!(!addon.is_failed());
+    assert_eq!(addon.tick(1).unwrap(), RunOutcome::Missing);
+}
+
+#[test]
+fn load_with_invalid_chunk_name_does_not_fail_addon() {
+    let mut addon = Addon::new(AddonConfig::default()).unwrap();
+    let err1 = addon.load(b"x = 1", "").unwrap_err();
+    assert_eq!(err1.kind, ErrorKind::InvalidArgument);
+    assert!(!addon.is_failed());
+
+    let err2 = addon.load(b"x = 1", "bad\0name").unwrap_err();
+    assert_eq!(err2.kind, ErrorKind::InvalidArgument);
+    assert!(!addon.is_failed());
+
+    assert_eq!(
+        addon.load(b"x = 1", "=valid.lua").unwrap(),
+        RunOutcome::Completed
+    );
+    assert!(!addon.is_failed());
+}

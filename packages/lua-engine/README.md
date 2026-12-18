@@ -1,12 +1,12 @@
 # Storm Lua Engine
 
-**StormworksのビークルLuaとAddon Luaを、アプリケーションに組み込むためのWASM SDK。**
+**StormworksのビークルLua・Addon Lua・Component Mod Luaを、アプリケーションに組み込むためのWASM SDK。**
 
 このパッケージはLua 5.3の実行基盤、Stormworks向けのCPU描画、同梱フォント、デバッガ、Vehicleコンパイラ、型定義を含みます。実際のワールド、地形データ、UI、ネットワーク通信は利用するアプリケーションが担当します。
 
 ## インストール
 
-`npm install @stormcat-works/storm-lua-engine@0.5.1`
+`npm install @stormcat-works/storm-lua-engine@0.6.0`
 
 WASMと型定義は同梱済みです。利用時にRustやEmscriptenをインストールする必要はありません。
 
@@ -16,6 +16,7 @@ WASMと型定義は同梱済みです。利用時にRustやEmscriptenをイン�
 |---|---|
 | ビークルLua | `loadRuntime()` → `engine.createVehicle(options)` |
 | Addon Lua | `loadRuntime()` → `engine.createAddon(options)` |
+| Component Mod Lua | `loadRuntime()` → `engine.createComponent(options)` |
 | 描画のみ | `/raster`の`loadRaster()` → `createRaster(width, height)` |
 | 解析・リンク・minify | `/compiler`の`loadCompiler()` |
 | コンパイラWorker接続 | `/compiler-worker`。Workerの生成・終了はホストが管理 |
@@ -75,4 +76,4 @@ v0.3.0で導入した機能です。v0.4.0の`x_storm`拡張はschema 2を使用
 
 次の操作は0.3.1で追加されました。
 
-`compiler.buildAddon(project, {environment, metadataTag})`はAddon専用の非短縮include-onceリンクです。Vehicle用の最適化やサイズ目標を使いません。通常の`build`と`buildLifeboat`にも`metadataTag`を指定でき、元ソースの位置とSource MapのsourcesContentを保持します。
+`compiler.buildAddon(project, {environment, metadataTag})`はAddon専用、`compiler.buildComponent(project, {environment, metadataTag})`はComponent Mod専用の非短縮include-onceリンクです（いずれも`CompilerWorkerClient`経由でも利用可能）。Vehicle用の最適化やサイズ目標を使いません。通常の`build`と`buildLifeboat`にも`metadataTag`を指定でき、元ソースの位置とSource MapのsourcesContentを保持します。

@@ -2,7 +2,7 @@
 
 記録日: 2026-09-26。基準: Storm Lua Engine v0.1.0。
 
-初回のSDK移管・既存ホスト接続、Playgroundの追加・Addon Labの移行は実装済み。SDKの現行公開版はv0.4.0であり、公開状態は[STATUS](../../STATUS.md)に記す。
+初回のSDK移管・既存ホスト接続、Playgroundの追加・Addon Labの移行は実装済み。最新の公開状態は[STATUS](../../STATUS.md)に記す。
 
 本文は当初の目標設計と段階ごとの記録を保持する。未確定・未実施の記述は各記録時点の状態であり、本文の全提案を完了扱いしない。実装済みの入口は[Compiler guide](../guide/compiler.md)、初回移管時の検証と残件は[統合検証](../verification/compiler-integration-20260926.md)を参照。現在の契約は[Architecture](architecture.md)と[利用側API](../guide/api-reference.md)、言語処理移管の採用判断は[ADR 0005](../adr/0005-compiler-sdk-integration.md)、Storm Minとの併存とPlaygroundは[ADR 0006](../adr/0006-playground-coexistence.md)を参照する。
 

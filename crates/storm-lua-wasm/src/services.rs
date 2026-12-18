@@ -5,7 +5,7 @@ use crate::{
     session::{self, convert, outcome},
     value_codec::{self, decimal, invalid, number},
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 #[cfg(feature = "debug")]
 use std::sync::Arc;
@@ -325,26 +325,85 @@ pub(crate) fn component(handle: u32, bytes: &[u8]) -> Result<Status, BridgeError
         Ok(status)
     })
 }
+fn encode_menu_properties(definitions: impl IntoIterator<Item = (Vec<u8>, MenuProperty)>) -> Value {
+    Value::Array(
+        definitions
+            .into_iter()
+            .map(|(label, definition)| match definition {
+                MenuProperty::Checkbox(default) => {
+                    json!({"kind": "checkbox", "label": label, "default": default})
+                }
+                MenuProperty::Slider([min, max, increment, default]) => {
+                    let mut object = Map::new();
+                    object.insert("kind".into(), json!("slider"));
+                    object.insert("label".into(), json!(label));
+                    object.insert("minBits".into(), json!(format!("{:016x}", min.to_bits())));
+                    object.insert("maxBits".into(), json!(format!("{:016x}", max.to_bits())));
+                    object.insert(
+                        "incrementBits".into(),
+                        json!(format!("{:016x}", increment.to_bits())),
+                    );
+                    object.insert(
+                        "defaultBits".into(),
+                        json!(format!("{:016x}", default.to_bits())),
+                    );
+                    for (key, value) in [
+                        ("min", min),
+                        ("max", max),
+                        ("increment", increment),
+                        ("default", default),
+                    ] {
+                        if value.is_finite() {
+                            object.insert(key.into(), json!(value));
+                        }
+                    }
+                    Value::Object(object)
+                }
+            })
+            .collect(),
+    )
+}
 pub(crate) fn addon(handle: u32, bytes: &[u8]) -> Result<Status, BridgeError> {
     let request = codec::parse(bytes)?;
     session::with(handle, |session| {
         let vm = session.vm.addon()?;
         let mut status = Status::Ok;
-        let response=match request["action"].as_str() {
-            Some("start")=>{status=outcome(vm.start().map_err(convert)?);Value::Null},
-            Some("tick")=>{status=outcome(vm.tick(value_codec::integer(&request["gameTicks"])?).map_err(convert)?);Value::Null},
-            Some("dispatch")=>{
-                let callback=request["callback"].as_str().ok_or_else(|| invalid("callback name is missing"))?;
-                status=outcome(vm.dispatch(callback,&value_codec::values(&request["arguments"])?).map_err(convert)?);Value::Null
-            },
-            Some("destroy")=>{status=outcome(vm.destroy().map_err(convert)?);Value::Null},
-            Some("savedata")=>value_codec::encode(&vm.savedata().map_err(convert)?),
-            Some("reload")=>{status=outcome(vm.reload(value_codec::value(&request["savedata"])?).map_err(convert)?);Value::Null},
-            Some("properties")=>Value::Array(vm.property_definitions().into_iter().map(|(label,definition)| match definition {
-                MenuProperty::Checkbox(default)=>json!({"kind":"checkbox","label":label,"default":default}),
-                MenuProperty::Slider([min,max,increment,default])=>json!({"kind":"slider","label":label,"min":min,"max":max,"increment":increment,"default":default}),
-            }).collect()),
-            _=>return Err(invalid("unknown addon operation")),
+        let response = match request["action"].as_str() {
+            Some("start") => {
+                status = outcome(vm.start().map_err(convert)?);
+                Value::Null
+            }
+            Some("tick") => {
+                status = outcome(
+                    vm.tick(value_codec::integer(&request["gameTicks"])?)
+                        .map_err(convert)?,
+                );
+                Value::Null
+            }
+            Some("dispatch") => {
+                let callback = request["callback"]
+                    .as_str()
+                    .ok_or_else(|| invalid("callback name is missing"))?;
+                status = outcome(
+                    vm.dispatch(callback, &value_codec::values(&request["arguments"])?)
+                        .map_err(convert)?,
+                );
+                Value::Null
+            }
+            Some("destroy") => {
+                status = outcome(vm.destroy().map_err(convert)?);
+                Value::Null
+            }
+            Some("savedata") => value_codec::encode(&vm.savedata().map_err(convert)?),
+            Some("reload") => {
+                status = outcome(
+                    vm.reload(value_codec::value(&request["savedata"])?)
+                        .map_err(convert)?,
+                );
+                Value::Null
+            }
+            Some("properties") => encode_menu_properties(vm.property_definitions()),
+            _ => return Err(invalid("unknown addon operation")),
         };
         codec::respond(&response)?;
         Ok(status)
@@ -507,5 +566,161 @@ mod tests {
         )
         .expect_err("non-boolean requireLoader must be rejected");
         assert_eq!(bad_type.status, Status::InvalidArgument);
+    }
+
+    #[test]
+    fn w01_menu_property_slider_preserves_non_finite_and_negative_zero_bits() {
+        let handle = create_addon(
+            100_000,
+            4 * 1024 * 1024,
+            0,
+            br#"{"environment":"game","newWorld":true,"properties":[],"server":[]}"#,
+        )
+        .expect("create_addon");
+        let handle = handle as u32;
+        let script = br#"
+            v1 = property.slider("special", 0/0, math.huge, -math.huge, -0.0)
+            v2 = property.slider("finite", 1.5, 10.25, 0.5, 2.0)
+        "#;
+        session::with(handle, |s| {
+            s.vm.load(script, "=w01_test").map_err(session::convert)
+        })
+        .expect("load");
+        let status = addon(handle, br#"{"action":"properties"}"#).expect("properties");
+        assert_eq!(status, Status::Ok);
+        assert!(storm_lua_bridge::response_len() > 0);
+        let parsed = session::with(handle, |s| {
+            Ok(encode_menu_properties(s.vm.addon()?.property_definitions()))
+        })
+        .expect("encode properties");
+        // Verify JSON serialization round-trip preserves all fields without turning them into null.
+        let serialized = serde_json::to_vec(&parsed).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_slice(&serialized).expect("valid json");
+        let items = parsed.as_array().expect("array");
+        assert_eq!(items.len(), 2);
+
+        let find = |name: &[u8]| {
+            items
+                .iter()
+                .find(|item| {
+                    item["label"].as_array().is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_u64)
+                            .eq(name.iter().map(|&b| u64::from(b)))
+                    })
+                })
+                .expect("menu property found")
+        };
+        let special = find(b"special");
+        assert_eq!(special["kind"], "slider");
+        let decode = |key: &str| {
+            let bits = special[key].as_str().expect("hex bits");
+            assert_eq!(bits.len(), 16);
+            f64::from_bits(u64::from_str_radix(bits, 16).expect("hex"))
+        };
+        assert!(decode("minBits").is_nan());
+        assert_eq!(decode("maxBits"), f64::INFINITY);
+        assert_eq!(decode("incrementBits"), f64::NEG_INFINITY);
+        assert_eq!(decode("defaultBits").to_bits(), (-0.0_f64).to_bits());
+
+        let finite = find(b"finite");
+        assert_eq!(
+            finite["minBits"].as_str().unwrap(),
+            format!("{:016x}", 1.5_f64.to_bits())
+        );
+        assert_eq!(
+            finite["maxBits"].as_str().unwrap(),
+            format!("{:016x}", 10.25_f64.to_bits())
+        );
+        assert_eq!(
+            finite["incrementBits"].as_str().unwrap(),
+            format!("{:016x}", 0.5_f64.to_bits())
+        );
+        assert_eq!(
+            finite["defaultBits"].as_str().unwrap(),
+            format!("{:016x}", 2.0_f64.to_bits())
+        );
+
+        session::dispose(handle).expect("dispose");
+    }
+
+    #[test]
+    fn sle16_slider_emits_finite_numeric_fields_and_omits_non_finite() {
+        let encoded = encode_menu_properties([
+            (
+                b"gain".to_vec(),
+                MenuProperty::Slider([0.0, 10.0, 1.0, 5.0]),
+            ),
+            (
+                b"nonfinite".to_vec(),
+                MenuProperty::Slider([f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::NAN]),
+            ),
+            (
+                b"mixed".to_vec(),
+                MenuProperty::Slider([f64::NAN, f64::INFINITY, 0.25, -0.0]),
+            ),
+        ]);
+        let items = encoded.as_array().expect("array");
+        assert_eq!(items.len(), 3);
+
+        let finite = items[0].as_object().expect("finite object");
+        assert_eq!(finite["min"].as_f64(), Some(0.0));
+        assert_eq!(finite["max"].as_f64(), Some(10.0));
+        assert_eq!(finite["increment"].as_f64(), Some(1.0));
+        assert_eq!(finite["default"].as_f64(), Some(5.0));
+        assert_eq!(
+            finite["minBits"].as_str(),
+            Some(format!("{:016x}", 0.0_f64.to_bits()).as_str())
+        );
+        assert_eq!(
+            finite["maxBits"].as_str(),
+            Some(format!("{:016x}", 10.0_f64.to_bits()).as_str())
+        );
+        assert_eq!(
+            finite["incrementBits"].as_str(),
+            Some(format!("{:016x}", 1.0_f64.to_bits()).as_str())
+        );
+        assert_eq!(
+            finite["defaultBits"].as_str(),
+            Some(format!("{:016x}", 5.0_f64.to_bits()).as_str())
+        );
+
+        let nonfinite = items[1].as_object().expect("nonfinite object");
+        for key in ["min", "max", "increment", "default"] {
+            assert!(
+                !nonfinite.contains_key(key),
+                "non-finite field `{key}` must be omitted"
+            );
+        }
+        assert!(f64::from_bits(
+            u64::from_str_radix(nonfinite["minBits"].as_str().unwrap(), 16).unwrap()
+        )
+        .is_nan());
+        assert_eq!(
+            f64::from_bits(
+                u64::from_str_radix(nonfinite["maxBits"].as_str().unwrap(), 16).unwrap()
+            ),
+            f64::INFINITY
+        );
+        assert_eq!(
+            f64::from_bits(
+                u64::from_str_radix(nonfinite["incrementBits"].as_str().unwrap(), 16).unwrap()
+            ),
+            f64::NEG_INFINITY
+        );
+        assert!(f64::from_bits(
+            u64::from_str_radix(nonfinite["defaultBits"].as_str().unwrap(), 16).unwrap()
+        )
+        .is_nan());
+
+        let mixed = items[2].as_object().expect("mixed object");
+        assert!(!mixed.contains_key("min"));
+        assert!(!mixed.contains_key("max"));
+        assert_eq!(mixed["increment"].as_f64(), Some(0.25));
+        assert_eq!(mixed["default"].as_f64(), Some(-0.0));
+        assert_eq!(
+            mixed["defaultBits"].as_str(),
+            Some(format!("{:016x}", (-0.0_f64).to_bits()).as_str())
+        );
     }
 }

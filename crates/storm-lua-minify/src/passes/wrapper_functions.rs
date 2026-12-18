@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::pass::PassResult;
 use crate::scope_rename::measure_renamed_size;
-use storm_lua_analysis::resolver::{resolve, BindingId, Resolution};
+use storm_lua_analysis::resolver::{resolve, BindingId, BindingKind, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId, SymbolId};
 use storm_lua_syntax::numeric::{num_val, short_num};
 
@@ -401,6 +401,178 @@ fn construct_affine_candidate(
     candidate
 }
 
+fn find_decl_block(ast: &Ast, node: NodeId, target: NodeId) -> Option<(NodeId, usize)> {
+    if let Node::Block(stmts) = ast.node(node) {
+        if let Some(index) = stmts.iter().position(|&s| s == target) {
+            return Some((node, index));
+        }
+    }
+    let mut found = None;
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
+        if found.is_none() {
+            found = find_decl_block(ast, child, target);
+        }
+    });
+    found
+}
+
+fn contains_node(ast: &Ast, root: NodeId, target: NodeId) -> bool {
+    if root == target {
+        return true;
+    }
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |n| {
+        if n == target {
+            found = true;
+        }
+    });
+    found
+}
+
+fn has_top_level_call_or_goto_outside_fn(ast: &Ast, node: NodeId, check_calls: bool) -> bool {
+    match ast.node(node) {
+        Node::Function(..) => return false,
+        Node::Goto(_) | Node::Return(_) | Node::Break => return true,
+        Node::Call(..) | Node::Callstat(_) if check_calls => return true,
+        _ => {}
+    }
+    let mut found = false;
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
+        if !found && has_top_level_call_or_goto_outside_fn(ast, child, check_calls) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn collect_wrapper_calls_with_scope(
+    ast: &Ast,
+    res: &Resolution,
+    node: NodeId,
+    b_bid: BindingId,
+    scope: storm_lua_analysis::resolver::ScopeId,
+    out: &mut Vec<(NodeId, storm_lua_analysis::resolver::ScopeId)>,
+) {
+    let scope = res
+        .node_scope_id
+        .get(node as usize)
+        .copied()
+        .flatten()
+        .unwrap_or(scope);
+    if let Node::Call(function, arguments, method) = ast.node(node) {
+        if method.is_none()
+            && arguments.is_empty()
+            && matches!(ast.node(*function), Node::Name(_))
+            && res.node_bid.get(*function as usize).copied().flatten() == Some(b_bid)
+        {
+            out.push((*function, scope));
+        }
+    }
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
+        collect_wrapper_calls_with_scope(ast, res, child, b_bid, scope, out);
+    });
+}
+
+fn is_shadowed_at_call(
+    res: &Resolution,
+    a_bid: BindingId,
+    call_scope: storm_lua_analysis::resolver::ScopeId,
+) -> bool {
+    let a_binding = res.binding(a_bid);
+    let a_name = a_binding.name;
+    let target_scope = match a_binding.kind {
+        BindingKind::Global => 0,
+        _ => a_binding.scope,
+    };
+    let mut cur = Some(call_scope);
+    let mut reached_target = false;
+    while let Some(sid) = cur {
+        let scope = res.scope(sid);
+        for &bid in &scope.bindings {
+            if bid != a_bid && res.binding(bid).name == a_name {
+                return true;
+            }
+        }
+        if sid == target_scope {
+            reached_target = true;
+            break;
+        }
+        cur = scope.parent;
+    }
+    !reached_target
+}
+
+/// Whether kept wrapper `a` is unconditionally defined in the same or an enclosing
+/// visible scope before all of `b`'s call sites and is not shadowed at any of them.
+fn can_keep_wrapper_for_calls(
+    ast: &Ast,
+    root: NodeId,
+    res: &Resolution,
+    a: &Wrapper,
+    b: &Wrapper,
+) -> bool {
+    let Some((decl_block, decl_idx)) = find_decl_block(ast, root, a.declaration) else {
+        return false;
+    };
+    let Node::Block(stmts) = ast.node(decl_block) else {
+        return false;
+    };
+    let a_is_global = matches!(res.binding(a.bid).kind, BindingKind::Global);
+
+    // Reject if a goto before `a.declaration` could jump past its definition.
+    for &s in &stmts[..decl_idx] {
+        if has_top_level_call_or_goto_outside_fn(ast, s, false) {
+            return false;
+        }
+    }
+
+    // Collect all call-site name nodes of `b` together with their lexical scope.
+    let mut b_calls = Vec::new();
+    let root_scope = res
+        .node_scope_id
+        .get(root as usize)
+        .copied()
+        .flatten()
+        .unwrap_or(0);
+    collect_wrapper_calls_with_scope(ast, res, root, b.bid, root_scope, &mut b_calls);
+    if b_calls.is_empty() {
+        return false;
+    }
+
+    let has_call_before_decl = stmts[..decl_idx]
+        .iter()
+        .any(|&s| has_top_level_call_or_goto_outside_fn(ast, s, true));
+
+    for (call_name, call_scope) in b_calls {
+        // `decl_block` must enclose every call site of `b`, so `a` cannot be
+        // in a sibling `do` block or a conditional branch outside `b`'s calls.
+        let Some(call_stmt_idx) = stmts.iter().position(|&s| contains_node(ast, s, call_name))
+        else {
+            return false;
+        };
+        if call_stmt_idx < decl_idx {
+            // Only a global wrapper can be visible before its declaration, and only
+            // when `b`'s call lives inside a function definition and nothing executes
+            // a call before `a`'s declaration.
+            if !a_is_global
+                || has_call_before_decl
+                || !matches!(
+                    ast.node(stmts[call_stmt_idx]),
+                    Node::Funcstat(..) | Node::Localfunc(..)
+                )
+            {
+                return false;
+            }
+        } else if call_stmt_idx == decl_idx {
+            return false;
+        }
+        if is_shadowed_at_call(res, a.bid, call_scope) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn merge_translated_constant_wrappers(ast: &mut Ast, root: NodeId) -> PassResult {
     let source = clone_ast(ast);
     let trial_source_storage = source
@@ -444,6 +616,7 @@ pub fn merge_translated_constant_wrappers(ast: &mut Ast, root: NodeId) -> PassRe
                 || calls.get(&b.bid).copied().unwrap_or(0) == 0
                 || !same_callee(trial_source, &res, a.callee, b.callee)
                 || a.values.len() != b.values.len()
+                || !can_keep_wrapper_for_calls(trial_source, root, &res, a, b)
             {
                 continue;
             }
@@ -547,6 +720,7 @@ pub fn merge_affine_constant_wrappers(ast: &mut Ast, root: NodeId) -> PassResult
                     || calls.get(&b.bid).copied().unwrap_or(0) == 0
                     || !same_callee(trial_source, &res, a.callee, b.callee)
                     || a.values.len() != b.values.len()
+                    || !can_keep_wrapper_for_calls(trial_source, root, &res, a, b)
                 {
                     continue;
                 }
@@ -640,6 +814,25 @@ mod tests {
         let (mut ast, root) = parse_source(source).unwrap();
         let result = merge_affine_constant_wrappers(&mut ast, root);
         assert!(result.saved.unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn rejects_kept_wrapper_out_of_scope_conditional_or_shadowed() {
+        let cases = [
+            "do local function a() f(101,201,301) end a() a() a() end local function b() f(100,200,300) end b() b() b()",
+            "if cond then function a() f(101,201,301) end a() a() a() end function b() f(100,200,300) end b() b() b()",
+            "local function a() f(101,201,301) end local function b() f(100,200,300) end do local b=99 a() a() a() end do local a=99 b() b() b() end",
+            "function run() b() b() b() end if cond then return end function a() f(101,201,301) end function b() f(100,200,300) end a() a() a()",
+            "while true do function run() b() b() b() end if cond then break end function a() f(101,201,301) end function b() f(100,200,300) end a() a() a() end",
+        ];
+        for source in cases {
+            let (mut ast1, root1) = parse_source(source).unwrap();
+            let res1 = merge_translated_constant_wrappers(&mut ast1, root1);
+            assert_eq!(res1.saved, Some(0), "translated should reject: {source}");
+            let (mut ast2, root2) = parse_source(source).unwrap();
+            let res2 = merge_affine_constant_wrappers(&mut ast2, root2);
+            assert_eq!(res2.saved, Some(0), "affine should reject: {source}");
+        }
     }
 }
 

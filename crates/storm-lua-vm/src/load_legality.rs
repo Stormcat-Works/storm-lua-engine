@@ -175,9 +175,10 @@ mod legality {
         while current != ancestor {
             let info = &blocks[current];
             idx = info.index_in_parent;
-            current = info
-                .parent
-                .expect("label block is an ancestor of the goto block");
+            let Some(parent) = info.parent else {
+                break;
+            };
+            current = parent;
         }
         idx
     }
@@ -392,7 +393,7 @@ mod legality {
                 Node::Block(_) => self.child_block(stmt, block, index, 0, work),
                 Node::Do(body) => self.child_block(body, block, index, 0, work),
                 Node::While(cond, body) => {
-                    self.walk_expr(cond, work)?;
+                    self.walk_expr(cond)?;
                     self.loop_depth += 1;
                     let r = self.child_block(body, block, index, 0, work);
                     self.loop_depth -= 1;
@@ -401,13 +402,13 @@ mod legality {
                 Node::Repeat(body, cond) => {
                     self.loop_depth += 1;
                     let r = self.child_block_repeat(body, block, index, work);
-                    let r = r.and_then(|()| self.walk_expr(cond, work));
+                    let r = r.and_then(|()| self.walk_expr(cond));
                     self.loop_depth -= 1;
                     r
                 }
                 Node::If(arms, els) => {
                     for arm in &arms {
-                        self.walk_expr(arm.cond, work)?;
+                        self.walk_expr(arm.cond)?;
                         self.child_block(arm.body, block, index, 0, work)?;
                     }
                     if let Some(body) = els {
@@ -416,10 +417,10 @@ mod legality {
                     Ok(())
                 }
                 Node::Fornum(_, start, end, step, body) => {
-                    self.walk_expr(start, work)?;
-                    self.walk_expr(end, work)?;
+                    self.walk_expr(start)?;
+                    self.walk_expr(end)?;
                     if let Some(step) = step {
-                        self.walk_expr(step, work)?;
+                        self.walk_expr(step)?;
                     }
                     self.loop_depth += 1;
                     // PUC は制御変数のほかに index／limit／step の隠し局所変数
@@ -431,7 +432,7 @@ mod legality {
                 Node::Forin(names, exprs, body) => {
                     let count = names.len();
                     for e in &exprs {
-                        self.walk_expr(*e, work)?;
+                        self.walk_expr(*e)?;
                     }
                     self.loop_depth += 1;
                     // PUC は宣言名のほかに iterator／state／control の隠し
@@ -441,31 +442,31 @@ mod legality {
                     r
                 }
                 Node::Funcstat(target, value) => {
-                    self.walk_expr(target, work)?;
-                    self.walk_expr(value, work)
+                    self.walk_expr(target)?;
+                    self.walk_expr(value)
                 }
                 Node::Localfunc(_, value) => {
                     // 名前は関数本体より前に自ブロックで有効になる。
                     self.declare(work, block, index, 1)?;
-                    self.walk_expr(value, work)
+                    self.walk_expr(value)
                 }
                 Node::Local(names, inits) => {
                     for e in &inits {
-                        self.walk_expr(*e, work)?;
+                        self.walk_expr(*e)?;
                     }
                     let count = names.len();
                     self.declare(work, block, index, count)
                 }
                 Node::Return(exprs) => {
                     for e in &exprs {
-                        self.walk_expr(*e, work)?;
+                        self.walk_expr(*e)?;
                     }
                     Ok(())
                 }
-                Node::Callstat(e) => self.walk_expr(e, work),
+                Node::Callstat(e) => self.walk_expr(e),
                 Node::Assign(targets, values) => {
                     for e in targets.iter().chain(values.iter()) {
-                        self.walk_expr(*e, work)?;
+                        self.walk_expr(*e)?;
                     }
                     Ok(())
                 }
@@ -485,7 +486,7 @@ mod legality {
             }
         }
 
-        fn walk_expr(&mut self, expr: u32, work: &mut FnWork) -> Result<(), String> {
+        fn walk_expr(&mut self, expr: u32) -> Result<(), String> {
             match self.node(expr).clone() {
                 Node::Function(params, vararg, body) => {
                     self.walk_function(body, vararg, params.len())
@@ -503,20 +504,20 @@ mod legality {
                 Node::Table(fields) => {
                     for field in &fields {
                         match field {
-                            storm_lua_syntax::TableField::Arr(v) => self.walk_expr(*v, work)?,
-                            storm_lua_syntax::TableField::Name(_, v) => self.walk_expr(*v, work)?,
+                            storm_lua_syntax::TableField::Arr(v) => self.walk_expr(*v)?,
+                            storm_lua_syntax::TableField::Name(_, v) => self.walk_expr(*v)?,
                             storm_lua_syntax::TableField::KVar(k, v) => {
-                                self.walk_expr(*k, work)?;
-                                self.walk_expr(*v, work)?;
+                                self.walk_expr(*k)?;
+                                self.walk_expr(*v)?;
                             }
                         }
                     }
                     Ok(())
                 }
-                Node::Un(_, e) | Node::Paren(e) => self.walk_expr(e, work),
+                Node::Un(_, e) | Node::Paren(e) => self.walk_expr(e),
                 Node::Bin(_, l, r) => {
-                    self.walk_expr(l, work)?;
-                    self.walk_expr(r, work)
+                    self.walk_expr(l)?;
+                    self.walk_expr(r)
                 }
                 Node::Call(f, args, _) => {
                     // A single call's register window (function register
@@ -532,17 +533,17 @@ mod legality {
                                 .to_string(),
                         );
                     }
-                    self.walk_expr(f, work)?;
+                    self.walk_expr(f)?;
                     for a in &args {
-                        self.walk_expr(*a, work)?;
+                        self.walk_expr(*a)?;
                     }
                     Ok(())
                 }
                 Node::Index(o, k, _) => {
-                    self.walk_expr(o, work)?;
-                    self.walk_expr(k, work)
+                    self.walk_expr(o)?;
+                    self.walk_expr(k)
                 }
-                Node::Methodname(o, _) => self.walk_expr(o, work),
+                Node::Methodname(o, _) => self.walk_expr(o),
                 _ => Ok(()),
             }
         }

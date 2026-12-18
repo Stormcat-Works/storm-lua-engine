@@ -3,7 +3,7 @@ import { Bridge, EngineError, object, signed, byteArray, type Outcome } from './
 import { ScriptVm, type ScriptOptions, type LogHandler } from './script.js';
 import { decodeLuaValue, encodeLuaValue, encodeLuaValues, type LuaValue, type LuaTable } from './values.js';
 import { ADDON_EVENTS } from './catalog.js';
-import type { Properties } from './properties.js';
+import { numberFromBits, type Properties } from './properties.js';
 import type { ServerFunctions } from './host.js';
 export type AddonEvent = typeof ADDON_EVENTS[number];
 export interface AddonOptions extends ScriptOptions {
@@ -15,9 +15,12 @@ export interface AddonOptions extends ScriptOptions {
 export type MenuProperty =
   | {readonly kind:'checkbox'; readonly label:Uint8Array; readonly default:boolean}
   | {readonly kind:'slider'; readonly label:Uint8Array; readonly min:number; readonly max:number; readonly increment:number; readonly default:number};
-function finite(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError('Invalid menu property number');
-  return value;
+function sliderNumber(entry: Record<string, unknown>, field: 'min' | 'max' | 'increment' | 'default'): number {
+  const bits = entry[field + 'Bits'];
+  if (bits !== undefined) return numberFromBits(bits);
+  const value = entry[field];
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  throw new TypeError('Invalid menu property number');
 }
 export class AddonVm extends ScriptVm {
   readonly mode = 'addon' as const;
@@ -45,7 +48,7 @@ export class AddonVm extends ScriptVm {
     return values.map(value => {
       const entry=object(value), label=byteArray(entry['label']);
       if (entry['kind']==='checkbox' && typeof entry['default']==='boolean') return {kind:'checkbox',label,default:entry['default']};
-      if (entry['kind']==='slider') return {kind:'slider',label,min:finite(entry['min']),max:finite(entry['max']),increment:finite(entry['increment']),default:finite(entry['default'])};
+      if (entry['kind']==='slider') return {kind:'slider',label,min:sliderNumber(entry,'min'),max:sliderNumber(entry,'max'),increment:sliderNumber(entry,'increment'),default:sliderNumber(entry,'default')};
       throw new TypeError('Invalid menu property');
     });
   }

@@ -824,3 +824,49 @@ fn suspended_tick_resumes_and_keeps_status() {
     assert_eq!(global(&component, "__done"), LuaValue::Integer(3));
     assert_eq!(component.status(), ComponentStatus::Ok);
 }
+
+#[cfg(feature = "debug")]
+#[test]
+fn resume_when_not_suspended_does_not_fail_component() {
+    use storm_lua_vm::runner::StepMode;
+    let (mut component, _mock) = full_component();
+    component
+        .load(b"function onParse() end", "=comp.lua")
+        .expect("load");
+    let err = component
+        .resume(StepMode::Continue)
+        .expect_err("resume when idle");
+    assert_eq!(err.kind, ErrorKind::InvalidArgument);
+    assert!(!component.is_failed());
+    assert_eq!(component.parse().expect("parse"), RunOutcome::Completed);
+
+    let err2 = component
+        .resume_with(StepMode::Continue, true)
+        .expect_err("resume_with when idle");
+    assert_eq!(err2.kind, ErrorKind::InvalidArgument);
+    assert!(!component.is_failed());
+    assert_eq!(
+        component.add_to_simulation().expect("add"),
+        RunOutcome::Missing
+    );
+}
+
+#[test]
+fn load_with_invalid_chunk_name_does_not_fail_component() {
+    let (mut component, _mock) = full_component();
+    let err1 = component.load(b"x = 1", "").expect_err("empty chunk name");
+    assert_eq!(err1.kind, ErrorKind::InvalidArgument);
+    assert!(!component.is_failed());
+
+    let err2 = component
+        .load(b"x = 1", "bad\0name")
+        .expect_err("nul chunk name");
+    assert_eq!(err2.kind, ErrorKind::InvalidArgument);
+    assert!(!component.is_failed());
+
+    assert_eq!(
+        component.load(b"x = 1", "=valid.lua").expect("retry load"),
+        RunOutcome::Completed
+    );
+    assert!(!component.is_failed());
+}

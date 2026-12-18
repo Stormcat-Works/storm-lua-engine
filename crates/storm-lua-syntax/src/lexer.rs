@@ -283,8 +283,10 @@ impl<'a> Lexer<'a> {
             } else if let Some(ch) = decode_char(self.s, self.i) {
                 // JS `\s` は非 ASCII 空白（U+00A0/U+FEFF/U+3000 等）も含む。UTF-8 BOM もここで消費する。
                 if is_js_unicode_whitespace(ch) {
-                    self.i += ch.len_utf8();
-                    self.col += 1;
+                    let len = ch.len_utf8();
+                    self.i += len;
+                    self.col += len as u32;
+                    self.newline_pending = None;
                     continue;
                 }
             }
@@ -426,26 +428,7 @@ impl<'a> Lexer<'a> {
         if is_digit(ch) || (ch == b'.' && self.i + 1 < self.s.len() && is_digit(self.s[self.i + 1]))
         {
             let m = number_len(&self.s[self.i..])
-                .ok_or_else(|| LexError(format!("bad number at {}:{}", line, col)))?;
-            // PUC の数値リーダは、数値として続きうる文字（10進では
-            // 16進数字の字 a-f/A-F、16進では更に指数の p/P）を貪欲に
-            // 取り込み、結果が数値として不正なら malformed number で
-            // 拒否する（T10: `1and` が `1` と `and` に分かれることは
-            // ない）。number_len が受理した最大の数値の直後にそれらの
-            // 字が残る形は、参照判定では必ず不正な数値になるため、
-            // ここで落とす。それ以外の字（`1or` の o 等）はリーダも
-            // 取り込まず、トークン列は参照判定と一致する。
-            if self.i + m < self.s.len() {
-                let next = self.s[self.i + m];
-                let hex = m >= 2
-                    && self.s[self.i] == b'0'
-                    && (self.s[self.i + 1] == b'x' || self.s[self.i + 1] == b'X');
-                if next.is_ascii_hexdigit() && !next.is_ascii_digit()
-                    || (hex && (next == b'p' || next == b'P'))
-                {
-                    return Err(LexError(format!("malformed number at {}:{}", line, col)));
-                }
-            }
+                .ok_or_else(|| LexError(format!("malformed number at {}:{}", line, col)))?;
             self.adv(m);
             let v = &self.source[p..self.i];
             return Ok(BorrowedToken {
@@ -564,9 +547,14 @@ fn skip_digit(s: &[u8], mut k: usize) -> usize {
 }
 
 fn number_len(s: &[u8]) -> Option<usize> {
-    // JS 正規表現 `^(?:0[xX](?:hex+(?:\.hex*)?|\.hex+)(?:[pP][+-]?\d+)?|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)`
-    // の再現。hex 本体が無い場合（`0x` / `0x.` / `0xg` 等）は JS 同様に **decimal へフォールスルー**し、
-    // 先頭の `0` を `\d+` で消費する（TS では `num:0 id:x` になる）。
+    // Lua 5.3 numeral lexing (mirrors PUC-Rio `llex.c:read_numeral`):
+    // - `0x`/`0X` commits to hexadecimal; missing hex digits (e.g. `0x`, `0x.`, `0x()`)
+    //   are malformed numbers rather than falling through to decimal `0`.
+    // - An exponent marker (`p`/`P` for hex, `e`/`E` for decimal) requires at least one
+    //   decimal digit after an optional `+`/`-`.
+    // - Any immediately following `.`, hex digit (`0-9a-fA-F`), or (for hex) `p`/`P`
+    //   would be greedily consumed by Lua 5.3's numeral reader into a malformed number
+    //   (e.g. `1..2`, `1.2.3`, `1.and`, `1and`, `0xa.."x"`), so reject here.
     if s.len() >= 2 && s[0] == b'0' && (s[1] == b'x' || s[1] == b'X') {
         let mut k = 2;
         let mut matched = false;
@@ -576,7 +564,7 @@ fn number_len(s: &[u8]) -> Option<usize> {
             matched = true;
             if k < s.len() && s[k] == b'.' {
                 k += 1;
-                k = skip_hex(s, k); // hex* は空でもよい
+                k = skip_hex(s, k);
             }
         } else if k < s.len() && s[k] == b'.' {
             k += 1;
@@ -586,23 +574,27 @@ fn number_len(s: &[u8]) -> Option<usize> {
                 matched = true;
             }
         }
-        if matched {
-            if k < s.len() && (s[k] == b'p' || s[k] == b'P') {
-                let mut k2 = k + 1;
-                if k2 < s.len() && (s[k2] == b'+' || s[k2] == b'-') {
-                    k2 += 1;
-                }
-                let digits = skip_digit(s, k2);
-                if digits > k2 {
-                    k = digits;
-                }
-                // 指数に数字が無い場合は optional として消費しない（regex と同じ）
-            }
-            return Some(k);
+        if !matched {
+            return None;
         }
-        // hex 本体無し → decimal 分岐へフォールスルー
+        if k < s.len() && (s[k] == b'p' || s[k] == b'P') {
+            let mut k2 = k + 1;
+            if k2 < s.len() && (s[k2] == b'+' || s[k2] == b'-') {
+                k2 += 1;
+            }
+            let digits = skip_digit(s, k2);
+            if digits == k2 {
+                return None;
+            }
+            k = digits;
+        }
+        if let Some(&next) = s.get(k) {
+            if next == b'.' || next.is_ascii_hexdigit() || next == b'p' || next == b'P' {
+                return None;
+            }
+        }
+        return Some(k);
     }
-    // (?:digit+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?
     let mut k = 0;
     let mut matched = false;
     if is_digit(s[0]) {
@@ -610,7 +602,7 @@ fn number_len(s: &[u8]) -> Option<usize> {
         matched = true;
         if k < s.len() && s[k] == b'.' {
             k += 1;
-            k = skip_digit(s, k); // \d* は空でもよい
+            k = skip_digit(s, k);
         }
     } else if s[0] == b'.' {
         k = 1;
@@ -629,8 +621,14 @@ fn number_len(s: &[u8]) -> Option<usize> {
             k2 += 1;
         }
         let digits = skip_digit(s, k2);
-        if digits > k2 {
-            k = digits;
+        if digits == k2 {
+            return None;
+        }
+        k = digits;
+    }
+    if let Some(&next) = s.get(k) {
+        if next == b'.' || next.is_ascii_hexdigit() {
+            return None;
         }
     }
     Some(k)
@@ -652,28 +650,32 @@ mod tests {
             ("1e5", Some(3)),
             ("1e+5", Some(4)),
             ("1E-3", Some(4)),
-            // 指数部に数字が無い場合は optional として消費しない（regex と同じ）
-            ("1e", Some(1)),
+            // Malformed exponents and hex prefixes are rejected per Lua 5.3.
+            ("1e", None),
             ("1.", Some(2)),
             ("1.e5", Some(4)),
             (".5e2", Some(4)),
             ("1.e2", Some(4)),
+            ("1..2", None),
+            ("1.2.3", None),
+            ("1 .. 2", Some(1)),
             ("0x1", Some(3)),
             ("0x1.", Some(4)),
             ("0x.5", Some(4)),
             ("0x1.f", Some(5)),
             ("0x1p2", Some(5)),
+            ("0x1p10", Some(6)),
             ("0x1p-2", Some(6)),
             ("0x1P+2", Some(6)),
             ("0X1", Some(3)),
-            // hex 本体が無い場合は decimal へフォールバック（TS と同じ: `0` を消費）
-            ("0x", Some(1)),
-            ("0x.", Some(1)),
-            ("0xg", Some(1)),
-            ("0xpp", Some(1)),
-            ("0x1p", Some(3)),  // 指数は p のみで数字なし → 消費しない
-            ("0x1px", Some(3)), // p の後 x → optional として消費しない
-            ("0x0x", Some(3)),  // 0x0 まで（x は hex ではない）
+            ("0x", None),
+            ("0x()", None),
+            ("0x.", None),
+            ("0xg", None),
+            ("0xpp", None),
+            ("0x1p", None),
+            ("0x1px", None),
+            ("0x0x", Some(3)), // 0x0 followed by non-hex `x`
         ];
         for (input, expected) in cases {
             assert_eq!(number_len(input.as_bytes()), *expected, "input: {}", input);
@@ -698,6 +700,51 @@ mod tests {
         assert_eq!(comments[0].text, "--@storm ignore(foo)");
         assert_eq!(comments[0].line, 2);
         assert_eq!(comments[0].col, 5);
+    }
+
+    #[test]
+    fn rejects_malformed_lua_53_numbers_and_accepts_valid_ones() {
+        for bad in [
+            "local a = 0x()",
+            "return 0x",
+            "return 0x.",
+            "return 1..2",
+            "return 1.2.3",
+            "return 1e",
+            "return 0x1p",
+            "return 1.and 2",
+            "return 0xa..\"x\"",
+        ] {
+            assert!(
+                Lexer::new(bad).all().is_err(),
+                "expected LexError for malformed number in: {bad}"
+            );
+        }
+        for good in [
+            "return 1 .. 2",
+            "return 0x1p10",
+            "return 1. + 2",
+            "return 0x1.fp-2",
+        ] {
+            assert!(
+                Lexer::new(good).all().is_ok(),
+                "expected valid lexing for: {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_whitespace_advances_byte_column_like_line_index() {
+        let src = "\u{3000}a=1";
+        let tokens = Lexer::new(src).all().unwrap();
+        let idx = crate::source_position::LineIndex::new(src);
+        assert_eq!(tokens[0].v, "a");
+        assert_eq!(tokens[0].p, 3);
+        assert_eq!((tokens[0].line, tokens[0].col), (1, 4));
+        assert_eq!(
+            idx.byte_position(tokens[0].p),
+            Some((tokens[0].line, tokens[0].col))
+        );
     }
 
     #[test]
@@ -733,7 +780,7 @@ mod borrowed_token_tests {
         let examples = [
             "local a=1\noutput.setNumber(1,a)",
             "--[==[ignored 雪😀\r\n[=[nested]=]]==]\r\nlocal t={x='雪😀',[[raw]]};return t.x",
-            "--@storm ignore(test)\r\nlocal _ENV=_ENV return 0x10,0x1p2,.5,1..2",
+            "--@storm ignore(test)\r\nlocal _ENV=_ENV return 0x10,0x1p2,.5,1 .. 2",
             "\u{feff}\u{3000}local a=1 -- source\r\n return a//2<<1~=3",
             "",
             "-- only a comment",

@@ -1,12 +1,16 @@
 # Current status
 
-## v0.5.1 公開準備（2026-12-01）
+## v0.6.0 公開準備（2026-12-18）
 
-v0.5.0 の不具合修正および実行制限オプション改善を含むパッチリリース候補。`drawTextBox` の折り返しを実ゲーム撮影（B7 / D11 / F9）に合わせて修正して画面契約を746件とし、TypeScript SDK へ `timeLimitMs` オプション追加、タイムアウト識別（`stage: 'timeout'`）、既定 `instructionBudget` の無制限化、および `README.md` 刷新を実施した。
+v0.5.1 の全面監査および反復敵対的レビューで見つかったコンパイラ・解析器・最適化器・構文・VM・WASM・TypeScript SDK・Playground の不具合85件超を包括修正したマイナーリリース候補。車両／Addon／Component 環境カタログの実ゲームバイナリ整合（`utf8` / `_VERSION` / `setfenv` / `getfenv` / `bit32` およびクロス環境利用不可グローバルの追加）、単一ファイル／複数モジュールでのフェーズ違反厳格化、Addon スライダーの非有限・`-0.0` ビット保存、`CompilerWorkerClient.buildComponent` 追加および失敗時リトライ改善を含む。
+
+## v0.5.1 公開済み（2026-12-01）
+
+v0.5.0 の不具合修正および実行制限オプション改善を含むパッチリリース。`drawTextBox` の折り返しを実ゲーム撮影（B7 / D11 / F9）に合わせて修正して画面契約を746件とし、TypeScript SDK へ `timeLimitMs` オプション追加、タイムアウト識別（`stage: 'timeout'`）、既定 `instructionBudget` の無制限化、および `README.md` 刷新を実施した。
 
 ## v0.5.0 公開済み（2026-11-27）
 
-現在の公開版はv0.5.0（2026-11-27）。公開mainのコミットは`e7f0e0e`、タグは`v0.5.0`。GitHub Releaseとnpmの公開、Playgroundのデプロイ確認まで完了している。第3のプロファイルComponent Modの追加、Vehicle／Addon意味論の実ゲーム整合（VMコア・matrix・screen/描画・Addonホスト面）、スナップショットと継続、依存関係の更新を含む。公開の記録は[release-0.5.0](docs/verification/release-0.5.0.md)を参照する。
+v0.5.0は2026-11-27に公開した版。公開mainのコミットは`e7f0e0e`、タグは`v0.5.0`。GitHub Releaseとnpmの公開、Playgroundのデプロイ確認まで完了している。第3のプロファイルComponent Modの追加、Vehicle／Addon意味論の実ゲーム整合（VMコア・matrix・screen/描画・Addonホスト面）、スナップショットと継続、依存関係の更新を含む。公開の記録は[release-0.5.0](docs/verification/release-0.5.0.md)を参照する。
 
 ## v0.4.1 公開済み（2026-11-04）
 

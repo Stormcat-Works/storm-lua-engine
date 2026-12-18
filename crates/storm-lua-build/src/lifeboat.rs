@@ -99,7 +99,7 @@ fn sections(source: &str) -> Result<Vec<Section>, String> {
                 return Err("section instance threshold exceeds limit".into());
             }
             let pattern = if exact {
-                format!("[^%a%d_]{}[^%a%d_]", escape_pattern(identifier))
+                format!("%f[%a%d_]{}%f[^%a%d_]", escape_pattern(identifier))
             } else {
                 identifier.to_owned()
             };
@@ -213,16 +213,20 @@ fn strip_sections(source: &str, removed: &mut Vec<Range<usize>>) -> Result<Strin
             let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
             let mut lexer = Lexer::new(text).with_comment_capture();
             lexer.all().map_err(|e| e.to_string())?;
-            let spans: Vec<_> = lexer
-                .comments()
-                .iter()
-                .filter(|c| {
-                    !c.long
-                        && (c.text.starts_with("---@section")
-                            || c.text.starts_with("---@endsection"))
-                })
-                .map(|c| (c.start, c.end))
-                .collect();
+            let spans: Vec<_> =
+                lexer
+                    .comments()
+                    .iter()
+                    .filter(|c| {
+                        !c.long
+                            && (c.text.strip_prefix("---@section").is_some_and(|t| {
+                                t.is_empty() || t.starts_with(char::is_whitespace)
+                            }) || c.text.strip_prefix("---@endsection").is_some_and(|t| {
+                                t.is_empty() || t.starts_with(char::is_whitespace)
+                            }))
+                    })
+                    .map(|c| (c.start, c.end))
+                    .collect();
             for (start, end) in spans {
                 blank(&mut bytes[start..end]);
                 removed.push(start..end);
@@ -239,7 +243,30 @@ fn strip_sections(source: &str, removed: &mut Vec<Range<usize>>) -> Result<Strin
 fn direct_name(ast: &Ast, id: NodeId, name: &str) -> bool {
     matches!(ast.node(id),Node::Name(symbol) if ast.strings.get(*symbol)==name)
 }
-fn dependencies(source: &str) -> Result<Vec<String>, String> {
+pub(crate) fn ast_binds_or_writes_env(
+    ast: &Ast,
+    resolution: &storm_lua_analysis::resolver::Resolution,
+) -> bool {
+    for (bid, binding) in resolution.bindings.iter().enumerate().skip(1) {
+        if ast.strings.get(binding.name) != "_ENV" {
+            continue;
+        }
+        if binding.kind != BindingKind::Global {
+            return true;
+        }
+        if resolution
+            .binding_write_counts
+            .get(bid)
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            return true;
+        }
+    }
+    false
+}
+fn dependencies(source: &str) -> Result<(Vec<String>, bool), String> {
     let (ast, root, _) = parse_source_with_positions(source).map_err(|e| e.to_string())?;
     let resolution = resolve(&ast, root);
     let mut result = vec![];
@@ -275,6 +302,24 @@ fn dependencies(source: &str) -> Result<Vec<String>, String> {
             return Err("An aliased or reflected require cannot be resolved by the game build; use direct literal includes".into());
         }
     }
+    for node in &ast.nodes {
+        if let Node::Index(obj, key, _) = node {
+            let mut base = *obj;
+            while let Node::Paren(inner) = ast.node(base) {
+                base = *inner;
+            }
+            if direct_name(&ast, base, "_ENV") {
+                let is_require = match ast.node(*key) {
+                    Node::Name(sym) => ast.strings.get(*sym) == "require",
+                    Node::Str(raw) => string_bytes(raw).is_ok_and(|b| b == b"require"),
+                    _ => false,
+                };
+                if is_require {
+                    return Err("An aliased or reflected require cannot be resolved by the game build; use direct literal includes".into());
+                }
+            }
+        }
+    }
     if resolution.globals.iter().any(|(name, bid)| {
         ast.strings.get(*name) == "require"
             && resolution
@@ -286,7 +331,11 @@ fn dependencies(source: &str) -> Result<Vec<String>, String> {
     }) {
         return Err("LB game build cannot replace the include loader".into());
     }
-    Ok(result)
+    let env_rebound = ast_binds_or_writes_env(&ast, &resolution);
+    if env_rebound && !direct.is_empty() {
+        return Err("LB game build cannot resolve require under a rebound _ENV".into());
+    }
+    Ok((result, env_rebound))
 }
 fn key_for(project: &LuaProject, name: &str) -> Option<String> {
     if project.modules.contains_key(name) {
@@ -315,6 +364,7 @@ struct Builder<'a> {
     aliases: BTreeMap<String, String>,
     used: Vec<String>,
     seen: BTreeSet<String>,
+    env_isolation: bool,
 }
 impl Builder<'_> {
     fn visit(&mut self, key: &str) -> Result<(), String> {
@@ -332,10 +382,11 @@ impl Builder<'_> {
         let (prepared, removed) = strip_development_recorded(source)?;
         self.removed.insert(key.into(), removed);
         self.used.push(key.into());
-        for name in dependencies(&prepared)? {
-            if matches!(name.as_str(), "table" | "math" | "string") {
-                continue;
-            }
+        let (deps, env_rebound) = dependencies(&prepared)?;
+        if env_rebound {
+            self.env_isolation = true;
+        }
+        for name in deps {
             let resolved = key_for(self.project, &name)
                 .ok_or_else(|| format!("module not found: {name} (from {key})"))?;
             self.aliases.insert(name, resolved.clone());
@@ -348,18 +399,27 @@ impl Builder<'_> {
 /// Build an include-once program. Each source has private locals; return values are discarded.
 /// Original slices are tracked before edits; blanked directives are explicitly unmapped.
 pub fn link_lifeboat(project: &LuaProject) -> LinkResult {
-    let failure = |error: String| LinkResult {
-        diagnostics: vec![Diagnostic::error("lifeboat-build", error)],
+    let failure = |diagnostic: Diagnostic| LinkResult {
+        diagnostics: vec![diagnostic],
         linked_source: None,
         used_modules: vec![],
         ranges: vec![],
         injected_ambient: BTreeMap::new(),
     };
-    let run = || -> Result<LinkResult, String> {
+    let lb_err = |msg: String| Diagnostic::error("lifeboat-build", msg);
+    let run = || -> Result<LinkResult, Diagnostic> {
         if project.modules.len() > MAX_MODULES
             || project.modules.values().map(String::len).sum::<usize>() > 8 * MAX_SOURCE
         {
-            return Err("project exceeds LB build resources".into());
+            return Err(lb_err("project exceeds LB build resources".into()));
+        }
+        for key in project.modules.keys() {
+            let root = key.split('.').next().unwrap_or(key);
+            if project.ambient.contains_key(root) {
+                return Err(lb_err(format!(
+                    "module `{key}` collides with ambient namespace `{root}`"
+                )));
+            }
         }
         let mut builder = Builder {
             project,
@@ -368,8 +428,9 @@ pub fn link_lifeboat(project: &LuaProject) -> LinkResult {
             aliases: BTreeMap::new(),
             used: vec![],
             seen: BTreeSet::new(),
+            env_isolation: false,
         };
-        builder.visit(&project.entry)?;
+        builder.visit(&project.entry).map_err(&lb_err)?;
         let mut prefix = "__lb".to_string();
         while project.modules.values().any(|s| s.contains(&prefix)) {
             prefix.push('_');
@@ -377,46 +438,79 @@ pub fn link_lifeboat(project: &LuaProject) -> LinkResult {
         let loaders = format!("{prefix}loaders");
         let loaded = format!("{prefix}loaded");
         let aliases = format!("{prefix}aliases");
-        let mut output=format!("local {loaders},{loaded},{aliases}={{}},{{}},{{}}\nlocal function require(name)\n if {loaded}[name] then return end\n {loaded}[name]=true\n local fn={loaders}[{aliases}[name] or name]\n if fn then fn() end\nend\n");
+        let mut output = format!(
+            "local {loaders},{loaded},{aliases}={{}},{{}},{{}}\nlocal function require(name)\n local key={aliases}[name] or name\n if {loaded}[key] then return end\n {loaded}[key]=true\n local fn={loaders}[key]\n if fn then fn() end\nend\n"
+        );
         let mut ranges = vec![];
         let mut removed = Vec::new();
-        let injected =
-            crate::lifeboat_ambient::append(project, &builder.sources, &mut output, &mut ranges)?;
+        let injected = crate::lifeboat_ambient::append(
+            project,
+            &builder.sources,
+            &mut output,
+            &mut ranges,
+            &mut builder.env_isolation,
+        )?;
         for (name, key) in &builder.aliases {
             output.push_str(&format!("{aliases}[{}]={}\n", quote(name), quote(key)));
         }
+        let env_line = if builder.env_isolation {
+            "local _ENV=_ENV\n"
+        } else {
+            ""
+        };
         for key in &builder.used {
-            let source = &builder.sources[key];
-            output.push_str(&format!("{loaders}[{}]=function()\n", quote(key)));
-            let line = output.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
+            let raw_source = &builder.sources[key];
+            let bom_len = if raw_source.starts_with('\u{feff}') {
+                '\u{feff}'.len_utf8()
+            } else {
+                0
+            };
+            let source = &raw_source[bom_len..];
+            output.push_str(&format!(
+                "{loaders}[{}]=function(...)\n{env_line}",
+                quote(key)
+            ));
+            if output.ends_with('\n') && source.starts_with('\r') {
+                output.push(' ');
+            }
+            let line = crate::link::count_newlines(&output) + 1;
             let output_start_byte = output.len();
             output.push_str(source);
             let output_end_byte = output.len();
-            removed.extend(
-                builder.removed[key]
-                    .iter()
-                    .map(|span| output_start_byte + span.start..output_start_byte + span.end),
-            );
-            if !source.ends_with('\n') {
+            removed.extend(builder.removed[key].iter().filter_map(|span| {
+                let s = span.start.saturating_sub(bom_len);
+                let e = span.end.saturating_sub(bom_len);
+                (s < e).then_some(output_start_byte + s..output_start_byte + e)
+            }));
+            let ends_newline = source.ends_with('\n') || source.ends_with('\r');
+            if !ends_newline {
                 output.push('\n');
             }
-            let count = source.lines().count() as u32;
-            if count > 0 {
+            if !source.is_empty() {
+                let nl = crate::link::count_newlines(source);
+                let output_end_line = if ends_newline {
+                    line + nl.saturating_sub(1)
+                } else {
+                    line + nl
+                };
                 ranges.push(LinkedRange {
                     output_start_line: line,
-                    output_end_line: line + count - 1,
+                    output_end_line,
                     module: key.clone(),
                     source_start_line: 1,
                     output_start_byte,
                     output_end_byte,
-                    source_start_byte: 0,
+                    source_start_byte: bom_len,
                 });
             }
             output.push_str("end\n");
         }
-        output.push_str(&format!("require({})\n", quote(&project.entry)));
-        let code = strip_sections(&output, &mut removed)?;
-        let ranges = exclude_blanked_ranges(project, &code, ranges, removed)?;
+        let entry_q = quote(&project.entry);
+        output.push_str(&format!(
+            "{loaded}[{entry_q}]=true\nreturn {loaders}[{entry_q}](...)\n",
+        ));
+        let code = strip_sections(&output, &mut removed).map_err(&lb_err)?;
+        let ranges = exclude_blanked_ranges(project, &code, ranges, removed).map_err(&lb_err)?;
         Ok(LinkResult {
             diagnostics: vec![],
             linked_source: Some(code),

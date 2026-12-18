@@ -29,7 +29,11 @@ fn metadata(source: &str, tag: &str) -> Result<(String, Vec<Range<usize>>), Stri
         let Some(content) = tail.get(level..).and_then(|s| s.strip_prefix('[')) else {
             continue;
         };
-        if content.lines().next().map(str::trim) != Some(tag) {
+        let closing = format!("]{}]", "=".repeat(level));
+        let Some(body) = content.strip_suffix(&closing) else {
+            continue;
+        };
+        if body.split(['\r', '\n']).next().map(str::trim) != Some(tag) {
             continue;
         }
         removed.push(comment.start..comment.end);

@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 
 use crate::diagnostic::{codes, Diagnostic, Range};
 use crate::project::{AmbientMember, AmbientNamespace};
+use crate::resolver::{resolve, BindingKind, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId};
 use storm_lua_syntax::ast_utils::for_each_child_key;
 use storm_lua_syntax::numeric::decode_lua_string;
@@ -33,6 +34,7 @@ pub struct AmbientUsage {
 
 struct ScanCtx<'a> {
     ast: &'a Ast,
+    resolution: &'a Resolution,
     positions: &'a NodePositions,
     module: &'a str,
     ambient: &'a BTreeMap<String, AmbientNamespace>,
@@ -56,15 +58,21 @@ impl ScanCtx<'_> {
     }
 }
 
-/// `id` が ambient ルート名そのものを参照する `Name` ノードなら、そのルート名を返す。
+/// `id` が ambient ルート名そのものを参照するグローバル `Name` ノードなら、そのルート名を返す。
 fn root_name_of<'m>(
     ast: &Ast,
+    resolution: &Resolution,
     id: NodeId,
     ambient: &'m BTreeMap<String, AmbientNamespace>,
 ) -> Option<&'m str> {
     let Node::Name(sym) = ast.node(id) else {
         return None;
     };
+    if !resolution.node_bid[id as usize]
+        .is_some_and(|bid| resolution.binding(bid).kind == BindingKind::Global)
+    {
+        return None;
+    }
     let name = ast.strings.get(*sym);
     ambient
         .keys()
@@ -121,11 +129,70 @@ fn handle_static_access(ctx: &mut ScanCtx, index_id: NodeId, root: &str, key_id:
     }
 }
 
+fn unwrap_parens(ast: &Ast, mut id: NodeId) -> NodeId {
+    while let Node::Paren(inner) = ast.node(id) {
+        id = *inner;
+    }
+    id
+}
+
+fn env_ambient_root<'a>(
+    ast: &Ast,
+    resolution: &Resolution,
+    obj_id: NodeId,
+    key_id: NodeId,
+    ambient: &'a BTreeMap<String, AmbientNamespace>,
+) -> Option<&'a str> {
+    let obj_u = unwrap_parens(ast, obj_id);
+    let Node::Name(sym) = ast.node(obj_u) else {
+        return None;
+    };
+    if ast.strings.get(*sym) != "_ENV" {
+        return None;
+    }
+    let bid = resolution.node_bid[obj_u as usize]?;
+    if resolution.binding(bid).kind != BindingKind::Global
+        || resolution.binding_write_counts[bid as usize] != 0
+    {
+        return None;
+    }
+    let key_u = unwrap_parens(ast, key_id);
+    let Node::Str(raw) = ast.node(key_u) else {
+        return None;
+    };
+    let name = decode_lua_string(raw)?;
+    ambient
+        .keys()
+        .find(|k| k.as_str() == name.as_str())
+        .map(|k| k.as_str())
+}
+
 fn scan_expr(ctx: &mut ScanCtx, id: NodeId, is_assign_target: bool) {
     match ctx.ast.node(id) {
         Node::Index(obj, key, dot) => {
             let (obj_id, key_id, dot) = (*obj, *key, *dot);
-            if let Some(root) = root_name_of(ctx.ast, obj_id, ctx.ambient) {
+            if let Some(root) =
+                env_ambient_root(ctx.ast, ctx.resolution, obj_id, key_id, ctx.ambient)
+            {
+                let name = root.to_string();
+                if is_assign_target {
+                    ctx.push(
+                        codes::AMBIENT_ASSIGNED,
+                        id,
+                        format!("cannot assign to ambient namespace \"{name}\": it is read-only."),
+                    );
+                } else {
+                    ctx.push(
+                        codes::AMBIENT_ROOT_ESCAPES,
+                        id,
+                        format!(
+                            "ambient namespace \"{name}\" can only be used as \"{name}.member\"; it cannot be used as a value by itself."
+                        ),
+                    );
+                }
+                return;
+            }
+            if let Some(root) = root_name_of(ctx.ast, ctx.resolution, obj_id, ctx.ambient) {
                 let root = root.to_string();
                 if dot {
                     if is_assign_target {
@@ -155,8 +222,10 @@ fn scan_expr(ctx: &mut ScanCtx, id: NodeId, is_assign_target: bool) {
             scan_expr(ctx, key_id, false);
         }
         Node::Name(sym) => {
+            let is_global = ctx.resolution.node_bid[id as usize]
+                .is_some_and(|bid| ctx.resolution.binding(bid).kind == BindingKind::Global);
             let name = ctx.ast.strings.get(*sym).to_string();
-            if ctx.ambient.contains_key(&name) {
+            if is_global && ctx.ambient.contains_key(&name) {
                 if is_assign_target {
                     ctx.push(
                         codes::AMBIENT_ASSIGNED,
@@ -211,8 +280,10 @@ pub fn scan_ambient_refs(
     if ambient.is_empty() {
         return (Vec::new(), Vec::new());
     }
+    let resolution = resolve(ast, root);
     let mut ctx = ScanCtx {
         ast,
+        resolution: &resolution,
         positions,
         module,
         ambient,

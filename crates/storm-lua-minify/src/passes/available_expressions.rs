@@ -502,6 +502,44 @@ impl<'a> Transformer<'a> {
         }
     }
 
+    /// Invalidate `available` entries that may be mutated by side effects
+    /// occurring during the evaluation of expression `expr` (e.g. a call
+    /// subexpression in `bump() + (x + 100)`, `t[bump()] = x + 100`, or
+    /// `if bump() then ... elseif x + 100 == 300`).
+    fn invalidate_for_expr(&mut self, expr: NodeId, available: &mut AvailableMap) {
+        if available.is_empty() {
+            return;
+        }
+        self.analyzer
+            .effects_for_expr_into(expr, &mut self.expr_scratch);
+        if !self.expr_scratch.calls && self.expr_scratch.writes.is_empty() {
+            return;
+        }
+        let unknown_call = self.expr_scratch.calls
+            && !api_call_preserves_lua_values(self.source, &self.analyzer, expr);
+        let preserves_host = statement_preserves_host_state(self.source, &self.analyzer, expr);
+        let may_store_fields =
+            statement_may_store_fields(self.source, self.resolution, &self.analyzer, expr);
+        let barrier_relaxed = self.barrier_relaxed;
+        let writes = &self.expr_scratch.writes;
+        available.retain(|_, bucket| {
+            bucket.retain(|entry| {
+                let call_ok = if entry.stable && barrier_relaxed {
+                    true
+                } else if entry.pure_host || entry.pure_math {
+                    preserves_host
+                } else {
+                    !unknown_call
+                };
+                call_ok
+                    && !(entry.summary_call && may_store_fields)
+                    && !writes.contains(&entry.carrier_bid)
+                    && !entry.reads.iter().any(|bid| writes.contains(bid))
+            });
+            !bucket.is_empty()
+        });
+    }
+
     fn rewrite_expression(
         &mut self,
         node: NodeId,
@@ -654,6 +692,7 @@ impl<'a> Transformer<'a> {
                 for (i, argument) in arguments.into_iter().enumerate() {
                     self.rewrite_expression(argument, available, i + 1 == arg_count);
                 }
+                self.invalidate_for_expr(node, available);
             }
             Node::Methodname(object, _) => self.rewrite_expression(object, available, false),
             Node::Break
@@ -670,8 +709,12 @@ impl<'a> Transformer<'a> {
 
     fn transform_statement(&mut self, statement: NodeId, available: &mut AvailableMap) {
         match self.source.node(statement).clone() {
-            // Assignment LHS is not rewritten by the TS implementation.
+            // Assignment LHS is not rewritten by the TS implementation, but
+            // Lua evaluates LHS target expressions (e.g. `t[bump()]`) before RHS.
             Node::Assign(targets, expressions) => {
+                for target in &targets {
+                    self.invalidate_for_expr(*target, available);
+                }
                 let expr_count = expressions.len();
                 let expands = targets.len() > expr_count;
                 for (i, expression) in expressions.iter().enumerate() {
@@ -810,6 +853,48 @@ impl<'a> Transformer<'a> {
                         else {
                             continue;
                         };
+                        // Skip targets appearing multiple times in the same parallel assignment:
+                        // Lua assigns right-to-left, so an earlier target overwrites a later one.
+                        let repeated_target =
+                            targets.iter().enumerate().any(|(other_idx, other_target)| {
+                                other_idx != part
+                                    && self
+                                        .resolution
+                                        .node_bid
+                                        .get(*other_target as usize)
+                                        .copied()
+                                        .flatten()
+                                        == Some(bid)
+                            });
+                        if repeated_target {
+                            continue;
+                        }
+                        // Later RHS expressions execute after `expressions[part]`; if any
+                        // later RHS may call an unknown function or store fields, the value
+                        // captured for `target` may already be stale by statement end.
+                        let later_invalidates = expressions[part + 1..].iter().any(|&later_expr| {
+                            self.analyzer
+                                .effects_for_expr_into(later_expr, &mut self.expr_scratch);
+                            (self.expr_scratch.calls
+                                && (!api_call_preserves_lua_values(
+                                    self.source,
+                                    &self.analyzer,
+                                    later_expr,
+                                ) || !statement_preserves_host_state(
+                                    self.source,
+                                    &self.analyzer,
+                                    later_expr,
+                                )))
+                                || statement_may_store_fields(
+                                    self.source,
+                                    self.resolution,
+                                    &self.analyzer,
+                                    later_expr,
+                                )
+                        });
+                        if later_invalidates {
+                            continue;
+                        }
                         self.add_candidate(
                             bid,
                             *symbol,
@@ -1115,6 +1200,29 @@ fn synth_pure_call(
     if !synth_math_arity_ok(&builtin, arguments.len()) {
         return None;
     }
+    // In Lua 5.3, `math.fmod(x, 0)` raises `bad argument #2 to 'fmod' (zero)`
+    // when both operands are integers, so only synthesize `math.fmod` when the
+    // divisor is provably a nonzero numeric literal.
+    if builtin == "math.fmod" {
+        let mut divisor = arguments[1];
+        loop {
+            match source.node(divisor) {
+                Node::Paren(inner) => divisor = *inner,
+                Node::Un(op, inner) if op == "-" || op == "+" => divisor = *inner,
+                _ => break,
+            }
+        }
+        let nonzero = matches!(
+            source.node(divisor),
+            Node::Num(text) if {
+                let v = storm_lua_syntax::numeric::num_val(text);
+                v.is_finite() && v != 0.0
+            }
+        );
+        if !nonzero {
+            return None;
+        }
+    }
     for arg in arguments {
         if !synth_pure_operand(source, analyzer, mutated, resolution, *arg) {
             return None;
@@ -1140,7 +1248,19 @@ fn synth_pure_operand(
                 && synth_pure_operand(source, analyzer, mutated, resolution, *operand)
         }
         Node::Paren(inner) => synth_pure_operand(source, analyzer, mutated, resolution, *inner),
-        Node::Call(..) => synth_pure_call(source, analyzer, mutated, resolution, node).is_some(),
+        Node::Call(function, _, _) => {
+            let is_numeric_builtin =
+                analyzer
+                    .resolve_builtin_reference(*function)
+                    .is_some_and(|b| {
+                        !matches!(
+                            b.as_str(),
+                            "input.getBool" | "property.getBool" | "property.getText"
+                        )
+                    });
+            is_numeric_builtin
+                && synth_pure_call(source, analyzer, mutated, resolution, node).is_some()
+        }
         _ => false,
     }
 }
@@ -1253,6 +1373,18 @@ impl<'a> SynthTransformer<'a> {
     /// descending into a candidate call (the outer tree claims its inner
     /// reads) or into function bodies (a body is processed as its own
     /// block when reached through `process_block` recursion).
+    fn process_nested_functions(&mut self, node: NodeId) {
+        if let Node::Function(params, _, body) = self.source.node(node).clone() {
+            self.process_function_body(&params, body);
+            return;
+        }
+        let mut children = Vec::new();
+        for_each_child(self.source, node, &mut |child| children.push(child));
+        for child in children {
+            self.process_nested_functions(child);
+        }
+    }
+
     fn collect_expr(
         &mut self,
         node: NodeId,
@@ -1263,6 +1395,16 @@ impl<'a> SynthTransformer<'a> {
         if let Node::Function(params, _, body) = self.source.node(node).clone() {
             self.process_function_body(&params, body);
             return;
+        }
+        // Do not hoist expressions out of the short-circuited RHS of `and`/`or`:
+        // evaluating them unconditionally before the statement can trigger runtime
+        // errors that the original short-circuit prevented.
+        if let Node::Bin(op, left, right) = self.source.node(node).clone() {
+            if op == "and" || op == "or" {
+                self.collect_expr(left, groups, index, stmt_idx);
+                self.process_nested_functions(right);
+                return;
+            }
         }
         if let Some(key) = synth_pure_call(
             self.source,
@@ -2371,5 +2513,28 @@ mod tests {
         let draw_input = "function onDraw() local a = g and math.sin(input.getNumber(1)) local b = g and math.sin(input.getNumber(1)) local c = g and math.sin(input.getNumber(1)) screen.drawClear() end";
         let (_, synth_draw) = run_synth(draw_input);
         assert_eq!(synth_draw, 0);
+    }
+
+    #[test]
+    fn does_not_reuse_overwritten_target_in_parallel_assign() {
+        let source = "local x = 1 local a, c a, a = 0, x + 100 c = x + 100 return a, c";
+        let (printed, reused) = run(source);
+        assert_eq!(reused, 0, "{printed}");
+        assert!(printed.contains("c=x+100"), "{printed}");
+    }
+
+    #[test]
+    fn does_not_reuse_parallel_assign_rhs_invalidated_by_later_call() {
+        let source = "local x = 1 local function run(fn) local a, b, c a, b = x + 100, fn() c = x + 100 return a, c end";
+        let (printed, reused) = run(source);
+        assert_eq!(reused, 0, "{printed}");
+        assert!(printed.contains("c=x+100"), "{printed}");
+    }
+
+    #[test]
+    fn does_not_synthesize_math_fmod_carrier() {
+        let source = "local function f(log) local a = log('before') + math.fmod(1, 0) local b = math.fmod(1, 0) local c = math.fmod(1, 0) local d = math.fmod(1, 0) return a + b + c + d end";
+        let (_, synthesized) = run_synth(source);
+        assert_eq!(synthesized, 0);
     }
 }

@@ -195,15 +195,26 @@ pub fn analyze(project: &LuaProject, options: &AnalyzeOptions) -> AnalyzeResult 
             )],
         };
     }
-    let (mut diagnostics, modules) = if options.mode == AnalyzeMode::Runtime {
-        let validation = crate::project::validate_runtime_project(project);
-        (validation.diagnostics, validation.modules)
-    } else {
-        let structural = analyze_structure(project);
-        (structural.diagnostics, structural.modules)
-    };
+    let (mut diagnostics, modules, ambient_modules, reachable_modules) =
+        if options.mode == AnalyzeMode::Runtime {
+            let validation = crate::project::validate_runtime_project(project);
+            let reachable: HashSet<String> = validation.modules.keys().cloned().collect();
+            (
+                validation.diagnostics,
+                validation.modules,
+                validation.ambient_modules,
+                reachable,
+            )
+        } else {
+            let structural = analyze_structure(project);
+            (
+                structural.diagnostics,
+                structural.modules,
+                structural.ambient_modules,
+                structural.reachable_modules,
+            )
+        };
 
-    let written_globals = collect_written_global_names(modules.values());
     let mut ambient_roots: HashSet<String> = project.ambient.keys().cloned().collect();
     ambient_roots.extend(
         options
@@ -212,6 +223,40 @@ pub fn analyze(project: &LuaProject, options: &AnalyzeOptions) -> AnalyzeResult 
             .filter_map(|p| p.split('.').next())
             .map(str::to_owned),
     );
+    let mut used_ambient_keys: HashSet<(String, String)> = HashSet::new();
+    let mut ambient_queue: std::collections::VecDeque<(String, String)> =
+        std::collections::VecDeque::new();
+    for (key, analysis) in &modules {
+        if !reachable_modules.contains(key) {
+            continue;
+        }
+        for usage in &analysis.ambient_usages {
+            let pair = (usage.root.clone(), usage.member.clone());
+            if ambient_modules.contains_key(&pair) && used_ambient_keys.insert(pair.clone()) {
+                ambient_queue.push_back(pair);
+            }
+        }
+    }
+    while let Some(pair) = ambient_queue.pop_front() {
+        if let Some(analysis) = ambient_modules.get(&pair) {
+            for usage in &analysis.ambient_usages {
+                let next = (usage.root.clone(), usage.member.clone());
+                if ambient_modules.contains_key(&next) && used_ambient_keys.insert(next.clone()) {
+                    ambient_queue.push_back(next);
+                }
+            }
+        }
+    }
+
+    let written_globals = collect_written_global_names(
+        modules.values().chain(
+            ambient_modules
+                .iter()
+                .filter(|(pair, _)| used_ambient_keys.contains(*pair))
+                .map(|(_, analysis)| analysis),
+        ),
+    );
+
     for (key, analysis) in &modules {
         diagnostics.extend(lint_module(key, analysis, &written_globals, &ambient_roots));
         diagnostics.extend(sw_restrict::scan_module_in_environment(
@@ -235,6 +280,25 @@ pub fn analyze(project: &LuaProject, options: &AnalyzeOptions) -> AnalyzeResult 
                 .with_module(key.clone()),
             );
         }
+    }
+
+    for (pair, analysis) in &ambient_modules {
+        if !used_ambient_keys.contains(pair) {
+            continue;
+        }
+        let label = format!("{}.{}", pair.0, pair.1);
+        // Ambient library modules do not define onTick/onDraw themselves, so run
+        // environment/unavailable-global checks without standalone phase scanning.
+        diagnostics.extend(crate::environment_checks::diagnostics(
+            &analysis.ast,
+            analysis.root,
+            Some(&analysis.positions),
+            options.environment,
+            &options.host_bindings,
+            &written_globals,
+            Severity::Warning,
+            Some(&label),
+        ));
     }
 
     let parsed_module_keys: HashSet<&str> = modules.keys().map(String::as_str).collect();

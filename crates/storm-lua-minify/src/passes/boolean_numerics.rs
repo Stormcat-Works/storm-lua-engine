@@ -308,8 +308,26 @@ fn measured(ast: &Ast, root: NodeId) -> usize {
     crate::scope_rename::measure_renamed_size_unmemoized(ast, root)
 }
 
+fn has_metatable_or_env_access(ast: &Ast, root: NodeId) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |id| {
+        if let Node::Name(sym) = ast.node(id) {
+            if matches!(
+                ast.strings.get(*sym),
+                "setmetatable" | "debug" | "_ENV" | "_G"
+            ) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
 /// 1 ラウンド: 改善が見つかれば (new_ast, new_root, consumers) を返す。
 fn specialize_round(ast: &Ast, root: NodeId) -> Option<(Ast, NodeId, usize)> {
+    if has_metatable_or_env_access(ast, root) {
+        return None;
+    }
     let res = resolve(ast, root);
     let (writes, definitions) = collect(ast, &res, root);
     let baseline = measured(ast, root);
@@ -453,5 +471,24 @@ mod tests {
         assert_eq!(consumers, 2, "{out}");
         assert!(out.contains("first=a.x&2>0"), "{out}");
         assert!(out.contains("a.y>>3&1"), "{out}");
+    }
+
+    #[test]
+    fn skips_when_metatable_or_env_access_present() {
+        for guard in [
+            "local mt=setmetatable",
+            "local d=debug",
+            "local e=_ENV",
+            "local g=_G",
+        ] {
+            let source = format!(
+                "{guard} function onTick()local bits=input.getNumber(1)local flag=bits&256>0 output.setNumber(1,flag and 1 or 0)end"
+            );
+            let (mut ast, root) = parse_source(&source).expect("parse ok");
+            let before = Printer::new(&ast, false).output(root);
+            let res = specialize_numeric_booleans(&mut ast, root);
+            assert_eq!(res.saved, Some(0), "{source}");
+            assert_eq!(Printer::new(&ast, false).output(res.root), before);
+        }
     }
 }

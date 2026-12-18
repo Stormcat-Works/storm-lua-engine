@@ -1,18 +1,18 @@
 # Lua環境と最適化の契約
 
-この仕様は現行の公開版v0.4.0を対象とします。公開済み0.1.0に遡って適用される仕様ではありません。
+この仕様はv0.6.0を対象とします。公開済み0.1.0に遡って適用される仕様ではありません。
 
 ## 二つの独立した選択
 
-`vehicle` / `addon`は、I/O、コールバック、ホストサービスに関する実行モデルを表します。`environment: "game" | "extended"`は、Luaに公開する機能集合を定めます。数値モード、命令予算、ホストデバッガも、それぞれ独立した契約です。
+`vehicle` / `addon` / `component`は、I/O、コールバック、ホストサービスに関する実行モデルを表します。`environment: "game" | "extended"`は、Luaに公開する機能集合を定めます。数値モード、命令予算、ホストデバッガも、それぞれ独立した契約です。
 
 既定は`game`です。`extended`は明示選択し、実ゲームでの動作互換を意味しません。定義の正本は`storm-lua-spec::environment`であり、runtime、解析、ビルド、minifyが共有します。生成済みの`ENVIRONMENT_CATALOG`も同じ定義を参照します。
 
 | 項目 | game | extended |
 | --- | --- | --- |
 | `debug.log` | 使用可能。`debug`のメンバーは`log`だけ | 同じ。標準Luaのdebugライブラリは公開しない |
-| `print`、`pcall`、`xpcall`、`error`、`assert`、グローバル`unpack` | 初期値は`nil` | 使用可能 |
-| `io`、`os`、`package`、`load`、生のdebug API | 非公開 | 自動開放しない |
+| `print`、`pcall`、`xpcall`、`error`、`assert`、`select`、グローバル`unpack` | 初期値は`nil` | 使用可能 |
+| `io`、`os`、`package`、`load`、`utf8`、`_VERSION`、`setfenv`、`getfenv`、`bit32`、生のdebug API | 非公開 | 自動開放しない |
 | ユーザー定義の同名ローカル・関数 | 通常のLuaとして利用可能 | 同じ |
 | 任意のホスト値・関数の追加／置換 | 設定を拒否 | 明示したbindingsを初期化前に適用 |
 | ホストのブレークポイント・ステップ・状態検査 | 使用可能 | 使用可能 |
@@ -43,9 +43,9 @@
 
 共有の環境検査が判定し、編集用`analyze`は互換性警告、単一ソース`minify`とプロジェクト`build`はエラーとして返します。目標サイズによる早期終了、並列候補の準備・評価・最終化でも、同じ条件を維持します。
 
-`type(pcall)`、`pcall == nil`などの存在確認と、同名のユーザー定義ローカルは拒否しません。`_ENV`を再束縛できる入力では元のグローバル環境を仮定した可否判定を行わず、字句短縮の制約を通知します。未知の動的参照を成功保証として説明しません。
+`type(pcall)`、`pcall == nil`などの存在確認と、同名のユーザー定義ローカルは拒否しません。v0.6.0からは共通の不在グローバルに加え、プロファイル間のクロス環境利用不可グローバル（`ENVIRONMENT_CATALOG`の`vehicleUnavailableCrossEnv`：`server`/`matrix`/`g_savedata`/`parser`/`component`、`addonUnavailableCrossEnv`：`screen`/`output`/`input`/`map`/`async`/`parser`/`component`、`componentUnavailableCrossEnv`：`server`/`g_savedata`/`property`/`screen`/`output`/`input`/`map`/`async`）も検出対象とします。`_ENV`の再束縛はレキシカルスコープ単位で追跡し、再束縛されたスコープ外では通常どおり環境検査を適用します（未変更の`local _ENV = _ENV`は環境検査を抑制しません）。未知の動的参照を成功保証として説明しません。
 
-公開0.2.0/0.2.1ではAddonコンパイラは未対応でした。現行版は[buildAddon](addon-build.md)として非短縮のinclude-onceリンク・構文/環境検証を提供します。Addon最適化や全server APIの解析は未提供です。Addon実行やextendedを根拠にVehicle用のphase検査・8192文字目標・最適化を流用しません。
+公開0.2.0/0.2.1ではAddonコンパイラは未対応でした。現行版は[buildAddon](addon-build.md)およびComponent Mod向けの`buildComponent`として非短縮のinclude-onceリンク・構文/環境検証を提供します。Addon最適化や全server APIの解析は未提供です。Addon/Component実行やextendedを根拠にVehicle用のphase検査・8192文字目標・最適化を流用しません。
 
 ## ホストbindings
 

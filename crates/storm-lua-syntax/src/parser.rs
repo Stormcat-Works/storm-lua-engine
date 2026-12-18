@@ -335,15 +335,19 @@ impl Parser {
             let statement = self.stat()?;
             let is_return = matches!(self.ast.node(statement), Node::Return(_));
             ss.push(statement);
-            if is_return && self.cur_v() == ";" {
-                // PUC 文法では return はブロックの最終文であり、その後に
-                // 文（空文を含む）は置けない。return 自身の任意の `;` は
-                // stat() が1つだけ消費済みなので、ここでさらに `;` が
-                // 現れる形（`return 7;;`）はロードエラー（Q16）。
+            if is_return {
+                // PUC Lua 5.3 grammar: `block ::= {stat} [retstat]`
+                // `return` must be the final statement of a block (its own optional
+                // single `;` was already consumed by `stat()`).
+                if self.cur_k() == TokenKind::Eof || stops.contains(&self.cur_v()) {
+                    break;
+                }
                 let token = self.cur();
                 return Err(ParseError(format!(
-                    "unexpected ';' after return at {}:{}",
-                    token.line, token.col
+                    "unexpected '{}' after return at {}:{}",
+                    token.text(&self.source),
+                    token.line,
+                    token.col
                 )));
             }
         }
@@ -810,7 +814,19 @@ impl Parser {
         if self.at(Some("{"), None) {
             return Ok(vec![self.table()?]);
         }
-        Ok(vec![self.expr()?])
+        let tok = *self.cur();
+        if tok.k == TokenKind::Str {
+            self.pop(None)?;
+            let s = self.ast.str(tok.text(&self.source));
+            self.mark(s, tok.line, tok.col, tok.p);
+            return Ok(vec![s]);
+        }
+        Err(ParseError(format!(
+            "function arguments expected at {}:{}, got {}",
+            tok.line,
+            tok.col,
+            tok.text(&self.source)
+        )))
     }
 
     /// Parse a complete chunk and return the root block ID.
@@ -1548,6 +1564,81 @@ mod source_token_storage_tests {
                 Err(e) => e.to_string(),
             };
             assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod audit_regression_tests {
+    use super::*;
+    use crate::print::Printer;
+
+    #[test]
+    fn s01_string_call_consumes_only_single_string_literal() {
+        let (ast, root) = parse_source(r#"return f"a" .. "b""#).unwrap();
+        let Node::Block(stmts) = ast.node(root) else {
+            panic!("expected block");
+        };
+        let Node::Return(vals) = ast.node(stmts[0]) else {
+            panic!("expected return");
+        };
+        let Node::Bin(op, left, right) = ast.node(vals[0]) else {
+            panic!("expected binary .. at top level");
+        };
+        assert_eq!(op.as_str(), "..");
+        assert!(matches!(ast.node(*left), Node::Call(_, args, None) if args.len() == 1));
+        assert!(matches!(ast.node(*right), Node::Str(_)));
+
+        // Method call with string literal followed by binary operator
+        let (ast2, root2) = parse_source(r#"return o:m"a" .. "b""#).unwrap();
+        let printed2 = Printer::new(&ast2, false).output(root2);
+        let (ast2_rt, root2_rt) = parse_source(&printed2).unwrap();
+        assert_eq!(Printer::new(&ast2_rt, false).output(root2_rt), printed2);
+
+        // Parenthesized string call round-trips safely without swallowing `.. "b"`
+        let (ast3, root3) = parse_source(r#"return f("a") .. "b""#).unwrap();
+        let printed3 = Printer::new(&ast3, false).output(root3);
+        let (ast3_rt, root3_rt) = parse_source(&printed3).unwrap();
+        let Node::Block(s3) = ast3_rt.node(root3_rt) else {
+            panic!("expected block");
+        };
+        let Node::Return(v3) = ast3_rt.node(s3[0]) else {
+            panic!("expected return");
+        };
+        assert!(matches!(ast3_rt.node(v3[0]), Node::Bin(op, _, _) if op.as_str() == ".."));
+
+        // Invalid method call arguments must be rejected
+        assert!(parse_source("o:m 123").is_err());
+        assert!(parse_source("o:m x").is_err());
+    }
+
+    #[test]
+    fn s08_return_terminates_block() {
+        for bad in [
+            "return 1 x = 2",
+            "return 1; local x = 2",
+            "do return 1 local a = 2 end",
+            "function f() return 1; return 2 end",
+            "return 7;;",
+        ] {
+            assert!(
+                parse_source(bad).is_err(),
+                "expected ParseError for statement after return: {bad}"
+            );
+        }
+        for good in [
+            "return 1",
+            "return 1;",
+            "if x then return 1 else return 2 end",
+            "if x then return 1; elseif y then return 2; end",
+            "repeat return 1 until true",
+            "do return end",
+        ] {
+            assert!(
+                parse_source(good).is_ok(),
+                "expected valid return block: {good}"
+            );
         }
     }
 }

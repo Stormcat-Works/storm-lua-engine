@@ -147,7 +147,7 @@ pub(crate) fn exclude_blanked_ranges(
                 .byte_position(end)
                 .ok_or("linked end boundary invalid")?
                 .0
-                - u32::from(code.as_bytes()[end - 1] == b'\n');
+                - u32::from(matches!(code.as_bytes()[end - 1], b'\n' | b'\r'));
             let source_start_line = original
                 .byte_position(source_start_byte)
                 .ok_or("linked original boundary invalid")?
@@ -510,11 +510,19 @@ impl Sink {
     }
 
     /// モジュール `key` の元ソース `source[start..end]` を一切改変せずそのまま追記する。
-    fn append_source_slice(&mut self, key: &str, source: &str, start: usize, end: usize) {
+    fn append_source_slice(&mut self, key: &str, source: &str, mut start: usize, end: usize) {
+        if start == 0 && source.starts_with('\u{feff}') {
+            start += '\u{feff}'.len_utf8();
+        }
         if start >= end {
             return;
         }
         let text = &source[start..end];
+        if (self.output.ends_with('\n') && text.starts_with('\r'))
+            || (self.output.ends_with('\r') && text.starts_with('\n'))
+        {
+            self.output.push(' ');
+        }
         let source_start_line = 1 + count_newlines(&source[..start]);
         let out_start = line_of(&self.output);
         let output_start_byte = self.output.len();
@@ -632,6 +640,9 @@ struct Expander<'a> {
     /// プロジェクトは元々そのゲートの対象であるため、条件付き生成
     /// では新規の回帰は生じない。
     env_isolation: bool,
+    /// B-08: チャンク先頭の `_ENV` を退避する変数名。false を返すモジュールの再読込でも
+    /// 毎回新しい `_ENV` セルを初期化する。
+    env_save: String,
     /// モジュールキー → チャンクレベル `...` を使うか（ラッパを可変長にする判定）。
     vararg: HashMap<String, bool>,
     /// `"root.member"` 合成キー → ambient `source` テキスト。`project.modules` には
@@ -655,6 +666,7 @@ impl<'a> Expander<'a> {
         // かった（Q07）。ローカル1個の予算消費と引き換えに、字句解決で
         // 全てを解消する。
         let registry = fresh_var_name(&mut reserved, "modules");
+        let env_save = fresh_var_name(&mut reserved, "env");
         // 配置方式は entry のチャンクフレームの使用量で決める: ローカル
         // 上限（200）にもレジスタ上限見積りにも余裕がある場合のみ
         // チャンクローカルとし、それ以外はラップ形式にする（R06〜R08）。
@@ -689,6 +701,7 @@ impl<'a> Expander<'a> {
             registry,
             registry_mode,
             env_isolation,
+            env_save,
             vararg: HashMap::new(),
             ambient_sources,
         }
@@ -774,6 +787,12 @@ impl<'a> Expander<'a> {
             output.push_str(&declaration);
         }
         for (text, def_ranges) in &self.defs {
+            if (output.ends_with('\n') && text.starts_with('\r'))
+                || (output.ends_with('\r') && text.starts_with('\n'))
+            {
+                output.push(' ');
+                byte_shift += 1;
+            }
             output.push_str(text);
             for range in def_ranges {
                 ranges.push(shift_range(range, line_shift, byte_shift));
@@ -791,6 +810,12 @@ impl<'a> Expander<'a> {
             line_shift += count_newlines(header);
             byte_shift += header.len();
             output.push_str(header);
+        }
+        if (output.ends_with('\n') && main.output.starts_with('\r'))
+            || (output.ends_with('\r') && main.output.starts_with('\n'))
+        {
+            output.push(' ');
+            byte_shift += 1;
         }
         output.push_str(&main.output);
         for range in &main.ranges {
@@ -913,13 +938,19 @@ impl<'a> Expander<'a> {
         // entry が実行時に _ENV を差し替えてもモジュールへは漏れない
         // （標準 require のモジュール環境と同じ）。モジュール自身に
         // よる _ENV の差し替えは、そのモジュールのセルにだけ効く。
+        let env_save = &self.env_save;
         let (prefix, closing) = if self.env_isolation {
             (
-                format!("do local _ENV = _ENV\n{slot} = {{ function({params})\n"),
-                "end}; end",
+                format!(
+                    "do local {env_save} = _ENV\n{slot} = {{ function({params})\nlocal _ENV = {env_save}\nreturn (function({params})\n"
+                ),
+                format!("end)({params}) end}}; end"),
             )
         } else {
-            (format!("{slot} = {{ function({params})\n"), "end};")
+            (
+                format!("{slot} = {{ function({params})\n"),
+                "end};".to_string(),
+            )
         };
         sink.append_generated(&prefix);
         self.append_transformed_region(&mut sink, key, source.len());
@@ -929,7 +960,7 @@ impl<'a> Expander<'a> {
         // 指され、どの区間にも属さず逆引きが NONE になる。閉じ行は
         // close_wrapper がモジュールの EOF 行へ対応づける。分離時の
         // 末尾の `end` は _ENV ラップの do を閉じる。
-        sink.close_wrapper(closing);
+        sink.close_wrapper(&closing);
         self.defs.push((sink.output, sink.ranges));
     }
 
@@ -994,7 +1025,7 @@ fn shift_range(range: &LinkedRange, line_shift: u32, byte_shift: usize) -> Linke
 
 /// 改行の数を数える。lexer と同じ意味論（`newline_len`）で、
 /// `\n`、`\r`、`\r\n`、`\n\r` はいずれも1つの改行として数える。
-fn count_newlines(s: &str) -> u32 {
+pub(crate) fn count_newlines(s: &str) -> u32 {
     let bytes = s.as_bytes();
     let mut count = 0u32;
     let mut i = 0usize;

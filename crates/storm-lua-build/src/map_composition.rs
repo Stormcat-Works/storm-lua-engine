@@ -1,7 +1,7 @@
 //! Compose optimization origins through the linker's exact copied byte ranges.
 use crate::link::LinkResult;
-use crate::source_map::{module_key_to_path, source_text};
-use std::collections::BTreeMap;
+use crate::source_map::{source_text, unique_source_path};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use storm_lua_analysis::project::LuaProject;
 use storm_lua_syntax::explanation::{RelationRole, SourceDisposition, SourceRelation};
@@ -561,13 +561,14 @@ pub(crate) fn build_project_sources_and_copies(
     link: &LinkResult,
 ) -> Result<(Vec<SourceSnapshot>, Copies), String> {
     let mut source_ids = BTreeMap::new();
+    let mut used_paths = BTreeSet::new();
     let mut sources = Vec::new();
     for key in &link.used_modules {
         if !source_ids.contains_key(key.as_str()) {
             let text = source_text(project, key).ok_or("used module snapshot is missing")?;
             source_ids.insert(key.as_str(), sources.len() as u32);
             sources.push(SourceSnapshot {
-                name: module_key_to_path(key).into(),
+                name: unique_source_path(key, &mut used_paths).into(),
                 text: text.into(),
             });
         }
@@ -578,7 +579,7 @@ pub(crate) fn build_project_sources_and_copies(
             let text =
                 source_text(project, &range.module).ok_or("linked source snapshot is missing")?;
             sources.push(SourceSnapshot {
-                name: module_key_to_path(&range.module).into(),
+                name: unique_source_path(&range.module, &mut used_paths).into(),
                 text: text.into(),
             });
             source_ids.insert(range.module.as_str(), id);

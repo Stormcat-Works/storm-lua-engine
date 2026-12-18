@@ -228,12 +228,16 @@ fn binding_has_initialized_decl(ast: &Ast, res: &Resolution, bid: BindingId) -> 
     };
     match ast.node(decl) {
         Node::Localfunc(..) => true,
-        Node::Local(_, exprs) => res
-            .node_bids
-            .get(decl as usize)
-            .and_then(|bids| bids.iter().position(|candidate| *candidate == bid))
-            .map(|idx| idx < exprs.len())
-            .unwrap_or(false),
+        Node::Local(_, exprs) => {
+            let expands = exprs
+                .last()
+                .is_some_and(|last| matches!(ast.node(*last), Node::Call(..) | Node::Vararg));
+            res.node_bids
+                .get(decl as usize)
+                .and_then(|bids| bids.iter().position(|candidate| *candidate == bid))
+                .map(|idx| idx < exprs.len() || expands)
+                .unwrap_or(false)
+        }
         _ => false,
     }
 }
@@ -301,6 +305,210 @@ fn root_block_alias_context(ast: &Ast, res: &Resolution, root: NodeId) -> RootBl
         }
     }
     context
+}
+
+/// Collect `BindingId`s of `Funcstat`-defined functions (`Global` or `Local`)
+/// whose defining `Funcstat` dominates all reads of the binding in its block:
+/// - The defining block has no `Goto`/`Label` outside nested functions.
+/// - No direct (non-function-deferred) read of the binding occurs before the `Funcstat`.
+/// - If a read occurs inside an earlier nested function, no call/forin executes
+///   outside nested functions before the `Funcstat` (which could invoke that closure).
+fn collect_dominated_funcstats(
+    ast: &Ast,
+    res: &Resolution,
+    root: NodeId,
+) -> std::collections::HashSet<BindingId> {
+    #[allow(clippy::too_many_arguments)]
+    fn collect_stmt_info(
+        ast: &Ast,
+        res: &Resolution,
+        node: NodeId,
+        in_function: bool,
+        in_loop: bool,
+        direct_reads: &mut std::collections::HashSet<BindingId>,
+        fn_reads: &mut std::collections::HashSet<BindingId>,
+        has_exec: &mut bool,
+        has_early_exit: &mut bool,
+        has_goto_or_label: &mut bool,
+    ) {
+        match ast.node(node) {
+            Node::Name(_) => {
+                if let Some(bid) = res.node_bid[node as usize] {
+                    if !res.node_write[node as usize] {
+                        if in_function {
+                            fn_reads.insert(bid);
+                        } else {
+                            direct_reads.insert(bid);
+                        }
+                    }
+                }
+            }
+            Node::Goto(_) | Node::Label(_) if !in_function => {
+                *has_goto_or_label = true;
+            }
+            Node::Call(..) | Node::Forin(..) if !in_function => {
+                *has_exec = true;
+            }
+            Node::Return(_) if !in_function => {
+                *has_early_exit = true;
+            }
+            Node::Break if !in_function && !in_loop => {
+                *has_early_exit = true;
+            }
+            _ => {}
+        }
+        let next_in_fn = in_function || matches!(ast.node(node), Node::Function(..));
+        let next_in_loop = in_loop
+            || matches!(
+                ast.node(node),
+                Node::While(..) | Node::Repeat(..) | Node::Fornum(..) | Node::Forin(..)
+            );
+        for_each_child(ast, node, &mut |child| {
+            collect_stmt_info(
+                ast,
+                res,
+                child,
+                next_in_fn,
+                next_in_loop,
+                direct_reads,
+                fn_reads,
+                has_exec,
+                has_early_exit,
+                has_goto_or_label,
+            );
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_unconditional_stmts(
+        ast: &Ast,
+        res: &Resolution,
+        stmts: &[NodeId],
+        allow_global: bool,
+        local_decls: &std::collections::HashSet<BindingId>,
+        direct_reads: &mut std::collections::HashSet<BindingId>,
+        fn_reads: &mut std::collections::HashSet<BindingId>,
+        had_exec_before: &mut bool,
+        had_early_exit: &mut bool,
+        dominated: &mut std::collections::HashSet<BindingId>,
+    ) {
+        let mut local_decls = local_decls.clone();
+        for &s in stmts {
+            match ast.node(s) {
+                Node::Local(_, _) => {
+                    if let Some(bids) = res.node_bids.get(s as usize) {
+                        local_decls.extend(bids.iter().copied());
+                    }
+                }
+                Node::Do(inner) => {
+                    if let Node::Block(inner_stmts) = ast.node(*inner) {
+                        scan_unconditional_stmts(
+                            ast,
+                            res,
+                            inner_stmts,
+                            allow_global,
+                            &local_decls,
+                            direct_reads,
+                            fn_reads,
+                            had_exec_before,
+                            had_early_exit,
+                            dominated,
+                        );
+                        continue;
+                    }
+                }
+                Node::Funcstat(target, _) => {
+                    if matches!(ast.node(*target), Node::Name(_)) {
+                        if let Some(bid) = res.node_bid[*target as usize] {
+                            let kind_ok = match res.bindings[bid as usize].kind {
+                                BindingKind::Global => allow_global,
+                                BindingKind::Local => local_decls.contains(&bid),
+                                _ => false,
+                            };
+                            if kind_ok
+                                && !*had_early_exit
+                                && res.bindings[bid as usize].function_node.is_some()
+                                && !direct_reads.contains(&bid)
+                                && !(*had_exec_before && fn_reads.contains(&bid))
+                            {
+                                dominated.insert(bid);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut ignored_goto = false;
+            collect_stmt_info(
+                ast,
+                res,
+                s,
+                false,
+                false,
+                direct_reads,
+                fn_reads,
+                had_exec_before,
+                had_early_exit,
+                &mut ignored_goto,
+            );
+        }
+    }
+
+    fn visit_blocks(
+        ast: &Ast,
+        res: &Resolution,
+        node: NodeId,
+        is_root: bool,
+        dominated: &mut std::collections::HashSet<BindingId>,
+    ) {
+        if let Node::Block(stmts) = ast.node(node) {
+            let mut has_goto_or_label = false;
+            let mut dummy_dr = std::collections::HashSet::new();
+            let mut dummy_fr = std::collections::HashSet::new();
+            let mut dummy_exec = false;
+            let mut dummy_exit = false;
+            for &s in stmts {
+                collect_stmt_info(
+                    ast,
+                    res,
+                    s,
+                    false,
+                    false,
+                    &mut dummy_dr,
+                    &mut dummy_fr,
+                    &mut dummy_exec,
+                    &mut dummy_exit,
+                    &mut has_goto_or_label,
+                );
+            }
+            if !has_goto_or_label {
+                let mut direct_reads = std::collections::HashSet::new();
+                let mut fn_reads = std::collections::HashSet::new();
+                let mut had_exec_before = false;
+                let mut had_early_exit = false;
+                let local_decls = std::collections::HashSet::new();
+                scan_unconditional_stmts(
+                    ast,
+                    res,
+                    stmts,
+                    is_root,
+                    &local_decls,
+                    &mut direct_reads,
+                    &mut fn_reads,
+                    &mut had_exec_before,
+                    &mut had_early_exit,
+                    dominated,
+                );
+            }
+        }
+        for_each_child(ast, node, &mut |child| {
+            visit_blocks(ast, res, child, false, dominated);
+        });
+    }
+
+    let mut dominated = std::collections::HashSet::new();
+    visit_blocks(ast, res, root, true, &mut dominated);
+    dominated
 }
 
 /// API tables lose builtin identity when mutated through any known alias or
@@ -451,13 +659,19 @@ pub fn mutated_builtin_roots(
         }
         Node::Table(fields) => {
             for field in fields {
-                let value = match field {
+                match field {
                     storm_lua_syntax::TableField::Arr(v)
-                    | storm_lua_syntax::TableField::Name(_, v)
-                    | storm_lua_syntax::TableField::KVar(_, v) => v,
-                };
-                named_value_bases(ast, res, *value, &mut scratch);
-                mutated.append(&mut scratch);
+                    | storm_lua_syntax::TableField::Name(_, v) => {
+                        named_value_bases(ast, res, *v, &mut scratch);
+                        mutated.append(&mut scratch);
+                    }
+                    storm_lua_syntax::TableField::KVar(k, v) => {
+                        named_value_bases(ast, res, *k, &mut scratch);
+                        mutated.append(&mut scratch);
+                        named_value_bases(ast, res, *v, &mut scratch);
+                        mutated.append(&mut scratch);
+                    }
+                }
             }
         }
         _ => {}
@@ -799,6 +1013,7 @@ pub struct EffectAnalyzer<'a> {
     pub api_alias_order: Vec<(BindingId, String)>,
     api_alias_map: Vec<Option<String>>,
     node_phase: Vec<CallbackPhase>,
+    summary_has_unverified_total_api: Vec<bool>,
 }
 
 impl<'a> EffectAnalyzer<'a> {
@@ -813,6 +1028,7 @@ impl<'a> EffectAnalyzer<'a> {
             api_alias_order: Vec::new(),
             api_alias_map: vec![None; res.bindings.len()],
             node_phase: Vec::new(),
+            summary_has_unverified_total_api: vec![false; res.bindings.len()],
         };
 
         // Count actual root-reachable occurrences and collect builtin roots in
@@ -927,29 +1143,40 @@ impl<'a> EffectAnalyzer<'a> {
         analyzer.node_phase = compute_callback_phases(ast, res, root, &writes);
 
         // functions / summaries（bid 昇順。TS は bindings Map の挿入順＝bid 順）
+        let dominated_funcstats = collect_dominated_funcstats(ast, res, root);
         let mut function_bindings = Vec::new();
         for (bid, binding) in res.bindings.iter().enumerate().skip(1) {
-            if let Some(fn_) = binding.function_node {
-                analyzer.functions[bid] = Some(fn_);
-                function_bindings.push((bid as BindingId, fn_));
+            let single_def = match binding.kind {
+                BindingKind::Localfunc => res.binding_write_counts[bid] == 0,
+                BindingKind::Global | BindingKind::Local => {
+                    res.binding_write_counts[bid] == 1
+                        && !binding_has_initialized_decl(ast, res, bid as BindingId)
+                }
+                _ => false,
+            };
+            if single_def {
+                if let Some(fn_) = binding.function_node {
+                    analyzer.functions[bid] = Some(fn_);
+                    function_bindings.push((bid as BindingId, fn_));
+                }
             }
         }
         if function_bindings.is_empty() {
             return analyzer;
         }
         for &(bid, _) in &function_bindings {
-            {
-                analyzer.summaries[bid as usize] = Some(FunctionSummary {
-                    pure: false,
-                    total: false,
-                    reads: Vec::new(),
-                    writes: Vec::new(),
-                    calls: false,
-                    ordered: false,
-                    may_throw: false,
-                    stable: true,
-                });
-            }
+            let non_dominated = res.bindings[bid as usize].kind != BindingKind::Localfunc
+                && !dominated_funcstats.contains(&bid);
+            analyzer.summaries[bid as usize] = Some(FunctionSummary {
+                pure: false,
+                total: false,
+                reads: Vec::new(),
+                writes: Vec::new(),
+                calls: false,
+                ordered: false,
+                may_throw: non_dominated,
+                stable: true,
+            });
         }
         // A summary depends only on this immutable body, the fixed alias table
         // and summaries read through direct calls. Every such call records its
@@ -976,7 +1203,12 @@ impl<'a> EffectAnalyzer<'a> {
                     Node::Function(_, _, b) => *b,
                     _ => unreachable!(),
                 };
-                let e = analyzer.block_effects(body, Some(bid));
+                let mut e = analyzer.block_effects(body, Some(bid));
+                if res.bindings[bid as usize].kind != BindingKind::Localfunc
+                    && !dominated_funcstats.contains(&bid)
+                {
+                    e.may_throw = true;
+                }
                 match &mut dependencies[function_index] {
                     Some(deps) => {
                         for (callee, version) in deps {
@@ -1016,6 +1248,7 @@ impl<'a> EffectAnalyzer<'a> {
             }
         }
         analyzer.downgrade_unproven_summaries(converged);
+        analyzer.compute_unverified_total_api_summaries();
 
         analyzer
     }
@@ -1194,6 +1427,61 @@ impl<'a> EffectAnalyzer<'a> {
         self.builtin_reference(x)
             .map(|value| value.into_text().into_owned())
     }
+    fn body_has_unverified_total_api(&self, body: NodeId) -> bool {
+        let mut stack = vec![body];
+        while let Some(node) = stack.pop() {
+            if matches!(self.ast.node(node), Node::Function(..)) {
+                continue;
+            }
+            if let Node::Call(function, args, None) = self.ast.node(node) {
+                if let Some(full) = self.builtin_reference(*function) {
+                    if is_total_api(&full) && !self.total_api_args_acceptable(&full, args) {
+                        return true;
+                    }
+                }
+            }
+            for_each_child(self.ast, node, &mut |child| stack.push(child));
+        }
+        false
+    }
+
+    fn compute_unverified_total_api_summaries(&mut self) {
+        let count = self.res.bindings.len();
+        for bid in 1..count {
+            let Some(fn_node) = self.functions[bid] else {
+                continue;
+            };
+            let Node::Function(_, _, body) = &self.ast.nodes[fn_node as usize] else {
+                continue;
+            };
+            if self.body_has_unverified_total_api(*body) {
+                self.summary_has_unverified_total_api[bid] = true;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for bid in 1..count {
+                if self.summary_has_unverified_total_api[bid] || self.functions[bid].is_none() {
+                    continue;
+                }
+                let Some(summary) = &self.summaries[bid] else {
+                    continue;
+                };
+                if summary
+                    .reads
+                    .iter()
+                    .any(|&callee| self.summary_has_unverified_total_api[callee as usize])
+                {
+                    self.summary_has_unverified_total_api[bid] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     fn builtin_reference(&self, x: NodeId) -> Option<BuiltinReference<'_>> {
         match &self.ast.nodes[x as usize] {
             Node::Name(_) => Some(BuiltinReference {
@@ -1402,6 +1690,82 @@ impl<'a> EffectAnalyzer<'a> {
         }
     }
 
+    /// Parses a statically known finite Lua numeric literal or numeric string
+    /// into its IEEE-754 `f64` value (using the exact Lua hex/decimal parser so
+    /// subnormal underflow to `0.0` and overflow to `inf` are observed).
+    fn statically_numeric_f64(&self, x: NodeId) -> Option<f64> {
+        match self.ast.node(x) {
+            Node::Num(raw) => {
+                let v = storm_lua_syntax::numeric::num_val(raw);
+                v.is_finite().then_some(v)
+            }
+            Node::Str(raw) => {
+                let decoded = decode_lua_string(raw)?;
+                if !lua_numeric_string(&decoded) {
+                    return None;
+                }
+                let t = decoded.trim_matches(|c: char| {
+                    matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r')
+                });
+                let v = storm_lua_syntax::numeric::num_val(t);
+                v.is_finite().then_some(v)
+            }
+            Node::Paren(inner) => self.statically_numeric_f64(*inner),
+            Node::Un(op, inner) if op.as_str() == "-" => {
+                self.statically_numeric_f64(*inner).map(|v| -v)
+            }
+            _ => None,
+        }
+    }
+
+    /// True only when `for i = a, b, c do` is statically guaranteed to terminate
+    /// without throwing: finite numeric bounds, non-zero finite step, no
+    /// floating-point ULP stagnation (`start + step != start && limit + step != limit`),
+    /// and no Lua 5.3 64-bit signed integer `OP_FORLOOP` wraparound near `i64::MAX`/`i64::MIN`.
+    fn fornum_statically_terminates(&self, a: NodeId, b: NodeId, c: Option<NodeId>) -> bool {
+        let Some(start) = self.statically_numeric_f64(a) else {
+            return false;
+        };
+        let Some(limit) = self.statically_numeric_f64(b) else {
+            return false;
+        };
+        let Some(step) = c.map_or(Some(1.0), |s| self.statically_numeric_f64(s)) else {
+            return false;
+        };
+        if step == 0.0 {
+            return false;
+        }
+        let next_start = start + step;
+        let next_limit = limit + step;
+        if !(next_start.is_finite()
+            && next_limit.is_finite()
+            && next_start != start
+            && next_limit != limit)
+        {
+            return false;
+        }
+        // Guard against interior IEEE-754 half-ULP ties (e.g.
+        // `for i = 9007199254740991.0, 9007199254740994.0, 1.0 do end`,
+        // which passes endpoint checks but stalls at `2^53`).
+        let max_abs = start.abs().max(limit.abs());
+        if step.abs() <= max_abs * f64::EPSILON {
+            return false;
+        }
+        // Lua 5.3 integer `for` uses wrapping 64-bit signed addition (`i + step`).
+        // Because `ULP(2^63) == 2048.0`, a large step like `4096` passes the `f64`
+        // ULP check above even when `i + step` wraps past `i64::MAX`/`i64::MIN`
+        // (including when `forlimit` clamps a float limit such as `-9223372036854775808`
+        // or `1e30` to `i64::MIN`/`i64::MAX`). Reject any limit within `|step| + 2048.0`
+        // of the 64-bit signed wrap boundary in the direction of `step`.
+        if step > 0.0 && limit >= (i64::MAX as f64) - step - 2048.0 {
+            return false;
+        }
+        if step < 0.0 && limit <= (i64::MIN as f64) - step + 2048.0 {
+            return false;
+        }
+        true
+    }
+
     // A single accumulator avoids a Vec<Effects> and two binding-vector
     // allocations per expression. No results are cached across mutable summary
     // fixpoint iterations or changes to the public stable_reads setting.
@@ -1456,7 +1820,17 @@ impl<'a> EffectAnalyzer<'a> {
                 self.expr_into::<READS>(*r, e);
                 e.may_throw |= !matches!(op.as_str(), "and" | "or" | "==" | "~=");
             }
-            Node::Call(function, args, _) => {
+            Node::Call(function, args, method) => {
+                if method.is_some() {
+                    self.expr_into::<READS>(*function, e);
+                    for &arg in args {
+                        self.expr_into::<READS>(arg, e);
+                    }
+                    e.calls = true;
+                    e.may_throw = true;
+                    e.stable = false;
+                    return;
+                }
                 let full = self.builtin_reference(*function);
                 // A proven builtin's callee lookup is total. Only suppress the
                 // callee's throw bit, never a previous sibling's or argument's.
@@ -1688,10 +2062,15 @@ impl<'a> EffectAnalyzer<'a> {
             Node::While(condition, body) => {
                 self.expr_into::<READS>(*condition, e);
                 self.block_into::<READS>(*body, e);
+                e.may_throw = true;
             }
             Node::Repeat(body, condition) => {
                 self.block_into::<READS>(*body, e);
                 self.expr_into::<READS>(*condition, e);
+                e.may_throw = true;
+            }
+            Node::Goto(_) => {
+                e.may_throw = true;
             }
             Node::Do(body) => self.block_into::<READS>(*body, e),
             Node::Fornum(_, a, b, c, body) => {
@@ -1699,6 +2078,9 @@ impl<'a> EffectAnalyzer<'a> {
                 self.expr_into::<READS>(*b, e);
                 if let Some(c) = c {
                     self.expr_into::<READS>(*c, e);
+                }
+                if !self.fornum_statically_terminates(*a, *b, *c) {
+                    e.may_throw = true;
                 }
                 self.block_into::<READS>(*body, e);
             }
@@ -1712,6 +2094,10 @@ impl<'a> EffectAnalyzer<'a> {
                 if let Some(&iter) = es.first() {
                     self.iterator_call_into::<READS>(iter, e);
                 }
+                // Termination of a generic-for loop is unprovable in general,
+                // and even pure/TOTAL_API iterators can hang or throw on their
+                // implicit state/control arguments.
+                e.may_throw = true;
                 self.block_into::<READS>(*body, e);
             }
             Node::Funcstat(target, _) => {
@@ -1839,11 +2225,13 @@ impl<'a> EffectAnalyzer<'a> {
     /// "definitely throws" and deliberately leaves dynamically typed
     /// arguments unjudged, so it cannot ground a may-throw claim.
     fn total_api_args_acceptable(&self, full: &BuiltinReference<'_>, args: &[NodeId]) -> bool {
-        let fixed = match args.last() {
-            Some(&last) if matches!(self.ast.node(last), Node::Call(..) | Node::Vararg) => {
-                args.len() - 1
-            }
-            _ => args.len(),
+        let has_trailing_multi = args
+            .last()
+            .is_some_and(|&last| matches!(self.ast.node(last), Node::Call(..) | Node::Vararg));
+        let fixed = if has_trailing_multi {
+            args.len() - 1
+        } else {
+            args.len()
         };
         if fixed == 0 {
             return false;
@@ -1852,13 +2240,16 @@ impl<'a> EffectAnalyzer<'a> {
         match (root, member) {
             ("type", None) | ("tostring", None) => true,
             ("math", Some("max" | "min")) => {
-                args[..fixed].iter().all(|&arg| self.statically_number(arg))
+                !has_trailing_multi && args[..fixed].iter().all(|&arg| self.statically_number(arg))
             }
             ("math", Some("atan")) => {
                 self.statically_non_numeric(args[0]) == Some(false)
-                    && (fixed < 2
-                        || self.statically_nil(args[1])
-                        || self.statically_non_numeric(args[1]) == Some(false))
+                    && if fixed >= 2 {
+                        self.statically_nil(args[1])
+                            || self.statically_non_numeric(args[1]) == Some(false)
+                    } else {
+                        !has_trailing_multi
+                    }
             }
             ("math", Some(_)) => self.statically_non_numeric(args[0]) == Some(false),
             ("input" | "property", Some(_)) => self.statically_non_numeric(args[0]) == Some(false),
@@ -1885,9 +2276,19 @@ impl<'a> EffectAnalyzer<'a> {
             if matches!(self.ast.node(node), Node::Function(..)) {
                 continue;
             }
-            if let Node::Call(function, args, _) = self.ast.node(node) {
+            if let Node::Call(function, args, method) = self.ast.node(node) {
+                if method.is_some() {
+                    return false;
+                }
                 if let Some(full) = self.builtin_reference(*function) {
                     if is_total_api(&full) && !self.total_api_args_acceptable(&full, args) {
+                        return false;
+                    }
+                } else if let (Node::Name(_), Some(bid)) = (
+                    &self.ast.nodes[*function as usize],
+                    self.res.node_bid[*function as usize],
+                ) {
+                    if self.summary_has_unverified_total_api[bid as usize] {
                         return false;
                     }
                 }
@@ -2022,6 +2423,7 @@ impl<'a> EffectAnalyzer<'a> {
             api_alias_order: Vec::new(),
             api_alias_map: vec![None; res.bindings.len()],
             node_phase: Vec::new(),
+            summary_has_unverified_total_api: vec![false; res.bindings.len()],
         };
 
         // 未解決・未 write の global API root だけがビルトイン。
@@ -2132,13 +2534,27 @@ impl<'a> EffectAnalyzer<'a> {
         analyzer.node_phase = compute_callback_phases(ast, res, root, &writes);
 
         // functions / summaries（bid 昇順。TS は bindings Map の挿入順＝bid 順）
+        let dominated_funcstats = collect_dominated_funcstats(ast, res, root);
         for bid in 1..res.bindings.len() as BindingId {
-            if let Some(fn_) = res.bindings[bid as usize].function_node {
-                analyzer.functions[bid as usize] = Some(fn_);
+            let binding = &res.bindings[bid as usize];
+            let single_def = match binding.kind {
+                BindingKind::Localfunc => res.binding_write_counts[bid as usize] == 0,
+                BindingKind::Global | BindingKind::Local => {
+                    res.binding_write_counts[bid as usize] == 1
+                        && !binding_has_initialized_decl(ast, res, bid)
+                }
+                _ => false,
+            };
+            if single_def {
+                if let Some(fn_) = binding.function_node {
+                    analyzer.functions[bid as usize] = Some(fn_);
+                }
             }
         }
         for bid in 1..res.bindings.len() as BindingId {
             if analyzer.functions[bid as usize].is_some() {
+                let non_dominated = res.bindings[bid as usize].kind != BindingKind::Localfunc
+                    && !dominated_funcstats.contains(&bid);
                 analyzer.summaries[bid as usize] = Some(FunctionSummary {
                     pure: false,
                     total: false,
@@ -2146,7 +2562,7 @@ impl<'a> EffectAnalyzer<'a> {
                     writes: Vec::new(),
                     calls: false,
                     ordered: false,
-                    may_throw: false,
+                    may_throw: non_dominated,
                     stable: true,
                 });
             }
@@ -2163,7 +2579,12 @@ impl<'a> EffectAnalyzer<'a> {
                     Node::Function(_, _, b) => *b,
                     _ => unreachable!(),
                 };
-                let e = analyzer.block_effects(body, Some(bid));
+                let mut e = analyzer.block_effects(body, Some(bid));
+                if res.bindings[bid as usize].kind != BindingKind::Localfunc
+                    && !dominated_funcstats.contains(&bid)
+                {
+                    e.may_throw = true;
+                }
                 // TS は effectKey のみで変化判定する（pure/total は effectKey の比較対象外）。
                 // 初期値と同一の効果なら更新されず、pure=false total=false が残る。
                 // summaries は fixpoint 開始前に全関数 bid へ Some を注入済みのため None はない。
@@ -2185,6 +2606,7 @@ impl<'a> EffectAnalyzer<'a> {
             }
         }
         analyzer.downgrade_unproven_summaries(converged);
+        analyzer.compute_unverified_total_api_summaries();
 
         analyzer
     }

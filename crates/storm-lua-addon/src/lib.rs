@@ -457,6 +457,7 @@ impl Addon {
         {
             return Err(invalid("addon source or name is too large"));
         }
+        storm_lua_vm::source::validate_chunk_name(name)?;
         self.source = source.to_vec();
         self.source_name = name.to_owned();
         *storm_lua_vm::runner::lock(&self.stage) = Stage::Loading;
@@ -531,6 +532,9 @@ impl Addon {
             return result;
         }
         if let Err(error) = &result {
+            if error.kind == ErrorKind::InvalidArgument && !self.vm.is_failed() {
+                return result;
+            }
             if error.kind != ErrorKind::Lua || self.vm.is_failed() {
                 *storm_lua_vm::runner::lock(&self.stage) = Stage::Failed;
                 return result;

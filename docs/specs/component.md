@@ -12,7 +12,7 @@ APIは64関数。`matrix`の13関数（addonの12関数に`scale`を加えたCom
 
 Empty → Loading → Loaded → Parsing → Parsed → Adding → InSimulation、tick/renderはInSimulation内の遷移、終了はInSimulation → Removing → Removed。順序外の呼び出しはエラーにする。Luaが停止した場合はその段階を保持してresumeする。
 
-駆動は`load` → `parse`（`onParse`）→ `add_to_simulation`（`onAddToSimulation`）→ `tick(game_ticks)`（`onTick`）/ `render`（`onRender`）→ `remove_from_simulation`（`onRemoveFromSimulation`）。`game_ticks`は整数で渡し、0も拒否しない。コールバックが未定義、または関数でない場合は「不在」として扱い、ステータスは変わらない。
+駆動は`load` → `parse`（`onParse`）→ `add_to_simulation`（`onAddToSimulation`）→ `tick(game_ticks)`（`onTick`）/ `render`（`onRender`）→ `remove_from_simulation`（`onRemoveFromSimulation`）。`load`に渡すチャンク名は空でないUTF-8文字列（1024バイト以下・NUL禁止）を要求し、違反時はVMを失敗状態にせず`InvalidArgument`で拒否する。`game_ticks`は整数で渡し、0も拒否しない。コールバックが未定義、または関数でない場合は「不在」として扱い、ステータスは変わらない。
 
 通常のLuaエラーは呼び出し元へ返し、実ゲームのエラーステータスを`ComponentStatus`に記録する（onTick失敗=2、ロード失敗=3、それ以外のコールバック失敗=5）。実行時間制限の超過のうち、tick（`onTick`）の実行中に起きたものだけは数値を主張しない`TimedOut`として表し、load・parse・add_to_simulation・render・remove_from_simulationの実行中に起きたものは各段階の失敗ステータス（ロード=3、その他=5）で表す。Addonと違いステータスの自動復帰はない。失敗したインスタンスはホストが作り直す。tickだけがステータスゲートを持ち、ステータスが正常でない間は`onTick`を実行せずMissingを返す。renderとremove_from_simulationにゲートはなく、tick失敗後も`onRemoveFromSimulation`は配送される。命令数・メモリ制限やホスト境界の失敗はVMを失敗状態にし、そのインスタンスは再利用しない。
 
@@ -44,7 +44,7 @@ parser は専用の転送で、方向は Rust 側のパース状態が決める�
 
 Component には HTTP API が無いため、`drainHttpRequests()` は常に空を返し、`httpReply` / `cancelHttp` は Unsupported（code 6）で失敗する。Rust の `ComponentConfig` に require loader の入口が無いため、`createComponent` の `requireLoader` は黙って無視せず明示的に拒否する。
 
-生成カタログには `COMPONENT_API_CATALOG`（64 関数とコールバック 5 件）と、environment カタログの `componentRoots` / `componentCallbacks` が含まれる。build/minify パイプラインの Component 入口は `buildComponent`（Rust の `storm_lua_build::component::build_component`）で、addon と同じく include-once リンクのみを行い、最適化（短縮化）は行わない。
+生成カタログには `COMPONENT_API_CATALOG`（64 関数とコールバック 5 件）と、environment カタログの `componentRoots` / `componentCallbacks` / `componentUnavailableCrossEnv` が含まれる。build/minify パイプラインの Component 入口は `buildComponent`（Rust の `storm_lua_build::component::build_component`）で、addon と同じく include-once リンクのみを行い、最適化（短縮化）は行わない。
 
 ## 参照した公開資料と確度
 

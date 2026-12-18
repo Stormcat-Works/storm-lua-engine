@@ -105,6 +105,7 @@ pub(crate) struct FoldSharedFacts {
     pub(crate) aggressive: std::sync::Arc<str>,
     pub(crate) abs_bits: std::sync::Arc<str>,
     pub(crate) rel_bits: std::sync::Arc<str>,
+    pub(crate) has_metatable: bool,
     facts: std::cell::RefCell<std::collections::HashMap<SharedFactKey, std::sync::Arc<str>>>,
 }
 
@@ -114,8 +115,14 @@ impl FoldSharedFacts {
             aggressive: std::sync::Arc::from(if aggressive { "true" } else { "false" }),
             abs_bits: std::sync::Arc::from(format!("{:016x}", tolerance.abs.to_bits())),
             rel_bits: std::sync::Arc::from(format!("{:016x}", tolerance.rel.to_bits())),
+            has_metatable: false,
             facts: std::cell::RefCell::new(std::collections::HashMap::new()),
         }
+    }
+
+    pub(crate) fn with_metatable(mut self, has_metatable: bool) -> Self {
+        self.has_metatable = has_metatable;
+        self
     }
 
     /// Return the shared fact text for a literal, formatting it only on
@@ -515,15 +522,91 @@ fn computed_origin(ast: &mut Ast, result: NodeId, inputs: &[NodeId], reason: &st
     super::origins::within(ast, result, inputs, reason);
 }
 
+fn negated_positive_literal(ast: &mut Ast, v: &str) -> Option<NodeId> {
+    if let Some(iv) = integer_literal_value(v) {
+        let pos = iv.checked_neg()?;
+        Some(ast.push(Node::Num(pos.to_string().into())))
+    } else {
+        literal_node(ast, Literal::Num(-num_val(v)))
+    }
+}
+
+fn is_guaranteed_single_integer(ast: &Ast, node: NodeId) -> bool {
+    match ast.node(node) {
+        Node::Num(v) => integer_literal_value(v).is_some(),
+        Node::Paren(inner) => is_guaranteed_single_integer(ast, *inner),
+        Node::Un(op, inner) if matches!(op.as_str(), "-" | "~") => {
+            is_guaranteed_single_integer(ast, *inner)
+        }
+        Node::Bin(op, left, right)
+            if matches!(
+                op.as_str(),
+                "+" | "-" | "*" | "//" | "%" | "&" | "|" | "~" | "<<" | ">>"
+            ) =>
+        {
+            is_guaranteed_single_integer(ast, *left) && is_guaranteed_single_integer(ast, *right)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn ast_uses_metatables(ast: &Ast, root: NodeId) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |id| {
+        if !found {
+            if let Node::Name(sym) = ast.node(id) {
+                if matches!(
+                    ast.strings.get(*sym),
+                    "setmetatable" | "debug" | "_G" | "_ENV"
+                ) {
+                    found = true;
+                }
+            }
+        }
+    });
+    found
+}
+
+fn is_guaranteed_single_number(ast: &Ast, node: NodeId) -> bool {
+    match ast.node(node) {
+        Node::Num(_) => true,
+        Node::Paren(inner) => is_guaranteed_single_number(ast, *inner),
+        Node::Un(op, inner) if op == "-" => is_guaranteed_single_number(ast, *inner),
+        Node::Un(op, inner) if op == "~" => is_guaranteed_single_integer(ast, *inner),
+        Node::Bin(op, left, right)
+            if matches!(
+                op.as_str(),
+                "+" | "-" | "*" | "/" | "//" | "%" | "^" | "&" | "|" | "~" | "<<" | ">>"
+            ) =>
+        {
+            is_guaranteed_single_number(ast, *left) && is_guaranteed_single_number(ast, *right)
+        }
+        _ => false,
+    }
+}
+
+fn is_safe_negated_positive_term(ast: &Ast, node: NodeId) -> bool {
+    let inner = without_parens(ast, node);
+    match ast.node(inner) {
+        Node::Num(v) => integer_literal_value(v) != Some(i64::MIN),
+        Node::Bin(op, left, right) if matches!(op.as_str(), "/" | "^") => {
+            is_guaranteed_single_number(ast, *left) && is_guaranteed_single_number(ast, *right)
+        }
+        _ => false,
+    }
+}
+
 fn positive_term(ast: &mut Ast, node: NodeId) -> Option<NodeId> {
     let value = without_parens(ast, node);
     match ast.node(value).clone() {
         Node::Num(v) if num_val(&v) < 0.0 => {
-            let result = ast.push(Node::Num(short_num(-num_val(&v)).into()));
+            let result = negated_positive_literal(ast, &v)?;
             computed_origin(ast, result, &[value], "positive-term-literal");
             Some(result)
         }
-        Node::Un(op, expression) if op == "-" => Some(expression),
+        Node::Un(op, expression) if op == "-" && is_safe_negated_positive_term(ast, expression) => {
+            Some(expression)
+        }
         Node::Bin(op, left, right) if op == "/" => {
             let numerator = positive_term(ast, left)?;
             let result = ast.push(Node::Bin("/".into(), numerator, right));
@@ -536,8 +619,8 @@ fn positive_term(ast: &mut Ast, node: NodeId) -> Option<NodeId> {
                 (without_parens(ast, right), false),
             ] {
                 if let Node::Num(v) = ast.node(literal).clone() {
-                    if num_val(&v) < 0.0 {
-                        let n = ast.push(Node::Num(short_num(-num_val(&v)).into()));
+                    if integer_literal_value(&v).is_none() && num_val(&v) < 0.0 {
+                        let n = negated_positive_literal(ast, &v)?;
                         computed_origin(ast, n, &[literal], "positive-term-literal");
                         let result = ast.push(Node::Bin(
                             "*".into(),
@@ -825,9 +908,9 @@ fn fold_node_inner(
     }
 
     // string.format("%0Nd", integer)
-    if let Node::Call(function, args, _) = target.node(node).clone() {
+    if let Node::Call(function, args, None) = target.node(node).clone() {
         let original_function = match original {
-            Node::Call(f, _, _) => f,
+            Node::Call(f, _, None) => f,
             _ => function,
         };
         if analyzer
@@ -953,7 +1036,7 @@ fn fold_node_inner(
         }
         if op == "-" {
             if let Node::Un(inner, value) = target.node(expression).clone() {
-                if inner == "-" {
+                if inner == "-" && is_guaranteed_single_number(target, value) {
                     target.nodes[node as usize] = target.node(value).clone();
                     return;
                 }
@@ -1123,16 +1206,18 @@ fn fold_node_inner(
             target.nodes[node as usize] = target.node(right).clone();
             return;
         }
-        if aggressive && op == "-" && is_zero(target, left) {
+        if aggressive && op == "-" && matches!(a, Some(Literal::Int(0))) {
             let r = without_parens(target, right);
             if let Node::Un(inner, value) = target.node(r).clone() {
-                if inner == "-" {
+                if inner == "-" && is_guaranteed_single_integer(target, value) {
                     target.nodes[node as usize] = target.node(value).clone();
                     return;
                 }
             }
-            target.nodes[node as usize] = Node::Un("-".into(), right);
-            return;
+            if is_guaranteed_single_integer(target, right) {
+                target.nodes[node as usize] = Node::Un("-".into(), right);
+                return;
+            }
         }
         if aggressive
             && op == "*"
@@ -1162,6 +1247,20 @@ fn fold_node_inner(
             let l = without_parens(target, left);
             let r = without_parens(target, right);
             for (constant, value) in [(l, right), (r, left)] {
+                let value_inner = without_parens(target, value);
+                if matches!(
+                    target.node(value_inner),
+                    Node::Table(..)
+                        | Node::Str(..)
+                        | Node::Bool(..)
+                        | Node::Nil
+                        | Node::Function(..)
+                ) {
+                    continue;
+                }
+                if shared.has_metatable && !is_guaranteed_single_number(target, value) {
+                    continue;
+                }
                 if let Node::Num(text) = target.node(constant).clone() {
                     let multiplier = num_val(&text);
                     let divisor = 1.0 / multiplier;
@@ -1198,6 +1297,20 @@ fn fold_node_inner(
                     },
                 ),
             ] {
+                let value_inner = without_parens(target, value);
+                if matches!(
+                    target.node(value_inner),
+                    Node::Table(..)
+                        | Node::Str(..)
+                        | Node::Bool(..)
+                        | Node::Nil
+                        | Node::Function(..)
+                ) {
+                    continue;
+                }
+                if shared.has_metatable && !is_guaranteed_single_number(target, value) {
+                    continue;
+                }
                 if let Node::Bin(frac_op, numerator, divisor) = target.node(fraction).clone() {
                     if frac_op == "/"
                         && is_one(target, numerator)
@@ -1333,7 +1446,7 @@ fn fold_node_inner(
                 }
             }
         }
-        if op == "+" {
+        if op == "+" && !shared.has_metatable {
             if let Some(positive) = positive_term(target, right) {
                 target.nodes[node as usize] = Node::Bin("-".into(), left, positive);
                 return;
@@ -1341,9 +1454,9 @@ fn fold_node_inner(
         }
     }
 
-    if let Node::Call(function, args, _) = target.node(node).clone() {
+    if let Node::Call(function, args, None) = target.node(node).clone() {
         let original_function = match original {
-            Node::Call(f, _, _) => f,
+            Node::Call(f, _, None) => f,
             _ => function,
         };
         if args.iter().all(|a| literal_value(target, *a).is_some()) {
@@ -1384,7 +1497,8 @@ pub fn fold_expressions_with_options(
     tolerance: NumericTolerance,
     fold_nonportable_math: bool,
 ) -> (Ast, NodeId) {
-    let shared = FoldSharedFacts::new(aggressive, tolerance);
+    let shared =
+        FoldSharedFacts::new(aggressive, tolerance).with_metatable(ast_uses_metatables(ast, root));
     fold_expressions_with_shared(
         ast,
         root,
@@ -2324,5 +2438,60 @@ mod tests {
             let out = Printer::new(&ast, false).output(root);
             assert!(out.contains("(f())"), "{source} -> {out}");
         }
+    }
+
+    #[test]
+    fn reciprocal_power_of_two_skips_metatable_chunks() {
+        let source = "local v=setmetatable({10},{__mul=function(a,b)return a[1]*b end})a=v*0.125";
+        let out = run(source);
+        assert!(!out.contains("v/8"), "{out}");
+    }
+
+    #[test]
+    fn reciprocal_fraction_skips_metatable_chunks() {
+        let source = "local v=setmetatable({10},{__mul=function(a,b)return a[1]*b end})a=v*(1/8)";
+        let out = run(source);
+        assert!(!out.contains("v/8"), "{out}");
+    }
+
+    #[test]
+    fn reciprocal_skips_debug_and_dynamic_env_metatable_chunks() {
+        for source in [
+            "local v=debug.setmetatable({10},{__mul=function(a,b)return a[1]*b end})a=v*0.125",
+            "local v=_G.setmetatable({10},{__mul=function(a,b)return a[1]*b end})a=v*0.125",
+            "local v=_ENV.setmetatable({10},{__mul=function(a,b)return a[1]*b end})a=v*(1/8)",
+        ] {
+            let out = run(source);
+            assert!(!out.contains("v/8"), "{source} -> {out}");
+        }
+    }
+
+    #[test]
+    fn unary_minus_addition_preserves_mininteger_and_metatables() {
+        let minint = "return 0.0+-math.mininteger<0";
+        let out_minint = run(minint);
+        assert!(out_minint.contains("+-math.mininteger"), "{out_minint}");
+
+        let metatable = "local t=setmetatable({},{__unm=function()return 1 end,__add=function(a,b)return 42 end,__sub=function()return 0 end})return 0+-t";
+        let out_mt = run(metatable);
+        assert!(out_mt.contains("+-t"), "{out_mt}");
+
+        let wrapped_int_mul = "local x=0x8000000000000000 return 0.0+0xffffffffffffffff*x";
+        let out_wrap = run(wrapped_int_mul);
+        assert!(
+            !out_wrap.contains("0.0-1*x") && !out_wrap.contains("0-1*x"),
+            "{out_wrap}"
+        );
+    }
+
+    #[test]
+    fn builtin_folding_preserves_method_call_syntax() {
+        let math_method = "return math.abs:nope(1)";
+        let out_math = run(math_method);
+        assert!(out_math.contains("math.abs:nope(1)"), "{out_math}");
+
+        let fmt_method = r#"return string.format:nope("%02d",7)"#;
+        let out_fmt = run(fmt_method);
+        assert!(out_fmt.contains("string.format:nope"), "{out_fmt}");
     }
 }

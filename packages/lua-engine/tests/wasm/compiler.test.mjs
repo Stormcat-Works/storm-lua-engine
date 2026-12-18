@@ -110,7 +110,7 @@ test('variadic-only functions accepted by Lua are accepted by both compiler anal
   assert.ok(compiler.analyze({entry:'main',modules:{main:'function f(...,x)end'}}).diagnostics.some(d=>d.code==='syntax-error'));
 });
 
-test('compiled metadata keeps field presence, insertion order and nonfinite number values',()=>{
+test('compiled metadata keeps field presence, insertion order, signed zero and rejects nonfinite tolerances',()=>{
   for(const sourceMap of [false,true]) {
     const source='-- 雪😀\r\nfunction onTick()end';
     const result=compiler.minify(source,{sourceMap,targetSize:8192,numericMode:'tolerant',numericTolerance:{abs:-0,rel:0.01}});
@@ -127,10 +127,10 @@ test('compiled metadata keeps field presence, insertion order and nonfinite numb
       assert.equal(JSON.parse(result.map).sourcesContent[0],source);
       compiler.validateSourceMap(result.code,result.map);
     }
-    for(const abs of [Infinity,-Infinity,NaN]) {
+    for(const abs of [Infinity,-Infinity,NaN,-0.01]) {
       const unusual=compiler.minify(source,{sourceMap,targetSize:8192,numericMode:'tolerant',numericTolerance:{abs,rel:0.01}});
-      assert.equal(unusual.ok,true);assert.ok(Object.is(unusual.assumptions.numericTolerance.abs,abs));
-      if(sourceMap)compiler.validateSourceMap(unusual.code,unusual.map);
+      assert.equal(unusual.ok,false);
+      assert.ok(unusual.diagnostics.some(d=>d.code==='invalid-options'));
     }
   }
 });

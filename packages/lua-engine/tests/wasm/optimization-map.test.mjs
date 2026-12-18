@@ -147,7 +147,7 @@ test('host-owned compiler RPC also supports validated optimization maps',async()
 
 
 test('a fully removed source keeps its concrete reasons without false executable mappings',()=>{
- const source='local unused=99 if not true then output.setNumber(1,7)end';
+ const source='local unused=99 if not true then G=7 end';
  const result=mapped(source);assert.equal(result.code,'');assert.deepEqual(result.details.mappings,[]);
  const reasons=result.details.dispositions.map(d=>result.details.reasons[d.reason]);
  assert.ok(reasons.some(r=>r.basis==='all-declared-bindings-unread-unwritten-and-initializers-movable'));
@@ -155,7 +155,7 @@ test('a fully removed source keeps its concrete reasons without false executable
 });
 
 test('loop body keywords map to do rather than the loop starting keyword',()=>{
- for(const source of ['while input.getBool(1)do output.setNumber(1,7)end','for i=1,8 do output.setNumber(i,i)end']){
+ for(const source of ['function onTick()while input.getBool(1)do output.setNumber(1,7)end end','function onTick()for i=1,8 do output.setNumber(i,i)end end']){
   const passToggles=Object.fromEntries(compiler.passIds().map(id=>[id,false]));
   const result=mapped(source,{passToggles,zeroCostNewlines:false});
   const {origin,mapping}=selected(result,'do');assert.equal(origin.precision,'token');assert.ok(mapping.copied);

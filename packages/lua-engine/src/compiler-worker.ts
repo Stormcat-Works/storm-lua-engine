@@ -1,11 +1,11 @@
 /** ホストが作成したWorker/MessagePortでcompiler専用RPCを使う薄い接続層。 */
 import {loadCompiler, type Compiler, type CompilerInitOptions} from './compiler.js';
-import type {AddonBuildOptions, AnalyzeOptions, CompileOptions, LuaProject, ProjectCompileOptions} from './compiler-types.js';
+import type {AddonBuildOptions, AnalyzeOptions, CompileOptions, ComponentBuildOptions, LuaProject, ProjectCompileOptions} from './compiler-types.js';
 
 /** Worker生成・終了はホストが所有します。接続時にもLua VMは作成しません。 */
 export interface CompilerEndpoint extends EventTarget { postMessage(message: unknown): void }
 const protocol = 'storm-lua-compiler-v1';
-type Operation = 'buildAddon' | 'validateSourceMap' | 'inspectSource' | 'stripDevelopment' | 'buildLifeboat' | 'minify' | 'build' | 'analyze' | 'scanProperties' | 'passIds' | 'passMetadata';
+type Operation = 'buildAddon' | 'buildComponent' | 'validateSourceMap' | 'inspectSource' | 'stripDevelopment' | 'buildLifeboat' | 'minify' | 'build' | 'analyze' | 'scanProperties' | 'passIds' | 'passMetadata';
 function record(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
@@ -33,7 +33,7 @@ export class CompilerWorkerClient {
     else pending.reject(new Error(typeof data['error'] === 'string' ? data['error'] : 'Invalid compiler Worker response'));
   };
   #error = (event: Event): void => {
-    this.dispose(new Error('message' in event && typeof event.message === 'string' ? event.message : 'Compiler Worker failed'));
+    this.dispose(new Error('message' in event && typeof event.message === 'string' && event.message ? event.message : 'Compiler Worker failed'));
   };
   private request<T>(operation: Operation, args: unknown[]): Promise<T> {
     if (this.#disposed) return Promise.reject(new Error('Compiler Worker client is disposed'));
@@ -46,6 +46,7 @@ export class CompilerWorkerClient {
     });
   }
   buildAddon(project: LuaProject, options: AddonBuildOptions = {}): Promise<ReturnType<Compiler['buildAddon']>> { return this.request('buildAddon', [project, options]); }
+  buildComponent(project: LuaProject, options: ComponentBuildOptions = {}): Promise<ReturnType<Compiler['buildComponent']>> { return this.request('buildComponent', [project, options]); }
   validateSourceMap(code: string, map: string): Promise<ReturnType<Compiler['validateSourceMap']>> { return this.request('validateSourceMap', [code, map]); }
   inspectSource(source: string): Promise<ReturnType<Compiler['inspectSource']>> { return this.request('inspectSource',[source]); }
   stripDevelopment(source: string): Promise<string> { return this.request('stripDevelopment',[source]); }
@@ -81,7 +82,11 @@ export function serveCompiler(endpoint: CompilerEndpoint, options: CompilerInitO
     void (async () => {
       try {
         if (!Array.isArray(data['args'])) throw new TypeError('Invalid compiler Worker arguments');
-        compiler ??= loadCompiler(options);
+        if (!compiler) {
+          const pending = loadCompiler(options);
+          compiler = pending;
+          pending.catch(() => { if (compiler === pending) compiler = undefined; });
+        }
         const api = await compiler;
         const args = data['args'];
         let result: unknown;
@@ -96,6 +101,7 @@ export function serveCompiler(endpoint: CompilerEndpoint, options: CompilerInitO
             if(typeof args[0] !== 'string') throw new TypeError('stripDevelopment requires text');
             result=api.stripDevelopment(args[0]); break;
           case 'buildAddon': result=api.buildAddon(args[0] as LuaProject,args[1] as AddonBuildOptions); break;
+          case 'buildComponent': result=api.buildComponent(args[0] as LuaProject,args[1] as ComponentBuildOptions); break;
           case 'buildLifeboat': result=api.buildLifeboat(args[0] as LuaProject,args[1] as ProjectCompileOptions); break;
           case 'minify':
             if (typeof args[0] !== 'string') throw new TypeError('minify source must be text');

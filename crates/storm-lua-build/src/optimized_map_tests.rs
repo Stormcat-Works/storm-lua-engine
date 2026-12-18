@@ -638,7 +638,7 @@ fn reformatting_map_json_preserves_fingerprint_validation() {
 #[test]
 fn removals_include_the_actual_elimination_checks_not_just_last_traversal() {
     for numeric_mode in [ApiNumericMode::Exact, ApiNumericMode::Tolerant] {
-        let source = "local unused=99 if not true then output.setNumber(1,7)end";
+        let source = "local unused=99 if not true then x=7 end";
         let result = compile(
             source,
             &ApiCompileOptions {

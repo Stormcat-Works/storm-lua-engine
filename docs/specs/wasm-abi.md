@@ -4,7 +4,7 @@
 
 ABI1、wasm32、little-endian。Lua実行はEmscripten、raster-onlyはunknown-unknown。exportsの正本リストは[wasm-exports.json](../../tools/wasm-exports.json)。runtimeはsle、rasterはsls prefixを使う。
 
-`abi_version`/`capabilities`で確認する。capability bitはraster=1、vehicle runtime=2、debug=4、addon=8、JS host services=16。標準Emscripten buildは31、raster-onlyは1。Native buildはJS host servicesのbitを持たない。`error_status/error_ptr/error_len`と`response_ptr/response_len`は診断の取得であり、直前のerrorをclearしない。他の通常operationはerrorをclearするので、cleanup前にerrorを読み取る。
+`abi_version`/`capabilities`で確認する。capability bitはraster=1、vehicle runtime=2、debug=4、addon=8、JS host services=16、component=32。標準Emscripten buildは63、raster-onlyは1。Native buildはJS host servicesのbitを持たない。`error_status/error_ptr/error_len`と`response_ptr/response_len`は診断の取得であり、直前のerrorをclearしない。他の通常operationはerrorをclearするので、cleanup前にerrorを読み取る。
 
 ## Fixed I/O
 
@@ -21,7 +21,7 @@ Rustの[IoBuffer](../../crates/storm-lua-spec/src/abi.rs)が正本。`cargo xtas
 
 ## Handles and buffers
 
-VM/raster handleは12bit slot+20bit generation。0は不正。disposeでgenerationを進め、世代を使い切ったslotはretireする。上限4095slotsで、古いhandleを再利用しない。runtime内のvehicleとaddonは同じregistryの別variantで、mode違いを検査する。AddonにI/O bufferは確保しない。registry borrowが競合する場合はBusy。異なるmoduleのhandleは使用しない。
+VM/raster handleは12bit slot+20bit generation。0は不正。disposeでgenerationを進め、世代を使い切ったslotはretireする。上限4095slotsで、古いhandleを再利用しない。runtime内のvehicle・addon・componentは同じregistryの別variantで、mode違いを検査する。Addon・ComponentにI/O bufferは確保しない。registry borrowが競合する場合はBusy。異なるmoduleのhandleは使用しない。
 
 `alloc(length)`は1〜16MiBのmodule-owned staging bufferを返す。総量64MiB、最大4096allocations。`dealloc(ptr)`は登録済みallocationのみを解放する。入力関数は登録済みpointerと論理lengthを検査し、任意のhost pointerをunsafeにdereferenceしない。空payloadは1byteを確保し論理length0で渡す。
 
@@ -58,7 +58,7 @@ decoderは全batchを検証してからsubmitする。raster adapterはUTF-8も�
 
 runtimeの`error_detail_ptr/error_detail_len`は、直前のerrorの[位置情報](runtime-host.md#エラーの位置)をUTF-8のJSONで返す。形は`{"stage":"syntax"|"runtime"|"timeout"|null,"location":{"chunk","line"}|null,"stack":[{"level","source","line","functionName"}]}`。位置情報がないerrorでは長さ0。寿命は`error_ptr/error_len`と同じで、次の通常operationがclearする。raster-onlyのmoduleはこのexportを持たない。
 
-property更新はbyte-label付きentry JSON。Numberは16桁f64 bits、Textはbyte配列。`sle_vehicle`の`setProperty`は同じ形のentryを1件、`removeProperty`はbyte配列のlabelを受け、削除はその項目があったかどうかをBooleanで返す。debugはaction付きJSONでbreakpoints/resume/requestPause/cancelPause/stack/locals/upvalues/watch/tableを表現する。resumeは任意のBoolean `carry`を受け取る。`breakable_lines`はloadと同じくソースとチャンク名のupload bufferを受け取り、行番号の配列をcold responseで返す。Vehicleの設定JSONの`pausePoll: true`は、同期host importへ`{"kind":"pausePoll"}`を送る問い合わせを有効にする。応答は1byteの0または1で、それ以外はhost errorとする。debugを含まないbuildは、これらをunsupportedで拒否する。i64/u64はdecimal string、f64はbits、Lua stringはbytes。cold response上限16MiB。
+property更新はbyte-label付きentry JSON。Numberは16桁f64 bits、Textはbyte配列。`sle_vehicle`の`setProperty`は同じ形のentryを1件、`removeProperty`はbyte配列のlabelを受け、削除はその項目があったかどうかをBooleanで返す。debugはaction付きJSONでbreakpoints/resume/requestPause/cancelPause/stack/locals/upvalues/watch/tableを表現する。resumeは任意のBoolean `carry`を受け取る。`breakable_lines`はloadと同じくソースとチャンク名のupload bufferを受け取り、行番号の配列をcold responseで返す。Vehicleの設定JSONの`pausePoll: true`は、同期host importへ`{"kind":"pausePoll"}`を送る問い合わせを有効にする。応答は1byteの0または1で、それ以外はhost errorとする。debugを含まないbuildは、これらをunsupportedで拒否する。i64/u64はdecimal string、f64はbits（addonの`properties`が返すsliderの`minBits`/`maxBits`/`incrementBits`/`defaultBits`も16桁IEEE 754 hex bitsで、有限値に限りABI v1後方互換の数値フィールド`min`/`max`/`increment`/`default`も併記し非有限値は省略する）、Lua stringはbytes。cold response上限16MiB。
 
 ## Threading
 

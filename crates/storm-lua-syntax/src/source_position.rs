@@ -25,13 +25,25 @@ pub struct LineIndex<'a> {
 impl<'a> LineIndex<'a> {
     /// Index line starts without normalizing the source or its line endings.
     pub fn new(text: &'a str) -> Self {
+        let bytes = text.as_bytes();
         if text.is_ascii() {
-            let bytes = text.as_bytes();
             let mut starts = Vec::with_capacity(1 + bytes.len() / 32);
             starts.push(0);
-            for (offset, &byte) in bytes.iter().enumerate() {
-                if byte == b'\n' {
-                    starts.push(offset + 1);
+            let mut i = 0;
+            while i < bytes.len() {
+                let byte = bytes[i];
+                if matches!(byte, b'\n' | b'\r') {
+                    if i + 1 < bytes.len()
+                        && matches!(bytes[i + 1], b'\n' | b'\r')
+                        && bytes[i + 1] != byte
+                    {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    starts.push(i);
+                } else {
+                    i += 1;
                 }
             }
             return Self {
@@ -43,11 +55,24 @@ impl<'a> LineIndex<'a> {
         let mut starts = vec![0];
         let mut utf8_excess = Vec::new();
         let mut excess = 0;
+        let mut skip_next_newline = false;
         for (offset, ch) in text.char_indices() {
-            if ch == '\n' {
-                starts.push(offset + 1);
+            if skip_next_newline {
+                skip_next_newline = false;
+                continue;
             }
-            if !ch.is_ascii() {
+            if ch == '\n' || ch == '\r' {
+                let byte = ch as u8;
+                if offset + 1 < bytes.len()
+                    && matches!(bytes[offset + 1], b'\n' | b'\r')
+                    && bytes[offset + 1] != byte
+                {
+                    skip_next_newline = true;
+                    starts.push(offset + 2);
+                } else {
+                    starts.push(offset + 1);
+                }
+            } else if !ch.is_ascii() {
                 excess += ch.len_utf8() - ch.len_utf16();
                 utf8_excess.push((offset + ch.len_utf8(), excess));
             }
@@ -150,6 +175,32 @@ mod tests {
         assert_eq!(index.byte_offset(1, 6), None);
         assert_eq!(index.byte_offset(3, 1), None);
         assert_eq!(LineIndex::new("").byte_position(0), Some((1, 1)));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn line_index_matches_lexer_for_cr_lf_crlf_lfcr_and_unicode_whitespace() {
+        for src in [
+            "a=1\rb=2\n\rc=3",
+            "a=1\r\nb=2\rc=3\n\rd=4\ne=5",
+            "\u{3000}a=1\r\u{feff}b=2\n\r\u{3000}c=3",
+        ] {
+            let index = LineIndex::new(src);
+            let tokens = crate::lexer::Lexer::new(src).all().unwrap();
+            for tok in tokens {
+                if tok.k == crate::lexer::TokenKind::Eof {
+                    continue;
+                }
+                assert_eq!(
+                    index.byte_position(tok.p),
+                    Some((tok.line, tok.col)),
+                    "mismatch for token {:?} at byte {} in {:?}",
+                    tok.v,
+                    tok.p,
+                    src
+                );
+            }
+        }
     }
 }
 

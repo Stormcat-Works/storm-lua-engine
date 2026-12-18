@@ -58,9 +58,9 @@ function tableValue(input:unknown):ReturnType<typeof luaTable> {
 function bytesValue(input:unknown):Uint8Array {if(!(input instanceof Uint8Array))throw new TypeError('バイト列が必要です');return input;}
 
 export class PlaygroundSession {
-  #runtime?: Promise<LuaEngine>;
-  #compiler?: Promise<Compiler>;
-  #raster?: Promise<RasterEngine>;
+  #runtime: Promise<LuaEngine> | undefined;
+  #compiler: Promise<Compiler> | undefined;
+  #raster: Promise<RasterEngine> | undefined;
   readonly #vms = new Map<string, Vm>();
   readonly #rasters = new Map<string, Raster>();
   readonly #logs: {id:string;source:string;bytes:Uint8Array}[]=[];
@@ -68,9 +68,33 @@ export class PlaygroundSession {
   #disposed=false;
   #mapped?:MappedExecution;
   constructor(private readonly init:SessionInit) {}
-  private runtime():Promise<LuaEngine> { return this.#runtime ??= loadRuntime(this.init.runtime); }
-  private compiler():Promise<Compiler> { return this.#compiler ??= loadCompiler(this.init.compiler); }
-  private renderer():Promise<RasterEngine> { return this.#raster ??= loadRaster(this.init.raster); }
+  private runtime():Promise<LuaEngine> {
+    if (!this.#runtime) {
+      const pending = loadRuntime(this.init.runtime);
+      this.#runtime = pending;
+      pending.catch(() => { if (this.#runtime === pending) this.#runtime = undefined; });
+      return pending;
+    }
+    return this.#runtime;
+  }
+  private compiler():Promise<Compiler> {
+    if (!this.#compiler) {
+      const pending = loadCompiler(this.init.compiler);
+      this.#compiler = pending;
+      pending.catch(() => { if (this.#compiler === pending) this.#compiler = undefined; });
+      return pending;
+    }
+    return this.#compiler;
+  }
+  private renderer():Promise<RasterEngine> {
+    if (!this.#raster) {
+      const pending = loadRaster(this.init.raster);
+      this.#raster = pending;
+      pending.catch(() => { if (this.#raster === pending) this.#raster = undefined; });
+      return pending;
+    }
+    return this.#raster;
+  }
   private id(command:Command):string { return text(command['id'] ?? 'main','id'); }
   private vm(command:Command):Vm {
     const vm=this.#vms.get(this.id(command));if(!vm)throw new Error('指定したVMは作成されていません');return vm;
@@ -180,7 +204,7 @@ export class PlaygroundSession {
       case 'tick': {
         const vm=this.vm(command);let outcome:unknown='missing';
         const count=integer(command['count']??1,1,4096);
-        for(let i=0;i<count;i++){outcome=vm.mode==='vehicle'?vm.tick():vm.tick(integer(command['gameTicks']??1,1,4294967295));if(outcome==='suspended')break;}
+        for(let i=0;i<count;i++){outcome=vm.mode==='vehicle'?vm.tick():vm.tick(integer(command['gameTicks']??1,-2147483648,2147483647));if(outcome==='suspended')break;}
         return {outcome,...(vm.mode==='vehicle'?{io:this.io(vm)}:{})};
       }
       case 'io': {

@@ -69,6 +69,16 @@ use storm_lua_syntax::ast_utils;
 /// Pure host reads that may be hoisted, with their literal-argument and
 /// callback-phase rules (v0.5.0 `E4`: `input.*` throws outside `onTick`,
 /// `screen.*` throws outside `onDraw`, `property.*` has no phase restriction).
+/// Stormworks `input.getNumber`/`input.getBool` channel arguments must be
+/// integer-valued; non-integers throw at runtime, so they must not be hoisted
+/// out of a potentially zero-trip loop.
+fn integer_literal(text: &str) -> bool {
+    text.parse::<f64>()
+        .map(|v| v.is_finite() && v.fract() == 0.0 && v.abs() < 9223372036854775808.0)
+        .unwrap_or(false)
+        || storm_lua_syntax::numeric::integer_literal_value(text).is_some()
+}
+
 fn pure_read_key(
     source: &Ast,
     builtin: &str,
@@ -83,6 +93,9 @@ fn pure_read_key(
             let Node::Num(text) = source.node(args[0]) else {
                 return None;
             };
+            if !integer_literal(text) {
+                return None;
+            }
             Some(format!("{builtin}({text})"))
         }
         "property.getNumber" | "property.getBool" | "property.getText" => {
@@ -120,7 +133,7 @@ fn math_arity_ok(builtin: &str, nargs: usize) -> bool {
         | "math.cosh" | "math.deg" | "math.exp" | "math.floor" | "math.log10" | "math.rad"
         | "math.sin" | "math.sinh" | "math.sqrt" | "math.tan" | "math.tanh" => nargs == 1,
         "math.log" => nargs == 1 || nargs == 2,
-        "math.atan2" | "math.fmod" | "math.pow" => nargs == 2,
+        "math.atan2" | "math.pow" => nargs == 2,
         "math.max" | "math.min" => nargs >= 1,
         _ => false,
     }
@@ -760,13 +773,58 @@ impl<'a> Transformer<'a> {
         }
     }
 
+    /// Returns true if inserting a `local` declaration immediately before
+    /// `statements[idx]` would violate Lua 5.3's rule forbidding a `goto` from
+    /// jumping into the scope of a local variable (i.e. an earlier `goto L`
+    /// jumps forward over `idx` to a `::L::` in this block that is followed by
+    /// at least one non-label statement, or any trailing label inside a
+    /// `repeat ... until` body whose `until` condition executes in that scope).
+    fn goto_crosses_index(&self, statements: &[NodeId], idx: usize, is_repeat_body: bool) -> bool {
+        let mut future_labels = HashSet::new();
+        for (j, stmt) in statements.iter().enumerate().skip(idx + 1) {
+            if let Node::Label(sym) = self.source.node(*stmt) {
+                let has_following_stmt = is_repeat_body
+                    || statements[j + 1..]
+                        .iter()
+                        .any(|later| !matches!(self.source.node(*later), Node::Label(_)));
+                if has_following_stmt {
+                    future_labels.insert(*sym);
+                }
+            }
+        }
+        if future_labels.is_empty() {
+            return false;
+        }
+        let mut crosses = false;
+        for stmt in &statements[..idx] {
+            if crosses {
+                break;
+            }
+            walk_full(self.source, *stmt, &mut |node| {
+                if !crosses {
+                    if let Node::Goto(sym) = self.source.node(node) {
+                        if future_labels.contains(sym) {
+                            crosses = true;
+                        }
+                    }
+                }
+            });
+        }
+        crosses
+    }
+
     fn transform_block(&mut self, block: NodeId) {
+        self.transform_block_inner(block, false);
+    }
+
+    fn transform_block_inner(&mut self, block: NodeId, is_repeat_body: bool) {
         let Node::Block(statements) = self.source.node(block).clone() else {
             return;
         };
         let mut rewritten = Vec::with_capacity(statements.len());
-        for statement in &statements {
-            rewritten.append(&mut self.transform_statement(*statement));
+        for (idx, statement) in statements.iter().enumerate() {
+            let allow_hoist = !self.goto_crosses_index(&statements, idx, is_repeat_body);
+            rewritten.append(&mut self.transform_statement(*statement, allow_hoist));
         }
         if rewritten != statements {
             self.output
@@ -775,7 +833,7 @@ impl<'a> Transformer<'a> {
         }
     }
 
-    fn transform_statement(&mut self, statement: NodeId) -> Vec<NodeId> {
+    fn transform_statement(&mut self, statement: NodeId, allow_hoist: bool) -> Vec<NodeId> {
         match self.source.node(statement).clone() {
             Node::Block(_) => {
                 self.transform_block(statement);
@@ -785,8 +843,12 @@ impl<'a> Transformer<'a> {
                 self.transform_block(body);
                 vec![statement]
             }
-            Node::While(condition, body) => self.transform_loop(statement, &[condition], body),
-            Node::Repeat(body, condition) => self.transform_loop(statement, &[condition], body),
+            Node::While(condition, body) => {
+                self.transform_loop(statement, &[condition], body, allow_hoist)
+            }
+            Node::Repeat(body, condition) => {
+                self.transform_loop(statement, &[condition], body, allow_hoist)
+            }
             Node::If(arms, otherwise) => {
                 for arm in arms {
                     self.transform_expr(arm.cond);
@@ -802,9 +864,11 @@ impl<'a> Transformer<'a> {
                 if let Some(step) = step {
                     headers.push(step);
                 }
-                self.transform_loop(statement, &headers, body)
+                self.transform_loop(statement, &headers, body, allow_hoist)
             }
-            Node::Forin(_, expressions, body) => self.transform_loop(statement, &expressions, body),
+            Node::Forin(_, expressions, body) => {
+                self.transform_loop(statement, &expressions, body, allow_hoist)
+            }
             Node::Funcstat(target, function) => {
                 self.transform_expr(target);
                 if let Node::Function(params, _, body) = self.source.node(function).clone() {
@@ -854,6 +918,7 @@ impl<'a> Transformer<'a> {
         statement: NodeId,
         headers: &[NodeId],
         body: NodeId,
+        allow_hoist: bool,
     ) -> Vec<NodeId> {
         // Top-down claiming: analyze this loop before transforming its
         // body, so it claims invariant reads in its whole subtree
@@ -862,7 +927,9 @@ impl<'a> Transformer<'a> {
         // so each occurrence hoists at most once, to the outermost loop.
         // When this loop is disqualified, nothing is claimed and the
         // body transform below still lets inner loops hoist on their own.
-        let groups = {
+        let groups = if !allow_hoist {
+            None
+        } else {
             // Ancestor bindings: the chunk block plus every enclosing
             // function body. A name inside a loop can resolve to an
             // ancestor binding only when that binding is in scope at
@@ -959,7 +1026,10 @@ impl<'a> Transformer<'a> {
         for header in headers {
             self.transform_expr(*header);
         }
-        self.transform_block(body);
+        self.transform_block_inner(
+            body,
+            matches!(self.source.node(statement), Node::Repeat(..)),
+        );
         hoists.push(statement);
         hoists
     }
@@ -1561,5 +1631,20 @@ mod tests {
             "local function step(n) local s=0 for i=1,n do s=s+input.getNumber(1) end return s end function onTick() output.setNumber(1,step(3)) end",
         );
         assert_eq!(hoisted_tick_helper, 1);
+    }
+
+    #[test]
+    fn skips_hoist_when_goto_crosses_to_trailing_label_in_repeat_body() {
+        let (_, hoisted) = run(
+            "function onTick() repeat if input.getBool(1) then goto done end for i=1,10 do y=input.getNumber(1) end ::done:: until true end",
+        );
+        assert_eq!(hoisted, 0);
+    }
+
+    #[test]
+    fn does_not_hoist_math_fmod_out_of_loop() {
+        let (_, hoisted) =
+            run("function onTick() local a,b=1,0 for i=1,0 do x=math.fmod(a,b) end end");
+        assert_eq!(hoisted, 0);
     }
 }

@@ -117,17 +117,13 @@ impl Vm {
             let name = match name {
                 Value::String(value) => value.to_str()?.to_owned(),
                 _ => {
-                    return Err(mlua::Error::external(VmError::new(
-                        ErrorKind::InvalidArgument,
-                        "require name must be a UTF-8 string",
-                    )))
+                    return Err(mlua::Error::RuntimeError(
+                        "require name must be a UTF-8 string".into(),
+                    ))
                 }
             };
             if name.is_empty() || name.len() > 1024 || name.contains('\0') {
-                return Err(mlua::Error::external(VmError::new(
-                    ErrorKind::InvalidArgument,
-                    "invalid require name",
-                )));
+                return Err(mlua::Error::RuntimeError("invalid require name".into()));
             }
             if count.get() >= MAX_REQUIRED_CHUNKS {
                 return Err(mlua::Error::external(VmError::new(

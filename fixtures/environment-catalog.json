@@ -1,4 +1,13 @@
 {
+  "addonUnavailableCrossEnv": [
+    "screen",
+    "output",
+    "input",
+    "map",
+    "async",
+    "parser",
+    "component"
+  ],
   "componentCallbacks": [
     "onParse",
     "onAddToSimulation",
@@ -20,6 +29,16 @@
     "tonumber",
     "tostring",
     "type"
+  ],
+  "componentUnavailableCrossEnv": [
+    "server",
+    "g_savedata",
+    "property",
+    "screen",
+    "output",
+    "input",
+    "map",
+    "async"
   ],
   "default": "game",
   "extendedFunctions": [
@@ -62,7 +81,12 @@
     "coroutine",
     "collectgarbage",
     "package",
-    "_G"
+    "_G",
+    "utf8",
+    "_VERSION",
+    "setfenv",
+    "getfenv",
+    "bit32"
   ],
   "profiles": [
     "game",
@@ -94,5 +118,12 @@
     "self",
     "debug",
     "async"
+  ],
+  "vehicleUnavailableCrossEnv": [
+    "server",
+    "matrix",
+    "g_savedata",
+    "parser",
+    "component"
   ]
 }

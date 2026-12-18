@@ -5,13 +5,13 @@
 //! statements. Control flow, calls, ordered/throwing effects, target accesses,
 //! and dependency writes are barriers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::immutable_values::contains_fresh_reference;
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::{empty_effects, EffectAnalyzer};
 use storm_lua_analysis::resolver::{resolve, BindingId, Resolution};
-use storm_lua_syntax::ast::{Ast, Node, NodeId};
+use storm_lua_syntax::ast::{Ast, Node, NodeId, TableField};
 use storm_lua_syntax::print::Printer;
 use storm_lua_syntax::size::measure_size;
 
@@ -37,6 +37,24 @@ fn scoped_read_count(ast: &Ast, res: &Resolution, node: NodeId, bid: BindingId) 
 /// the capture position (e.g. a top-level global read from `onTick`).
 /// Hoisting a capture while such a read exists drops the definition the
 /// nested function still references, so callers must reject those bids.
+fn collect_total_read_counts(
+    ast: &Ast,
+    res: &Resolution,
+    node: NodeId,
+    out: &mut HashMap<BindingId, usize>,
+) {
+    if matches!(ast.node(node), Node::Name(_))
+        && !res.node_write.get(node as usize).copied().unwrap_or(false)
+    {
+        if let Some(bid) = res.node_bid.get(node as usize).copied().flatten() {
+            *out.entry(bid).or_default() += 1;
+        }
+    }
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
+        collect_total_read_counts(ast, res, child, out);
+    });
+}
+
 fn collect_nested_read_bids(
     ast: &Ast,
     res: &Resolution,
@@ -82,23 +100,90 @@ fn replace_read(
     bid: BindingId,
     expression: NodeId,
 ) -> NodeId {
+    replace_read_ctx(target, source, res, node, bid, expression, false)
+}
+
+fn replace_read_ctx(
+    target: &mut Ast,
+    source: &Ast,
+    res: &Resolution,
+    node: NodeId,
+    bid: BindingId,
+    expression: NodeId,
+    expanding: bool,
+) -> NodeId {
     if matches!(source.node(node), Node::Name(_))
         && !res.node_write.get(node as usize).copied().unwrap_or(false)
         && res.node_bid.get(node as usize).copied().flatten() == Some(bid)
     {
-        let replacement = clone_subtree(target, source, expression);
+        let mut replacement = clone_subtree(target, source, expression);
         target.nodes.relate_from(
             replacement,
             &source.nodes,
             node,
             "captured-single-use-hoisting",
         );
+        // The original variable held a single adjusted value; in an expanding
+        // slot (e.g. `{a}` or `f(1, a)`), parenthesize `...` or a call so it
+        // does not expand to multiple values.
+        if expanding && matches!(source.node(expression), Node::Vararg | Node::Call(..)) {
+            let origin = target.nodes.capture_origin(replacement);
+            let paren = target.push(Node::Paren(replacement));
+            target
+                .nodes
+                .finish_rewrite(paren, origin, "captured-single-use-single-value");
+            replacement = paren;
+        }
         return replacement;
     }
     let original = source.node(node).clone();
-    let (mapped, _) = storm_lua_syntax::ast_utils::map_children(&original, &mut |child| {
-        replace_read(target, source, res, child, bid, expression)
-    });
+    let mapped = match original {
+        Node::Call(callee, args, method) => {
+            let new_callee = replace_read_ctx(target, source, res, callee, bid, expression, false);
+            let last_idx = args.len().saturating_sub(1);
+            let new_args = args
+                .into_iter()
+                .enumerate()
+                .map(|(i, arg)| {
+                    replace_read_ctx(target, source, res, arg, bid, expression, i == last_idx)
+                })
+                .collect();
+            Node::Call(new_callee, new_args, method)
+        }
+        Node::Table(fields) => {
+            let last_idx = fields.len().saturating_sub(1);
+            let new_fields = fields
+                .into_iter()
+                .enumerate()
+                .map(|(i, field)| match field {
+                    TableField::Arr(v) => TableField::Arr(replace_read_ctx(
+                        target,
+                        source,
+                        res,
+                        v,
+                        bid,
+                        expression,
+                        i == last_idx,
+                    )),
+                    TableField::Name(k, v) => TableField::Name(
+                        k,
+                        replace_read_ctx(target, source, res, v, bid, expression, false),
+                    ),
+                    TableField::KVar(k, v) => TableField::KVar(
+                        replace_read_ctx(target, source, res, k, bid, expression, false),
+                        replace_read_ctx(target, source, res, v, bid, expression, false),
+                    ),
+                })
+                .collect();
+            Node::Table(new_fields)
+        }
+        other => {
+            let (m, _) = storm_lua_syntax::ast_utils::map_children(&other, &mut |child| {
+                replace_read_ctx(target, source, res, child, bid, expression, false)
+            });
+            m
+        }
+    };
     let cloned = target.push(mapped);
     // A clone, not a replacement: replaced subtrees shift later child IDs,
     // so the value-equality fast path in `derive_from` would miss almost
@@ -135,6 +220,7 @@ fn statement_size(ast: &Ast, statement: NodeId) -> usize {
     Printer::new(ast, false).stat_public(statement).len()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transform_node(
     target: &mut Ast,
     source: &Ast,
@@ -143,6 +229,7 @@ fn transform_node(
     node: NodeId,
     hoisted: &mut usize,
     nested_read_bids: &HashSet<BindingId>,
+    total_read_counts: &HashMap<BindingId, usize>,
 ) -> NodeId {
     if matches!(source.node(node), Node::Block(_)) {
         return transform_block(
@@ -153,6 +240,7 @@ fn transform_node(
             node,
             hoisted,
             nested_read_bids,
+            total_read_counts,
         );
     }
     let original = source.node(node).clone();
@@ -165,6 +253,7 @@ fn transform_node(
             child,
             hoisted,
             nested_read_bids,
+            total_read_counts,
         )
     });
     target
@@ -173,6 +262,7 @@ fn transform_node(
     node
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transform_block(
     target: &mut Ast,
     source: &Ast,
@@ -181,6 +271,7 @@ fn transform_block(
     block: NodeId,
     hoisted: &mut usize,
     nested_read_bids: &HashSet<BindingId>,
+    total_read_counts: &HashMap<BindingId, usize>,
 ) -> NodeId {
     let Node::Block(statements) = source.node(block).clone() else {
         unreachable!("transform_block requires block")
@@ -196,6 +287,7 @@ fn transform_block(
                 statement,
                 hoisted,
                 nested_read_bids,
+                total_read_counts,
             )
         })
         .collect::<Vec<_>>();
@@ -318,7 +410,11 @@ fn transform_block(
         // capture (globals are visible everywhere; locals become upvalues),
         // and the same-block scan above cannot see those reads. Hoisting
         // would drop the definition the nested function references.
-        if nested_read_bids.contains(&bid) {
+        // Reject if `bid` is read anywhere outside the single use at `use_at`
+        // (including after an enclosing `if`/`do`/loop block, on another loop
+        // iteration, in sibling scopes, or inside nested functions).
+        if nested_read_bids.contains(&bid) || total_read_counts.get(&bid).copied().unwrap_or(0) != 1
+        {
             from += 1;
             continue;
         }
@@ -369,6 +465,8 @@ pub fn hoist_captured_single_uses_with_options(
     let mut hoisted = 0usize;
     let mut nested_read_bids = HashSet::new();
     collect_nested_read_bids(&source, &res, root, false, &mut nested_read_bids);
+    let mut total_read_counts = HashMap::new();
+    collect_total_read_counts(&source, &res, root, &mut total_read_counts);
     let out = transform_block(
         ast,
         &source,
@@ -377,6 +475,7 @@ pub fn hoist_captured_single_uses_with_options(
         root,
         &mut hoisted,
         &nested_read_bids,
+        &total_read_counts,
     );
     PassResult {
         root: out,
@@ -498,7 +597,7 @@ mod tests {
         let out = output("while true do a=123 break b=a end");
         assert!(out.contains("a=123"), "{out}");
         assert!(out.contains("b=a"), "{out}");
-        let out = output("function f() a=123 return 1 b=a end");
+        let out = output("function f() a=123 do return 1 end b=a end");
         assert!(out.contains("a=123"), "{out}");
         assert!(out.contains("b=a"), "{out}");
     }
@@ -507,5 +606,15 @@ mod tests {
     fn global_copy_chain_without_nested_read_still_hoists() {
         let out = output("delayfix=123 roy=1 timer=delayfix");
         assert_eq!(out, "timer=123 roy=1");
+    }
+
+    #[test]
+    fn parenthesizes_hoisted_vararg_in_expanding_table_slot() {
+        let out = output("local function f(...) local a,x,b a=... x=1 b={a} return b,x end");
+        assert!(
+            out.contains("b={(...)}") || (out.contains("a=...") && out.contains("b={a}")),
+            "{out}"
+        );
+        assert!(!out.contains("b={...}"), "{out}");
     }
 }

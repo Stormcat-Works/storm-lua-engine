@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.6.0 — 2026-12-18
+
+### 非互換・厳格化を伴う変更
+
+- コンパイラ／解析器の環境カタログを実ゲームバイナリ検証結果に合わせ、`GAME_UNAVAILABLE` へ `utf8` / `_VERSION` / `setfenv` / `getfenv` / `bit32` を追加し、Vehicle / Addon / Component 間のクロス環境利用不可グローバル（例: Vehicle での `server` / `matrix` / `g_savedata` / `parser` / `component` 等）を検出対象とした（`packages/lua-engine/src/environment-catalog.ts`・`fixtures/environment-catalog.json` 同期済み）。
+- 単一ファイル `compile()`（`EnvironmentProfile::Game`）および複数モジュール `compile_project()` / `compile_lifeboat()` で、`output.*` / `screen.*` / `input.*` のフェーズ違反（エイリアス・返却テーブル・フィールド代入・エスケープクロージャ経由を含む）を厳格にエラー化するよう統一した。従来暗黙に通過していたフェーズ違反コードは `Game` プロファイルでエラーとなる（検証用途では `EnvironmentProfile::Extended` を使用）。
+- `ApiCompileOptions` の `search_beam_width`（非有限値：`NaN`・`±Infinity`、有限な範囲外値は従来どおり `1..=16` へ丸め）および `numeric_tolerance`（負値・非有限値）の不正値を検証時に診断コード `invalid-options` のエラーとして拒否するよう変更した。
+- WASM ABI の Addon `MenuProperty::Slider` ワイヤ表現を拡張し、`minBits` / `maxBits` / `incrementBits` / `defaultBits`（16桁 IEEE 754 hex bits）を追加して `NaN` / `±Infinity` / `-0.0` を欠損なく往復できるよう改善した。有限値に限り ABI v1 後方互換の数値フィールド `min` / `max` / `increment` / `default` も併記し、非有限値では省略する（TS アダプタは旧来の有限値フィールドへのフォールバックを維持、`docs/specs/wasm-abi.md` 更新済み）。
+
+### 追加
+
+- TypeScript SDK の `CompilerWorkerClient` および `serveCompiler` に `buildComponent` 操作を追加した。また、`serveCompiler` で `loadCompiler()` が失敗した際に失敗済み Promise をキャッシュ解除して後続リクエストで再試行できるよう改善した。
+
+### 修正
+
+- **解析器（`storm-lua-analysis`）**: 多値返却初期化（`local a, f = make()`）や条件付き `function f()` への誤った純粋関数サマリ付与、`_ENV` 再束縛のレキシカルスコープ外への波及、`(_ENV).require` / `local _ENV = {require = require}` による `require` 検査すり抜け、混在テーブル・モジュール返却テーブルでのフェーズ誤検知およびすり抜け、テーブルキーでのビルトインルートエスケープ、コロン呼び出し・ループ／`goto`・非数値 `for` の副作用判定漏れ、動的 `property` 集計漏れ、未使用 ambient 衝突判定を修正。
+- **ビルド／リンカ（`storm-lua-build`）**: UTF-8 BOM・CR/LFCR 改行コードの取り扱い、LifeBoat の正規化ロードキー・可変長引数と戻り値（エントリーローダーの `return` と `...` 引き渡し）の保持、セクション境界 Lua パターン解析、ソースマップ合成・位置対応の境界バグを修正。
+- **最適化／ミニファイア（`storm-lua-minify`）**: `scratch_coalescing`（途中の副作用・テーブル／クロージャのオブジェクト同一性・並列代入の重複ターゲット）、`single_member_cache` / `loop_invariant`（`goto` スコープ越え巻き上げ防止）、`interval_shifting`（`math.huge` / `i64` ラップアラウンド）、`literal_folding` / `available_expressions` / `inline_functions` / `callback_slots` / `captured_use` / `color_unpack` / `conditionals` / `final_stores` / `induction_values` / `locals` / `multiplicative_carriers` / `omit_arguments` の意味変化バグを包括修正。
+- **字句・構文（`storm-lua-syntax`）**: エスケープ・数値・コメント・長い文字列・プリンタ・サイズ計算・ソース位置計算の境界バグを修正。
+- **VM / Component / Addon / Raster / App（`storm-lua-vm`, `storm-lua-component`, `storm-lua-addon`, `storm-screen-raster`, `app`）**: 方言書き換え・同期ランナーのパリティ・デバッガ・matrix・ラスタライザ・Playground のマッピング実行／セッション処理の不具合を修正。
+
 ## 0.5.1 — 2026-12-01
 
 ### 修正

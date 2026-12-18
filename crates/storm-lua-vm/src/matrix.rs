@@ -86,7 +86,7 @@ pub fn read_matrix(lua: &Lua, value: &Value) -> BackendResult<[f64; 16]> {
         }
     };
     let mut m = [0.0_f64; 16];
-    let mut count = 0_usize;
+    let mut seen: u16 = 0;
     for pair in table.pairs::<Value, Value>() {
         let (key, element) = pair?;
         let index = match &key {
@@ -112,10 +112,15 @@ pub fn read_matrix(lua: &Lua, value: &Value) -> BackendResult<[f64; 16]> {
                 )))
             }
         };
-        m[(index as usize) - 1] = element;
-        count += 1;
+        let slot = (index as usize) - 1;
+        let bit = 1_u16 << slot;
+        if seen & bit != 0 {
+            return Err(invalid("bad matrix size"));
+        }
+        seen |= bit;
+        m[slot] = element;
     }
-    if count != 16 {
+    if seen != u16::MAX {
         return Err(invalid("bad matrix size"));
     }
     Ok(m)
@@ -433,5 +438,39 @@ mod tests {
         for (a, b) in m.iter().zip(expected) {
             assert!((a - b).abs() < 1e-6, "{a} != {b}");
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn read_matrix_rejects_duplicate_coerced_keys_and_missing_slots() {
+        let lua = Lua::new();
+        let m1: Value = lua
+            .load(
+                r#"return {
+                    [1]=1, [2]=0, [3]=0, [4]=0,
+                    [5]=0, [6]=1, [7]=0, [8]=0,
+                    [9]=0, [10]=0, [11]=1, [12]=0,
+                    [13]=10, [14]=20, [15]=30,
+                    ["1"] = 99
+                }"#,
+            )
+            .eval()
+            .unwrap();
+        let err1 = read_matrix(&lua, &m1).unwrap_err().to_string();
+        assert!(err1.contains("bad matrix size"), "{err1}");
+
+        let m2: Value = lua
+            .load(
+                r#"return {
+                    [1]=1, ["1"]=2, ["01"]=3, ["001"]=4,
+                    ["1.0"]=5, ["1.00"]=6, [" 1"]=7, ["1 "]=8,
+                    ["+1"]=9, ["0x1"]=10, ["0X1"]=11, ["1e0"]=12,
+                    ["0.1e1"]=13, ["10e-1"]=14, ["0001"]=15, ["00001"]=16
+                }"#,
+            )
+            .eval()
+            .unwrap();
+        let err2 = read_matrix(&lua, &m2).unwrap_err().to_string();
+        assert!(err2.contains("bad matrix size"), "{err2}");
     }
 }

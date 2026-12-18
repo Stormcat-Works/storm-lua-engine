@@ -67,6 +67,9 @@ impl ScreenRaster {
     }
     /// Development viewport with an integer overflow margin.
     pub fn with_margin(width: u32, height: u32, margin: u32) -> Result<Self, ScreenError> {
+        if width == 0 || height == 0 {
+            return Err(ScreenError::InvalidSize);
+        }
         let twice = margin.checked_mul(2).ok_or(ScreenError::InvalidSize)?;
         let mut raster = Self::new(
             width.checked_add(twice).ok_or(ScreenError::InvalidSize)?,
@@ -1051,14 +1054,17 @@ impl ScreenRaster {
                 .margin
                 .checked_mul(2)
                 .ok_or(ScreenError::InvalidSize)?;
-            image
+            let logical_width = image
                 .width
                 .checked_sub(twice)
                 .ok_or(ScreenError::InvalidSize)?;
-            image
+            let logical_height = image
                 .height
                 .checked_sub(twice)
                 .ok_or(ScreenError::InvalidSize)?;
+            if logical_width == 0 || logical_height == 0 {
+                return Err(ScreenError::InvalidSize);
+            }
         }
         let len = (image.width as usize)
             .checked_mul(image.height as usize)
@@ -1375,6 +1381,68 @@ mod tests {
             &raster.pixels()[..4],
             &crate::blend::blend_pixel(Rgba8([200, 100, 50, 128]), Rgba8([0; 4])).0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn with_margin_rejects_zero_logical_dimensions() -> Result<(), ScreenError> {
+        assert!(matches!(
+            ScreenRaster::with_margin(0, 10, 5),
+            Err(ScreenError::InvalidSize)
+        ));
+        assert!(matches!(
+            ScreenRaster::with_margin(10, 0, 5),
+            Err(ScreenError::InvalidSize)
+        ));
+        assert!(matches!(
+            ScreenRaster::with_margin(0, 0, 5),
+            Err(ScreenError::InvalidSize)
+        ));
+        let ok = ScreenRaster::with_margin(1, 1, 5)?;
+        assert_eq!(ok.dimensions(), (11, 11));
+        assert_eq!(ok.margin(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn from_continuation_rejects_zero_logical_dimensions_with_margin() -> Result<(), ScreenError> {
+        let zero_logical_width = ScreenRasterContinuation {
+            width: 10,
+            height: 20,
+            margin: 5,
+            pixels: vec![0; 10 * 20 * 4],
+            color: [255; 4],
+            map_colors: [None; 8],
+        };
+        assert!(matches!(
+            ScreenRaster::from_continuation(zero_logical_width),
+            Err(ScreenError::InvalidSize)
+        ));
+
+        let zero_logical_height = ScreenRasterContinuation {
+            width: 20,
+            height: 10,
+            margin: 5,
+            pixels: vec![0; 20 * 10 * 4],
+            color: [255; 4],
+            map_colors: [None; 8],
+        };
+        assert!(matches!(
+            ScreenRaster::from_continuation(zero_logical_height),
+            Err(ScreenError::InvalidSize)
+        ));
+
+        let valid = ScreenRasterContinuation {
+            width: 12,
+            height: 12,
+            margin: 5,
+            pixels: vec![0; 12 * 12 * 4],
+            color: [255; 4],
+            map_colors: [None; 8],
+        };
+        let restored = ScreenRaster::from_continuation(valid)?;
+        assert_eq!(restored.dimensions(), (12, 12));
+        assert_eq!(restored.margin(), 5);
         Ok(())
     }
 }

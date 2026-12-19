@@ -11,7 +11,9 @@
 //!
 //! 標準機能の可否は単一ソース・プロジェクト双方の共通environment契約で検査する。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet as StdHashSet, VecDeque};
+
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::diagnostic::{codes, Diagnostic, Range, Severity};
 use crate::project::ModuleAnalysis;
@@ -49,7 +51,7 @@ fn diagnostic(
 fn unavailable_global_diagnostics(
     key: &str,
     analysis: &ModuleAnalysis,
-    written_globals: &HashSet<String>,
+    written_globals: &StdHashSet<String>,
     severity: Severity,
 ) -> Vec<Diagnostic> {
     crate::environment_checks::diagnostics(
@@ -478,14 +480,15 @@ fn propagate_linked_module_load_to_key(
 }
 
 fn build_phase_graph(ast: &Ast, res: &Resolution, root: NodeId) -> PhaseGraph {
-    let mut bindings: HashMap<FnKey, NodeId> = HashMap::new();
-    let mut ambiguous: HashSet<FnKey> = HashSet::new();
-    let mut invalidated_keys: HashSet<FnKey> = HashSet::new();
-    let mut invalidated_tables: HashSet<BindingId> = HashSet::new();
-    let mut controlled_fns: HashSet<NodeId> = HashSet::new();
-    let mut method_fns: HashSet<NodeId> = HashSet::new();
-    let mut linked_modules: HashMap<String, NodeId> = HashMap::new();
-    let mut fn_masks: HashMap<NodeId, u8> = HashMap::new();
+    let mut bindings: HashMap<FnKey, NodeId> = HashMap::default();
+    let mut ambiguous: HashSet<FnKey> = HashSet::default();
+    let mut invalidated_keys: HashSet<FnKey> = HashSet::default();
+    let mut invalidated_tables: HashSet<BindingId> = HashSet::default();
+    let mut controlled_fns: HashSet<NodeId> = HashSet::default();
+    let mut method_fns: HashSet<NodeId> = HashSet::default();
+    let mut linked_modules: HashMap<String, NodeId> = HashMap::default();
+    let mut fn_masks: HashMap<NodeId, u8> = HashMap::default();
+    let mut local_and_assign_nodes: Vec<NodeId> = Vec::new();
 
     // Pass 1: collect all function definitions, linked module wrappers, escaping
     // table/return closures, and direct callback definitions.
@@ -525,6 +528,7 @@ fn build_phase_graph(ast: &Ast, res: &Resolution, root: NodeId) -> PhaseGraph {
             mark_escaping_closures_controlled(ast, id, &mut controlled_fns);
         }
         Node::Local(_, es) => {
+            local_and_assign_nodes.push(id);
             let bids = &res.node_bids[id as usize];
             for (i, &bid) in bids.iter().enumerate() {
                 if let Some(&e) = es.get(i) {
@@ -582,6 +586,7 @@ fn build_phase_graph(ast: &Ast, res: &Resolution, root: NodeId) -> PhaseGraph {
             }
         }
         Node::Assign(vs, es) => {
+            local_and_assign_nodes.push(id);
             for (i, &v) in vs.iter().enumerate() {
                 if let Some(&e) = es.get(i) {
                     if let Some((mod_key, wrapper_fn)) = linked_module_reg_entry(ast, v, e) {
@@ -658,54 +663,58 @@ fn build_phase_graph(ast: &Ast, res: &Resolution, root: NodeId) -> PhaseGraph {
     });
 
     // Pass 2: fixpoint propagation for linked-module loads/re-exports.
-    for _ in 0..8 {
-        let mut changed = false;
-        walk(ast, root, &mut |id| match ast.node(id) {
-            Node::Local(_, es) => {
-                let bids = &res.node_bids[id as usize];
-                for (i, &e) in es.iter().enumerate() {
-                    let Some(&bid) = bids.get(i) else {
-                        continue;
-                    };
-                    if propagate_linked_module_load_to_key(
-                        ast,
-                        res,
-                        &linked_modules,
-                        &mut bindings,
-                        &mut ambiguous,
-                        &mut controlled_fns,
-                        FnKey::Binding(bid),
-                        e,
-                    ) {
-                        changed = true;
-                    }
-                }
-            }
-            Node::Assign(vs, es) => {
-                for (&v, &e) in vs.iter().zip(es.iter()) {
-                    if linked_module_reg_entry(ast, v, e).is_some() {
-                        continue;
-                    }
-                    if let Some(dst_key) = fn_key_of(ast, res, v) {
-                        if propagate_linked_module_load_to_key(
-                            ast,
-                            res,
-                            &linked_modules,
-                            &mut bindings,
-                            &mut ambiguous,
-                            &mut controlled_fns,
-                            dst_key,
-                            e,
-                        ) {
-                            changed = true;
+    if !linked_modules.is_empty() {
+        for _ in 0..8 {
+            let mut changed = false;
+            for &id in &local_and_assign_nodes {
+                match ast.node(id) {
+                    Node::Local(_, es) => {
+                        let bids = &res.node_bids[id as usize];
+                        for (i, &e) in es.iter().enumerate() {
+                            let Some(&bid) = bids.get(i) else {
+                                continue;
+                            };
+                            if propagate_linked_module_load_to_key(
+                                ast,
+                                res,
+                                &linked_modules,
+                                &mut bindings,
+                                &mut ambiguous,
+                                &mut controlled_fns,
+                                FnKey::Binding(bid),
+                                e,
+                            ) {
+                                changed = true;
+                            }
                         }
                     }
+                    Node::Assign(vs, es) => {
+                        for (&v, &e) in vs.iter().zip(es.iter()) {
+                            if linked_module_reg_entry(ast, v, e).is_some() {
+                                continue;
+                            }
+                            if let Some(dst_key) = fn_key_of(ast, res, v) {
+                                if propagate_linked_module_load_to_key(
+                                    ast,
+                                    res,
+                                    &linked_modules,
+                                    &mut bindings,
+                                    &mut ambiguous,
+                                    &mut controlled_fns,
+                                    dst_key,
+                                    e,
+                                ) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
-        });
-        if !changed {
-            break;
+            if !changed {
+                break;
+            }
         }
     }
 
@@ -734,67 +743,69 @@ fn build_phase_graph(ast: &Ast, res: &Resolution, root: NodeId) -> PhaseGraph {
     }
     for _ in 0..8 {
         let mut changed = false;
-        walk(ast, root, &mut |id| match ast.node(id) {
-            Node::Local(_, es) => {
-                let bids = &res.node_bids[id as usize];
-                for (i, &e) in es.iter().enumerate() {
-                    let Some(&bid) = bids.get(i) else {
-                        continue;
-                    };
-                    let eu = unwrap_parens(ast, e);
-                    if matches!(ast.node(eu), Node::Table(..)) {
-                        if bind_table_function_fields(
-                            ast,
-                            res,
-                            eu,
-                            bid,
-                            &mut callback_aliases,
-                            &mut callback_ambiguous,
-                            &mut controlled_fns,
-                        ) {
-                            changed = true;
-                        }
-                    } else if let Some(src_key) = fn_key_of(ast, res, eu) {
-                        if copy_fn_binding_and_fields(
-                            &mut callback_aliases,
-                            &mut callback_ambiguous,
-                            &src_key,
-                            FnKey::Binding(bid),
-                        ) {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            Node::Assign(vs, es) => {
-                for (&v, &e) in vs.iter().zip(es.iter()) {
-                    if linked_module_reg_entry(ast, v, e).is_some() {
-                        continue;
-                    }
-                    if let Some(dst_key) = fn_key_of(ast, res, v) {
+        for &id in &local_and_assign_nodes {
+            match ast.node(id) {
+                Node::Local(_, es) => {
+                    let bids = &res.node_bids[id as usize];
+                    for (i, &e) in es.iter().enumerate() {
+                        let Some(&bid) = bids.get(i) else {
+                            continue;
+                        };
                         let eu = unwrap_parens(ast, e);
-                        if let Some(src_key) = fn_key_of(ast, res, eu) {
+                        if matches!(ast.node(eu), Node::Table(..)) {
+                            if bind_table_function_fields(
+                                ast,
+                                res,
+                                eu,
+                                bid,
+                                &mut callback_aliases,
+                                &mut callback_ambiguous,
+                                &mut controlled_fns,
+                            ) {
+                                changed = true;
+                            }
+                        } else if let Some(src_key) = fn_key_of(ast, res, eu) {
                             if copy_fn_binding_and_fields(
                                 &mut callback_aliases,
                                 &mut callback_ambiguous,
                                 &src_key,
-                                dst_key,
+                                FnKey::Binding(bid),
                             ) {
                                 changed = true;
                             }
                         }
                     }
                 }
+                Node::Assign(vs, es) => {
+                    for (&v, &e) in vs.iter().zip(es.iter()) {
+                        if linked_module_reg_entry(ast, v, e).is_some() {
+                            continue;
+                        }
+                        if let Some(dst_key) = fn_key_of(ast, res, v) {
+                            let eu = unwrap_parens(ast, e);
+                            if let Some(src_key) = fn_key_of(ast, res, eu) {
+                                if copy_fn_binding_and_fields(
+                                    &mut callback_aliases,
+                                    &mut callback_ambiguous,
+                                    &src_key,
+                                    dst_key,
+                                ) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        });
+        }
         if !changed {
             break;
         }
     }
 
     // Seed callback re-assignments (`onTick = alias`, `onDraw = m.draw`, etc.) after alias fixpoint.
-    walk(ast, root, &mut |id| {
+    for &id in &local_and_assign_nodes {
         if let Node::Assign(vs, es) = ast.node(id) {
             for (v, &e) in vs.iter().zip(es.iter()) {
                 let seed_mask = if is_global_name(ast, res, *v, "onTick") {
@@ -815,7 +826,7 @@ fn build_phase_graph(ast: &Ast, res: &Resolution, root: NodeId) -> PhaseGraph {
                 }
             }
         }
-    });
+    }
 
     // Pass 3: propagate caller phases across the static call graph to fixpoint.
     let mut queue: VecDeque<NodeId> = VecDeque::new();
@@ -1072,7 +1083,7 @@ fn record_fn_return_values(
     fn_key: &FnKey,
     body: NodeId,
 ) -> bool {
-    let mut returned: HashMap<usize, AliasSlot> = HashMap::new();
+    let mut returned: HashMap<usize, AliasSlot> = HashMap::default();
     collect_returned_api_values(ast, res, aliases, body, &mut returned);
     let mut changed = false;
     for (idx, slot) in returned {
@@ -1215,8 +1226,8 @@ fn compute_api_aliases(ast: &Ast, res: &Resolution, root: NodeId) -> ApiAliases 
 
     let mut aliases = ApiAliases {
         bindings: vec![AliasSlot::Unset; res.bindings.len()],
-        fields: HashMap::new(),
-        fn_returns: HashMap::new(),
+        fields: HashMap::default(),
+        fn_returns: HashMap::default(),
         global_api_available,
     };
     for (bid, binding) in res.bindings.iter().enumerate().skip(1) {
@@ -1232,166 +1243,12 @@ fn compute_api_aliases(ast: &Ast, res: &Resolution, root: NodeId) -> ApiAliases 
         }
     }
 
-    let mut linked_modules: HashMap<String, NodeId> = HashMap::new();
-    walk(ast, root, &mut |id| {
-        if let Node::Assign(vs, es) = ast.node(id) {
-            for (v, &e) in vs.iter().zip(es.iter()) {
-                if let Some((mod_key, wrapper_fn)) = linked_module_reg_entry(ast, *v, e) {
-                    linked_modules.insert(mod_key, wrapper_fn);
-                }
-            }
-        }
-    });
-
-    for _ in 0..8 {
-        let mut changed = false;
-        walk(ast, root, &mut |id| match ast.node(id) {
-            Node::Local(_, es) => {
-                let bids = &res.node_bids[id as usize];
-                for (i, &bid) in bids.iter().enumerate() {
-                    if let Some(&e) = es.get(i) {
-                        if propagate_binding_api(ast, res, &linked_modules, &mut aliases, bid, e) {
-                            changed = true;
-                        }
-                        if let Node::Function(_, _, body) = ast.node(unwrap_parens(ast, e)) {
-                            if record_fn_return_values(
-                                ast,
-                                res,
-                                &mut aliases,
-                                &FnKey::Binding(bid),
-                                *body,
-                            ) {
-                                changed = true;
-                            }
-                        }
-                    } else if let Some(val) =
-                        eval_rhs_api_for_slot(ast, res, &linked_modules, &aliases, es, i)
-                    {
-                        if aliases.bindings[bid as usize].merge(val) {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            Node::Localfunc(_, fn_) => {
-                if let Some(bid) = res.node_bid[id as usize] {
-                    if let Node::Function(_, _, body) = ast.node(*fn_) {
-                        if record_fn_return_values(
-                            ast,
-                            res,
-                            &mut aliases,
-                            &FnKey::Binding(bid),
-                            *body,
-                        ) {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            Node::Funcstat(target, fn_) => {
-                if let Some(key) = fn_key_of(ast, res, *target) {
-                    if let Node::Function(_, _, body) = ast.node(*fn_) {
-                        if record_fn_return_values(ast, res, &mut aliases, &key, *body) {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            Node::Assign(vs, es) => {
-                for (i, &v) in vs.iter().enumerate() {
-                    let vu = unwrap_parens(ast, v);
-                    if let Some(&e) = es.get(i) {
-                        match ast.node(vu) {
-                            Node::Name(_) => {
-                                if let Some(bid) = res.node_bid[vu as usize] {
-                                    if propagate_binding_api(
-                                        ast,
-                                        res,
-                                        &linked_modules,
-                                        &mut aliases,
-                                        bid,
-                                        e,
-                                    ) {
-                                        changed = true;
-                                    }
-                                    if let Node::Function(_, _, body) =
-                                        ast.node(unwrap_parens(ast, e))
-                                    {
-                                        if record_fn_return_values(
-                                            ast,
-                                            res,
-                                            &mut aliases,
-                                            &FnKey::Binding(bid),
-                                            *body,
-                                        ) {
-                                            changed = true;
-                                        }
-                                    }
-                                }
-                            }
-                            Node::Index(obj, key, _) => {
-                                let obju = unwrap_parens(ast, *obj);
-                                if let (Node::Name(_), Some(fkey)) =
-                                    (ast.node(obju), static_index_key(ast, *key))
-                                {
-                                    if let Some(bid) = res.node_bid[obju as usize] {
-                                        if let Some(val) = eval_api_value(ast, res, &aliases, e) {
-                                            if aliases
-                                                .fields
-                                                .entry((bid, fkey))
-                                                .or_default()
-                                                .merge(val)
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else if let Some(val) =
-                        eval_rhs_api_for_slot(ast, res, &linked_modules, &aliases, es, i)
-                    {
-                        match ast.node(vu) {
-                            Node::Name(_) => {
-                                if let Some(bid) = res.node_bid[vu as usize] {
-                                    if aliases.bindings[bid as usize].merge(val) {
-                                        changed = true;
-                                    }
-                                }
-                            }
-                            Node::Index(obj, key, _) => {
-                                let obju = unwrap_parens(ast, *obj);
-                                if let (Node::Name(_), Some(fkey)) =
-                                    (ast.node(obju), static_index_key(ast, *key))
-                                {
-                                    if let Some(bid) = res.node_bid[obju as usize] {
-                                        if aliases.fields.entry((bid, fkey)).or_default().merge(val)
-                                        {
-                                            changed = true;
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            _ => {}
-        });
-        if !changed {
-            break;
-        }
-    }
-
-    // Count whole-binding non-nil writes so single-initialization tables like
-    // `local t = {}; t.set = output.setNumber` keep their field aliases while
-    // reassigned tables (`t = { other = 1 }` / `t = {}`) invalidate omitted keys.
+    let mut linked_modules: HashMap<String, NodeId> = HashMap::default();
     let mut whole_binding_writes: Vec<usize> = vec![0; res.bindings.len()];
+    let mut stmt_nodes: Vec<NodeId> = Vec::new();
     walk(ast, root, &mut |id| match ast.node(id) {
         Node::Local(_, es) => {
+            stmt_nodes.push(id);
             let bids = &res.node_bids[id as usize];
             for (i, &bid) in bids.iter().enumerate() {
                 if let Some(&e) = es.get(i) {
@@ -1404,6 +1261,12 @@ fn compute_api_aliases(ast: &Ast, res: &Resolution, root: NodeId) -> ApiAliases 
             }
         }
         Node::Assign(vs, es) => {
+            stmt_nodes.push(id);
+            for (v, &e) in vs.iter().zip(es.iter()) {
+                if let Some((mod_key, wrapper_fn)) = linked_module_reg_entry(ast, *v, e) {
+                    linked_modules.insert(mod_key, wrapper_fn);
+                }
+            }
             for (i, &v) in vs.iter().enumerate() {
                 let vu = unwrap_parens(ast, v);
                 if let Node::Name(_) = ast.node(vu) {
@@ -1418,8 +1281,168 @@ fn compute_api_aliases(ast: &Ast, res: &Resolution, root: NodeId) -> ApiAliases 
                 }
             }
         }
+        Node::Localfunc(..) | Node::Funcstat(..) => {
+            stmt_nodes.push(id);
+        }
         _ => {}
     });
+
+    for _ in 0..8 {
+        let mut changed = false;
+        for &id in &stmt_nodes {
+            match ast.node(id) {
+                Node::Local(_, es) => {
+                    let bids = &res.node_bids[id as usize];
+                    for (i, &bid) in bids.iter().enumerate() {
+                        if let Some(&e) = es.get(i) {
+                            if propagate_binding_api(
+                                ast,
+                                res,
+                                &linked_modules,
+                                &mut aliases,
+                                bid,
+                                e,
+                            ) {
+                                changed = true;
+                            }
+                            if let Node::Function(_, _, body) = ast.node(unwrap_parens(ast, e)) {
+                                if record_fn_return_values(
+                                    ast,
+                                    res,
+                                    &mut aliases,
+                                    &FnKey::Binding(bid),
+                                    *body,
+                                ) {
+                                    changed = true;
+                                }
+                            }
+                        } else if let Some(val) =
+                            eval_rhs_api_for_slot(ast, res, &linked_modules, &aliases, es, i)
+                        {
+                            if aliases.bindings[bid as usize].merge(val) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                Node::Localfunc(_, fn_) => {
+                    if let Some(bid) = res.node_bid[id as usize] {
+                        if let Node::Function(_, _, body) = ast.node(*fn_) {
+                            if record_fn_return_values(
+                                ast,
+                                res,
+                                &mut aliases,
+                                &FnKey::Binding(bid),
+                                *body,
+                            ) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                Node::Funcstat(target, fn_) => {
+                    if let Some(key) = fn_key_of(ast, res, *target) {
+                        if let Node::Function(_, _, body) = ast.node(*fn_) {
+                            if record_fn_return_values(ast, res, &mut aliases, &key, *body) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                Node::Assign(vs, es) => {
+                    for (i, &v) in vs.iter().enumerate() {
+                        let vu = unwrap_parens(ast, v);
+                        if let Some(&e) = es.get(i) {
+                            match ast.node(vu) {
+                                Node::Name(_) => {
+                                    if let Some(bid) = res.node_bid[vu as usize] {
+                                        if propagate_binding_api(
+                                            ast,
+                                            res,
+                                            &linked_modules,
+                                            &mut aliases,
+                                            bid,
+                                            e,
+                                        ) {
+                                            changed = true;
+                                        }
+                                        if let Node::Function(_, _, body) =
+                                            ast.node(unwrap_parens(ast, e))
+                                        {
+                                            if record_fn_return_values(
+                                                ast,
+                                                res,
+                                                &mut aliases,
+                                                &FnKey::Binding(bid),
+                                                *body,
+                                            ) {
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                Node::Index(obj, key, _) => {
+                                    let obju = unwrap_parens(ast, *obj);
+                                    if let (Node::Name(_), Some(fkey)) =
+                                        (ast.node(obju), static_index_key(ast, *key))
+                                    {
+                                        if let Some(bid) = res.node_bid[obju as usize] {
+                                            if let Some(val) = eval_api_value(ast, res, &aliases, e)
+                                            {
+                                                if aliases
+                                                    .fields
+                                                    .entry((bid, fkey))
+                                                    .or_default()
+                                                    .merge(val)
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if let Some(val) =
+                            eval_rhs_api_for_slot(ast, res, &linked_modules, &aliases, es, i)
+                        {
+                            match ast.node(vu) {
+                                Node::Name(_) => {
+                                    if let Some(bid) = res.node_bid[vu as usize] {
+                                        if aliases.bindings[bid as usize].merge(val) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                Node::Index(obj, key, _) => {
+                                    let obju = unwrap_parens(ast, *obj);
+                                    if let (Node::Name(_), Some(fkey)) =
+                                        (ast.node(obju), static_index_key(ast, *key))
+                                    {
+                                        if let Some(bid) = res.node_bid[obju as usize] {
+                                            if aliases
+                                                .fields
+                                                .entry((bid, fkey))
+                                                .or_default()
+                                                .merge(val)
+                                            {
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 
     fn collect_fn_return_conflicts(
         ast: &Ast,
@@ -1491,7 +1514,7 @@ fn compute_api_aliases(ast: &Ast, res: &Resolution, root: NodeId) -> ApiAliases 
                 let eu = unwrap_parens(ast, expr);
                 match ast.node(eu) {
                     Node::Table(fields) => {
-                        let mut present_keys: HashSet<FieldKey> = HashSet::new();
+                        let mut present_keys: HashSet<FieldKey> = HashSet::default();
                         let mut arr_idx = 1usize;
                         for field in fields {
                             let (fkey_opt, val_node) = match field {
@@ -1615,48 +1638,11 @@ fn compute_api_aliases(ast: &Ast, res: &Resolution, root: NodeId) -> ApiAliases 
                     }
                 }
             };
-        walk(ast, root, &mut |id| match ast.node(id) {
-            Node::Localfunc(_, fn_) => {
-                if let Some(bid) = res.node_bid[id as usize] {
-                    if let Node::Function(_, _, body) = ast.node(*fn_) {
-                        collect_fn_return_conflicts(
-                            ast,
-                            res,
-                            &aliases,
-                            &FnKey::Binding(bid),
-                            *body,
-                            &mut fn_return_conflicts,
-                        );
-                    }
-                }
-            }
-            Node::Funcstat(target, fn_) => {
-                if let Some(key) = fn_key_of(ast, res, *target) {
-                    if let Node::Function(_, _, body) = ast.node(*fn_) {
-                        collect_fn_return_conflicts(
-                            ast,
-                            res,
-                            &aliases,
-                            &key,
-                            *body,
-                            &mut fn_return_conflicts,
-                        );
-                    }
-                }
-            }
-            Node::Local(_, es) => {
-                let bids = &res.node_bids[id as usize];
-                for (i, &bid) in bids.iter().enumerate() {
-                    if let Some(&e) = es.get(i) {
-                        check_table_field_overwrites(
-                            bid,
-                            e,
-                            &aliases,
-                            &mut field_conflicts,
-                            &mut fn_return_conflicts,
-                        );
-                        let eu = unwrap_parens(ast, e);
-                        if let Node::Function(_, _, body) = ast.node(eu) {
+        for &id in &stmt_nodes {
+            match ast.node(id) {
+                Node::Localfunc(_, fn_) => {
+                    if let Some(bid) = res.node_bid[id as usize] {
+                        if let Node::Function(_, _, body) = ast.node(*fn_) {
                             collect_fn_return_conflicts(
                                 ast,
                                 res,
@@ -1665,57 +1651,104 @@ fn compute_api_aliases(ast: &Ast, res: &Resolution, root: NodeId) -> ApiAliases 
                                 *body,
                                 &mut fn_return_conflicts,
                             );
-                        } else if !matches!(ast.node(eu), Node::Nil)
-                            && linked_module_load_key(ast, eu).is_none()
-                        {
-                            invalidate_fn_returns_for_key(
-                                &FnKey::Binding(bid),
-                                &aliases,
-                                &mut fn_return_conflicts,
-                            );
-                        }
-                    } else if !es.is_empty() {
-                        invalidate_fn_returns_for_key(
-                            &FnKey::Binding(bid),
-                            &aliases,
-                            &mut fn_return_conflicts,
-                        );
-                        invalidate_table_fn_returns(bid, &aliases, &mut fn_return_conflicts);
-                    }
-                    let Some(cur) = aliases.bindings[bid as usize].value() else {
-                        continue;
-                    };
-                    if let Some(&e) = es.get(i) {
-                        if matches!(ast.node(unwrap_parens(ast, e)), Node::Nil) {
-                            continue;
-                        }
-                        if eval_rhs_api_for_slot(ast, res, &linked_modules, &aliases, es, i)
-                            != Some(cur)
-                        {
-                            binding_conflicts.push(bid);
                         }
                     }
                 }
-            }
-            Node::Assign(vs, es) => {
-                for (i, &v) in vs.iter().enumerate() {
-                    let vu = unwrap_parens(ast, v);
-                    if let Some(&e) = es.get(i) {
-                        let eu = unwrap_parens(ast, e);
-                        if matches!(ast.node(eu), Node::Nil) {
-                            continue;
+                Node::Funcstat(target, fn_) => {
+                    if let Some(key) = fn_key_of(ast, res, *target) {
+                        if let Node::Function(_, _, body) = ast.node(*fn_) {
+                            collect_fn_return_conflicts(
+                                ast,
+                                res,
+                                &aliases,
+                                &key,
+                                *body,
+                                &mut fn_return_conflicts,
+                            );
                         }
-                        if let Some(key) = fn_key_of(ast, res, vu) {
+                    }
+                }
+                Node::Local(_, es) => {
+                    let bids = &res.node_bids[id as usize];
+                    for (i, &bid) in bids.iter().enumerate() {
+                        if let Some(&e) = es.get(i) {
+                            check_table_field_overwrites(
+                                bid,
+                                e,
+                                &aliases,
+                                &mut field_conflicts,
+                                &mut fn_return_conflicts,
+                            );
+                            let eu = unwrap_parens(ast, e);
                             if let Node::Function(_, _, body) = ast.node(eu) {
                                 collect_fn_return_conflicts(
                                     ast,
                                     res,
                                     &aliases,
-                                    &key,
+                                    &FnKey::Binding(bid),
                                     *body,
                                     &mut fn_return_conflicts,
                                 );
-                            } else if linked_module_load_key(ast, eu).is_none() {
+                            } else if !matches!(ast.node(eu), Node::Nil)
+                                && linked_module_load_key(ast, eu).is_none()
+                            {
+                                invalidate_fn_returns_for_key(
+                                    &FnKey::Binding(bid),
+                                    &aliases,
+                                    &mut fn_return_conflicts,
+                                );
+                            }
+                        } else if !es.is_empty() {
+                            invalidate_fn_returns_for_key(
+                                &FnKey::Binding(bid),
+                                &aliases,
+                                &mut fn_return_conflicts,
+                            );
+                            invalidate_table_fn_returns(bid, &aliases, &mut fn_return_conflicts);
+                        }
+                        let Some(cur) = aliases.bindings[bid as usize].value() else {
+                            continue;
+                        };
+                        if let Some(&e) = es.get(i) {
+                            if matches!(ast.node(unwrap_parens(ast, e)), Node::Nil) {
+                                continue;
+                            }
+                            if eval_rhs_api_for_slot(ast, res, &linked_modules, &aliases, es, i)
+                                != Some(cur)
+                            {
+                                binding_conflicts.push(bid);
+                            }
+                        }
+                    }
+                }
+                Node::Assign(vs, es) => {
+                    for (i, &v) in vs.iter().enumerate() {
+                        let vu = unwrap_parens(ast, v);
+                        if let Some(&e) = es.get(i) {
+                            let eu = unwrap_parens(ast, e);
+                            if matches!(ast.node(eu), Node::Nil) {
+                                continue;
+                            }
+                            if let Some(key) = fn_key_of(ast, res, vu) {
+                                if let Node::Function(_, _, body) = ast.node(eu) {
+                                    collect_fn_return_conflicts(
+                                        ast,
+                                        res,
+                                        &aliases,
+                                        &key,
+                                        *body,
+                                        &mut fn_return_conflicts,
+                                    );
+                                } else if linked_module_load_key(ast, eu).is_none() {
+                                    invalidate_fn_returns_for_key(
+                                        &key,
+                                        &aliases,
+                                        &mut fn_return_conflicts,
+                                    );
+                                }
+                            }
+                        } else if !es.is_empty() {
+                            if let Some(key) = fn_key_of(ast, res, vu) {
                                 invalidate_fn_returns_for_key(
                                     &key,
                                     &aliases,
@@ -1723,60 +1756,30 @@ fn compute_api_aliases(ast: &Ast, res: &Resolution, root: NodeId) -> ApiAliases 
                                 );
                             }
                         }
-                    } else if !es.is_empty() {
-                        if let Some(key) = fn_key_of(ast, res, vu) {
-                            invalidate_fn_returns_for_key(&key, &aliases, &mut fn_return_conflicts);
-                        }
-                    }
-                    match ast.node(vu) {
-                        Node::Name(_) => {
-                            if let Some(bid) = res.node_bid[vu as usize] {
-                                if let Some(&e) = es.get(i) {
-                                    check_table_field_overwrites(
-                                        bid,
-                                        e,
-                                        &aliases,
-                                        &mut field_conflicts,
-                                        &mut fn_return_conflicts,
-                                    );
-                                } else if !es.is_empty() {
-                                    for ((b, fkey), slot) in &aliases.fields {
-                                        if *b == bid && slot.value().is_some() {
-                                            field_conflicts.push((bid, fkey.clone()));
+                        match ast.node(vu) {
+                            Node::Name(_) => {
+                                if let Some(bid) = res.node_bid[vu as usize] {
+                                    if let Some(&e) = es.get(i) {
+                                        check_table_field_overwrites(
+                                            bid,
+                                            e,
+                                            &aliases,
+                                            &mut field_conflicts,
+                                            &mut fn_return_conflicts,
+                                        );
+                                    } else if !es.is_empty() {
+                                        for ((b, fkey), slot) in &aliases.fields {
+                                            if *b == bid && slot.value().is_some() {
+                                                field_conflicts.push((bid, fkey.clone()));
+                                            }
                                         }
+                                        invalidate_table_fn_returns(
+                                            bid,
+                                            &aliases,
+                                            &mut fn_return_conflicts,
+                                        );
                                     }
-                                    invalidate_table_fn_returns(
-                                        bid,
-                                        &aliases,
-                                        &mut fn_return_conflicts,
-                                    );
-                                }
-                                if let Some(cur) = aliases.bindings[bid as usize].value() {
-                                    if eval_rhs_api_for_slot(
-                                        ast,
-                                        res,
-                                        &linked_modules,
-                                        &aliases,
-                                        es,
-                                        i,
-                                    ) != Some(cur)
-                                    {
-                                        binding_conflicts.push(bid);
-                                    }
-                                }
-                            }
-                        }
-                        Node::Index(obj, key, _) => {
-                            let obju = unwrap_parens(ast, *obj);
-                            if let (Node::Name(_), Some(fkey)) =
-                                (ast.node(obju), static_index_key(ast, *key))
-                            {
-                                if let Some(bid) = res.node_bid[obju as usize] {
-                                    if let Some(cur) = aliases
-                                        .fields
-                                        .get(&(bid, fkey.clone()))
-                                        .and_then(|s| s.value())
-                                    {
+                                    if let Some(cur) = aliases.bindings[bid as usize].value() {
                                         if eval_rhs_api_for_slot(
                                             ast,
                                             res,
@@ -1786,18 +1789,44 @@ fn compute_api_aliases(ast: &Ast, res: &Resolution, root: NodeId) -> ApiAliases 
                                             i,
                                         ) != Some(cur)
                                         {
-                                            field_conflicts.push((bid, fkey));
+                                            binding_conflicts.push(bid);
                                         }
                                     }
                                 }
                             }
+                            Node::Index(obj, key, _) => {
+                                let obju = unwrap_parens(ast, *obj);
+                                if let (Node::Name(_), Some(fkey)) =
+                                    (ast.node(obju), static_index_key(ast, *key))
+                                {
+                                    if let Some(bid) = res.node_bid[obju as usize] {
+                                        if let Some(cur) = aliases
+                                            .fields
+                                            .get(&(bid, fkey.clone()))
+                                            .and_then(|s| s.value())
+                                        {
+                                            if eval_rhs_api_for_slot(
+                                                ast,
+                                                res,
+                                                &linked_modules,
+                                                &aliases,
+                                                es,
+                                                i,
+                                            ) != Some(cur)
+                                            {
+                                                field_conflicts.push((bid, fkey));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
+                _ => {}
             }
-            _ => {}
-        });
+        }
         let mut changed = false;
         for bid in binding_conflicts {
             if aliases.bindings[bid as usize] != AliasSlot::Conflict {
@@ -1847,7 +1876,7 @@ fn is_sync_non_escaping_callback_param(
         return false;
     }
 
-    let mut allowed_nodes: HashSet<NodeId> = HashSet::new();
+    let mut allowed_nodes: HashSet<NodeId> = HashSet::default();
     let mut escaped = false;
 
     fn collect_allowed(ast: &Ast, id: NodeId, allowed: &mut HashSet<NodeId>) {
@@ -2136,11 +2165,22 @@ pub fn scan_phase_restrictions(
     severity: Severity,
 ) -> Vec<Diagnostic> {
     let res = resolve(ast, root);
-    let graph = build_phase_graph(ast, &res, root);
-    let aliases = compute_api_aliases(ast, &res, root);
+    scan_phase_restrictions_with_resolution(key, ast, root, &res, positions, severity)
+}
+
+pub(crate) fn scan_phase_restrictions_with_resolution(
+    key: &str,
+    ast: &Ast,
+    root: NodeId,
+    res: &Resolution,
+    positions: &NodePositions,
+    severity: Severity,
+) -> Vec<Diagnostic> {
+    let graph = build_phase_graph(ast, res, root);
+    let aliases = compute_api_aliases(ast, res, root);
     let mut ctx = PhaseScanCtx {
         ast,
-        res: &res,
+        res,
         positions,
         module: key,
         severity,
@@ -2172,7 +2212,7 @@ fn on_tick_scope_diagnostics(
 pub fn scan_module(
     key: &str,
     analysis: &ModuleAnalysis,
-    written_globals: &HashSet<String>,
+    written_globals: &StdHashSet<String>,
     severity: Severity,
 ) -> Vec<Diagnostic> {
     let mut out = unavailable_global_diagnostics(key, analysis, written_globals, severity);
@@ -2184,7 +2224,7 @@ pub fn scan_module(
 pub fn scan_module_in_environment(
     key: &str,
     analysis: &ModuleAnalysis,
-    written_globals: &HashSet<String>,
+    written_globals: &StdHashSet<String>,
     severity: Severity,
     environment: storm_lua_spec::environment::EnvironmentProfile,
     host_bindings: &[String],
@@ -2200,6 +2240,37 @@ pub fn scan_module_in_environment(
         Some(key),
     );
     out.extend(on_tick_scope_diagnostics(key, analysis, severity));
+    out
+}
+
+pub(crate) fn scan_module_in_environment_with_resolution(
+    key: &str,
+    analysis: &ModuleAnalysis,
+    resolution: &Resolution,
+    written_globals: &StdHashSet<String>,
+    severity: Severity,
+    environment: storm_lua_spec::environment::EnvironmentProfile,
+    host_bindings: &[String],
+) -> Vec<Diagnostic> {
+    let mut out = crate::environment_checks::diagnostics_with_resolution(
+        &analysis.ast,
+        analysis.root,
+        resolution,
+        Some(&analysis.positions),
+        environment,
+        host_bindings,
+        written_globals,
+        severity,
+        Some(key),
+    );
+    out.extend(scan_phase_restrictions_with_resolution(
+        key,
+        &analysis.ast,
+        analysis.root,
+        resolution,
+        &analysis.positions,
+        severity,
+    ));
     out
 }
 
@@ -2237,7 +2308,7 @@ mod tests {
 
     fn scan_warning(source: &str) -> Vec<Diagnostic> {
         let a = analysis(source);
-        scan_module("m", &a, &HashSet::new(), Severity::Warning)
+        scan_module("m", &a, &StdHashSet::new(), Severity::Warning)
     }
 
     // --- sw-unavailable-global ---
@@ -2360,7 +2431,7 @@ mod tests {
     #[test]
     fn severity_error_is_honored_for_compile_project_call_site() {
         let a = analysis("local x = input.getNumber(1)\nreturn x\n");
-        let diagnostics = scan_module("m", &a, &HashSet::new(), Severity::Error);
+        let diagnostics = scan_module("m", &a, &StdHashSet::new(), Severity::Error);
         assert_eq!(diagnostics[0].severity, Severity::Error);
     }
 }

@@ -893,6 +893,9 @@ pub(crate) fn remap_diagnostics_to_modules(
     project: &LuaProject,
     link: &LinkResult,
 ) -> Vec<Diagnostic> {
+    if diagnostics.is_empty() || diagnostics.iter().all(|d| d.range.is_none()) {
+        return diagnostics;
+    }
     let generated = link.linked_source.as_deref().map(LineIndex::new);
     let mut sources = BTreeMap::new();
     for range in &link.ranges {
@@ -976,7 +979,7 @@ pub fn compile_project(
         Ok(value) => value,
         Err(error) => return ApiProjectCompileResult::structural_failure(error),
     };
-    let structural = analyze_structure(&prepared.project);
+    let mut structural = analyze_structure(&prepared.project);
     if structural.has_blocking_error(project) {
         return ApiProjectCompileResult::structural_failure(structural.diagnostics);
     }
@@ -1079,12 +1082,57 @@ pub fn compile_project(
         diagnostics.extend(restrictions);
         return ApiProjectCompileResult::structural_failure(diagnostics);
     }
-    let mut link = crate::link::link_analyzed_project(&prepared.project, structural);
+    let single_reachable = structural.reachable_modules.len() == 1 && used_ambient.is_empty();
+    let mut link = crate::link::link_analyzed_project(&prepared.project, &mut structural);
     if let Err(error) = prepared.exclude_removed_ranges(&mut link) {
         return ApiProjectCompileResult::compile_failure(error);
     }
     if let Some(linked_src) = link.linked_source.as_deref() {
-        if let Ok((linked_ast, linked_root, linked_positions)) =
+        let reused_entry = (single_reachable
+            && link.used_modules.len() == 1
+            && link.injected_ambient.is_empty()
+            && prepared
+                .project
+                .modules
+                .get(&project.entry)
+                .is_some_and(|src| src.as_str() == linked_src))
+        .then(|| structural.modules.get(&project.entry))
+        .flatten();
+        if let Some(entry_analysis) = reused_entry {
+            // Single unchanged entry module: environment_checks already ran above with the
+            // exact same AST and `written_globals` and produced no blocking errors. Only
+            // phase restrictions remain to check (and on error, include environment_checks
+            // so diagnostics match the general path identically).
+            if core_options.environment == storm_lua_spec::environment::EnvironmentProfile::Game {
+                let phase_diags = sw_restrict::scan_phase_restrictions(
+                    "",
+                    &entry_analysis.ast,
+                    entry_analysis.root,
+                    &entry_analysis.positions,
+                    Severity::Error,
+                );
+                if phase_diags.iter().any(|d| d.severity == Severity::Error) {
+                    let mut linked_diags = storm_lua_analysis::environment_checks::diagnostics(
+                        &entry_analysis.ast,
+                        entry_analysis.root,
+                        Some(&entry_analysis.positions),
+                        core_options.environment,
+                        &core_options.host_bindings,
+                        &written_globals,
+                        Severity::Error,
+                        None,
+                    );
+                    linked_diags.extend(phase_diags);
+                    let remapped = remap_diagnostics_to_modules(linked_diags, project, &link);
+                    if remapped.iter().any(|d| d.severity == Severity::Error) {
+                        let mut diagnostics = link.diagnostics;
+                        diagnostics.extend(restrictions);
+                        diagnostics.extend(remapped);
+                        return ApiProjectCompileResult::structural_failure(diagnostics);
+                    }
+                }
+            }
+        } else if let Ok((linked_ast, linked_root, linked_positions)) =
             parse_source_with_diagnostic_positions(linked_src)
         {
             let linked_written = written_globals_in_ast(&linked_ast, linked_root);
@@ -1197,14 +1245,30 @@ fn compile_and_compose_project(
     project: &LuaProject,
     link: &LinkResult,
 ) -> ApiCompileResult {
-    let diagnostics = match detect_hazards(source, options) {
-        Ok(diagnostics) => diagnostics,
-        Err(error) => return ApiCompileResult::failure(source, error),
+    let mut diagnostics = None;
+    let compiled = storm_lua_minify::search::compile_code_with_fallible_inspection_compact(
+        source,
+        options,
+        |ast, root, positions| {
+            let found = hazards_from_parsed(ast, root, positions, options);
+            let ok = !found.iter().any(|d| d.severity == Severity::Error);
+            diagnostics = Some(found);
+            ok
+        },
+    );
+    let diagnostics = match diagnostics {
+        Some(diagnostics) => {
+            if let Some(error) = diagnostics.iter().find(|d| d.severity == Severity::Error) {
+                return ApiCompileResult::with_error(error.message.clone(), diagnostics);
+            }
+            diagnostics
+        }
+        None => match compiled {
+            Ok(_) => Vec::new(),
+            Err(error) => return ApiCompileResult::failure(source, error),
+        },
     };
-    if let Some(error) = diagnostics.iter().find(|d| d.severity == Severity::Error) {
-        return ApiCompileResult::with_error(error.message.clone(), diagnostics);
-    }
-    let mut result = match storm_lua_minify::search::compile_code_compact(source, options) {
+    let mut result = match compiled {
         Ok(result) => result,
         Err(error) => return ApiCompileResult::failure(source, error),
     };

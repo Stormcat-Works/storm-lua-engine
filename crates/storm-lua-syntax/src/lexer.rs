@@ -232,6 +232,13 @@ impl<'a> Lexer<'a> {
         self.i
     }
 
+    #[inline(always)]
+    fn adv_inline(&mut self, n: usize) {
+        self.i += n;
+        self.col += n as u32;
+        self.newline_pending = None;
+    }
+
     fn adv(&mut self, n: usize) {
         for _ in 0..n {
             if self.i >= self.s.len() {
@@ -310,8 +317,12 @@ impl<'a> Lexer<'a> {
                 let start = self.i;
                 let line = self.line;
                 let col = self.col;
-                while self.i < self.s.len() && !matches!(self.s[self.i], b'\n' | b'\r') {
-                    self.adv(1);
+                let mut end = self.i;
+                while end < self.s.len() && !matches!(self.s[end], b'\n' | b'\r') {
+                    end += 1;
+                }
+                if end > self.i {
+                    self.adv_inline(end - self.i);
                 }
                 if let Some(comments) = &mut self.source_comments {
                     comments.push(SourceComment {
@@ -413,10 +424,11 @@ impl<'a> Lexer<'a> {
             });
         }
         if is_id_start(ch) {
-            self.adv(1);
-            while self.i < self.s.len() && is_id_char(self.s[self.i]) {
-                self.adv(1);
+            let mut end = self.i + 1;
+            while end < self.s.len() && is_id_char(self.s[end]) {
+                end += 1;
             }
+            self.adv_inline(end - self.i);
             let v = &self.source[p..self.i];
             let k = if is_keyword(v) {
                 TokenKind::Kw
@@ -429,7 +441,7 @@ impl<'a> Lexer<'a> {
         {
             let m = number_len(&self.s[self.i..])
                 .ok_or_else(|| LexError(format!("malformed number at {}:{}", line, col)))?;
-            self.adv(m);
+            self.adv_inline(m);
             let v = &self.source[p..self.i];
             return Ok(BorrowedToken {
                 k: TokenKind::Num,
@@ -439,21 +451,23 @@ impl<'a> Lexer<'a> {
                 col,
             });
         }
-        for op in MULTI {
-            if self.s[self.i..].starts_with(op) {
-                self.adv(op.len());
-                let v = &self.source[p..self.i];
-                return Ok(BorrowedToken {
-                    k: TokenKind::Op,
-                    v,
-                    p,
-                    line,
-                    col,
-                });
+        if matches!(ch, b'.' | b'/' | b'<' | b'>' | b'=' | b'~' | b':') {
+            for op in MULTI {
+                if self.s[self.i..].starts_with(op) {
+                    self.adv_inline(op.len());
+                    let v = &self.source[p..self.i];
+                    return Ok(BorrowedToken {
+                        k: TokenKind::Op,
+                        v,
+                        p,
+                        line,
+                        col,
+                    });
+                }
             }
         }
         if is_single_op(ch) {
-            self.adv(1);
+            self.adv_inline(1);
             let v = &self.source[p..self.i];
             return Ok(BorrowedToken {
                 k: TokenKind::Op,

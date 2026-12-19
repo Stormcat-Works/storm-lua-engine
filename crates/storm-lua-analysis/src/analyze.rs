@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostic::{codes, Diagnostic, Range, Severity};
-use crate::lint::{collect_written_global_names, lint_module};
 use crate::project::LuaProject;
 use crate::structure::analyze_structure;
 use crate::sw_restrict;
@@ -248,20 +247,34 @@ pub fn analyze(project: &LuaProject, options: &AnalyzeOptions) -> AnalyzeResult 
         }
     }
 
-    let written_globals = collect_written_global_names(
-        modules.values().chain(
-            ambient_modules
-                .iter()
-                .filter(|(pair, _)| used_ambient_keys.contains(*pair))
-                .map(|(_, analysis)| analysis),
-        ),
-    );
+    let module_resolutions: Vec<crate::resolver::Resolution> = modules
+        .values()
+        .map(|analysis| crate::resolver::resolve(&analysis.ast, analysis.root))
+        .collect();
+    let mut written_globals = std::collections::HashSet::new();
+    for (analysis, res) in modules.values().zip(&module_resolutions) {
+        crate::lint::collect_written_global_names_into(analysis, res, &mut written_globals);
+    }
+    for (_, analysis) in ambient_modules
+        .iter()
+        .filter(|(pair, _)| used_ambient_keys.contains(*pair))
+    {
+        let res = crate::resolver::resolve(&analysis.ast, analysis.root);
+        crate::lint::collect_written_global_names_into(analysis, &res, &mut written_globals);
+    }
 
-    for (key, analysis) in &modules {
-        diagnostics.extend(lint_module(key, analysis, &written_globals, &ambient_roots));
-        diagnostics.extend(sw_restrict::scan_module_in_environment(
+    for ((key, analysis), res) in modules.iter().zip(&module_resolutions) {
+        diagnostics.extend(crate::lint::lint_module_with_resolution(
             key,
             analysis,
+            res,
+            &written_globals,
+            &ambient_roots,
+        ));
+        diagnostics.extend(sw_restrict::scan_module_in_environment_with_resolution(
+            key,
+            analysis,
+            res,
             &written_globals,
             Severity::Warning,
             options.environment,

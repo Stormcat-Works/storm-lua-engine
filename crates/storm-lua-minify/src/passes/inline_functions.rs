@@ -1,8 +1,9 @@
 //! Function-specialization and inlining passes (`passes/inline-functions.ts`).
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::EffectAnalyzer;
 use storm_lua_analysis::resolver::{resolve, BindingId, BindingKind, Resolution};
@@ -40,7 +41,7 @@ fn statement_call_nodes(source: &Ast, root: NodeId) -> HashSet<NodeId> {
             walk(source, child, out);
         }
     }
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     walk(source, root, &mut out);
     out
 }
@@ -414,8 +415,8 @@ fn declaration_execution_guaranteed(
         ast,
         res,
         bid: info.bid,
-        known: HashMap::new(),
-        visited: HashSet::new(),
+        known: HashMap::default(),
+        visited: HashSet::default(),
         queue: regions,
     };
     let mut cursor = 0;
@@ -455,8 +456,8 @@ fn function_reference_sets(
     res: &Resolution,
     functions: &HashMap<BindingId, FunctionInfo>,
 ) -> (HashMap<BindingId, usize>, HashSet<BindingId>) {
-    let mut call_counts = HashMap::<BindingId, usize>::new();
-    let mut allowed_name_nodes = HashSet::<NodeId>::new();
+    let mut call_counts = HashMap::<BindingId, usize>::default();
+    let mut allowed_name_nodes = HashSet::<NodeId>::default();
 
     for node in walk_nodes(ast, root) {
         match ast.node(node) {
@@ -479,7 +480,7 @@ fn function_reference_sets(
         }
     }
 
-    let mut non_call_refs = HashSet::<BindingId>::new();
+    let mut non_call_refs = HashSet::<BindingId>::default();
     for node in walk_nodes(ast, root) {
         if !matches!(ast.node(node), Node::Name(_)) || allowed_name_nodes.contains(&node) {
             continue;
@@ -812,7 +813,7 @@ fn clone_subtree_with_replacements_ctx(
 /// target must stay rooted at a name: substituting any other expression
 /// there prints as `function 0.b()`, which no longer parses (candidate K).
 fn funcstat_target_root_bids(ast: &Ast, res: &Resolution, node: NodeId) -> HashSet<BindingId> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for id in walk_nodes(ast, node) {
         let Node::Funcstat(target, _) = ast.node(id) else {
             continue;
@@ -865,21 +866,19 @@ fn remove_statement_from_blocks(ast: &mut Ast, statement: NodeId) {
         .retain_block_statements(|id| id != statement, "inline-declaration-removal");
 }
 
-pub fn specialize_constant_arguments(
-    ast: &mut Ast,
+fn specialize_constant_arguments_with_analysis(
+    source: &Ast,
+    res: &Resolution,
     root: NodeId,
     fold_numeric: bool,
-) -> PassResult {
-    let before = measure_size(ast, root);
-    let source = clone_ast(ast);
-    let res = resolve(&source, root);
-    let infos = function_infos(&source, &res, root);
+) -> crate::analysis_cache::CachedPassOutcome {
+    let infos = function_infos(source, res, root);
     let functions = info_map(&infos);
     // This pass mirrors the TS scanner exactly: only a direct call callee is
     // exempt from non-call references. A global Funcstat declaration target
     // is therefore ineligible, while a Localfunc declaration can specialize.
-    let mut direct_call_names = HashSet::<NodeId>::new();
-    for node in walk_nodes(&source, root) {
+    let mut direct_call_names = HashSet::<NodeId>::default();
+    for node in walk_nodes(source, root) {
         if let Node::Call(function, _, _) = source.node(node) {
             if matches!(source.node(*function), Node::Name(_)) {
                 if let Some(bid) = res.node_bid.get(*function as usize).copied().flatten() {
@@ -890,8 +889,8 @@ pub fn specialize_constant_arguments(
             }
         }
     }
-    let mut non_call_refs = HashSet::<BindingId>::new();
-    for node in walk_nodes(&source, root) {
+    let mut non_call_refs = HashSet::<BindingId>::default();
+    for node in walk_nodes(source, root) {
         if !matches!(source.node(node), Node::Name(_)) || direct_call_names.contains(&node) {
             continue;
         }
@@ -902,9 +901,9 @@ pub fn specialize_constant_arguments(
         }
     }
 
-    let mut calls = HashMap::<BindingId, Vec<NodeId>>::new();
-    for node in walk_nodes(&source, root) {
-        if let Some(bid) = direct_function_bid(&source, &res, node) {
+    let mut calls = HashMap::<BindingId, Vec<NodeId>>::default();
+    for node in walk_nodes(source, root) {
+        if let Some(bid) = direct_function_bid(source, res, node) {
             if functions.contains_key(&bid) {
                 calls.entry(bid).or_default().push(node);
             }
@@ -916,7 +915,7 @@ pub fn specialize_constant_arguments(
         remove: Vec<usize>,
         values: HashMap<BindingId, Option<NodeId>>,
     }
-    let mut specs = HashMap::<BindingId, Spec>::new();
+    let mut specs = HashMap::<BindingId, Spec>::default();
     for info in &infos {
         let Some(function_calls) = calls.get(&info.bid) else {
             continue;
@@ -925,12 +924,12 @@ pub fn specialize_constant_arguments(
             continue;
         }
         let mut remove = Vec::new();
-        let mut values = HashMap::new();
+        let mut values = HashMap::default();
         // A parameter used as the root of a definition target
         // (`function p.b()`) cannot be specialized: the target must stay
         // rooted at the parameter name, and removing the parameter would
         // leave the root resolving to a global (candidate K).
-        let funcstat_roots = funcstat_target_root_bids(&source, &res, info.body);
+        let funcstat_roots = funcstat_target_root_bids(source, res, info.body);
         for index in 0..info.parameters.len() {
             if info
                 .parameter_bids
@@ -955,7 +954,7 @@ pub fn specialize_constant_arguments(
                 Node::Call(_, arguments, _) => arguments.get(index).copied(),
                 _ => None,
             };
-            if first.is_some_and(|node| !is_literal(&source, node)) {
+            if first.is_some_and(|node| !is_literal(source, node)) {
                 continue;
             }
             if first.is_none() {
@@ -980,7 +979,7 @@ pub fn specialize_constant_arguments(
                             }
                         }
                     }
-                    literal_nodes_same(&source, first, arguments.get(index).copied())
+                    literal_nodes_same(source, first, arguments.get(index).copied())
                 }
                 _ => false,
             });
@@ -997,16 +996,13 @@ pub fn specialize_constant_arguments(
     }
 
     if specs.is_empty() {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
     }
 
-    let mut target = clone_ast(&source);
-    for node in walk_nodes(&source, root) {
-        let Some(bid) = direct_function_bid(&source, &res, node) else {
+    let before = measure_size(source, root);
+    let mut target = clone_ast(source);
+    for node in walk_nodes(source, root) {
+        let Some(bid) = direct_function_bid(source, res, node) else {
             continue;
         };
         let Some(spec) = specs.get(&bid) else {
@@ -1050,7 +1046,7 @@ pub fn specialize_constant_arguments(
             continue;
         };
         // Replace parameter reads with their common literal value.
-        for node in walk_nodes(&source, info.body) {
+        for node in walk_nodes(source, info.body) {
             if !matches!(source.node(node), Node::Name(_)) {
                 continue;
             }
@@ -1088,7 +1084,7 @@ pub fn specialize_constant_arguments(
                 super::origins::derive(
                     &mut target,
                     node,
-                    &source,
+                    source,
                     &inputs,
                     "specialized-argument-sites",
                 );
@@ -1185,18 +1181,47 @@ pub fn specialize_constant_arguments(
     }
     let after = measure_size(&target, root);
     if after < before {
-        *ast = target;
-        PassResult {
-            root,
-            saved: Some((before - after) as u64),
-            details: None,
+        crate::analysis_cache::CachedPassOutcome::Replaced {
+            ast: target,
+            result: PassResult {
+                root,
+                saved: Some((before - after) as u64),
+                details: None,
+            },
         }
     } else {
-        PassResult {
-            root,
-            saved: Some(0),
-            details: None,
+        crate::analysis_cache::CachedPassOutcome::unchanged()
+    }
+}
+
+pub(crate) fn specialize_constant_arguments_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+    fold_numeric: bool,
+) -> crate::analysis_cache::CachedPassOutcome {
+    specialize_constant_arguments_with_analysis(
+        cache.ast(),
+        cache.resolution(),
+        cache.root(),
+        fold_numeric,
+    )
+}
+
+pub fn specialize_constant_arguments(
+    ast: &mut Ast,
+    root: NodeId,
+    fold_numeric: bool,
+) -> PassResult {
+    let res = resolve(ast, root);
+    match specialize_constant_arguments_with_analysis(ast, &res, root, fold_numeric) {
+        crate::analysis_cache::CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
         }
+        crate::analysis_cache::CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
+        },
     }
 }
 
@@ -1731,9 +1756,7 @@ fn rewrite_literal_calls(
     inline_site_code: &Arc<str>,
     fold_code: &Arc<str>,
 ) {
-    let mut children = Vec::new();
-    storm_lua_analysis::resolver::for_each_child(source, node, &mut |child| children.push(child));
-    for child in children {
+    storm_lua_syntax::ast_utils::for_each_child(source, node, &mut |child| {
         rewrite_literal_calls(
             source,
             target,
@@ -1752,8 +1775,11 @@ fn rewrite_literal_calls(
             inline_site_code,
             fold_code,
         );
-    }
+    });
 
+    if !matches!(target.node(node), Node::Call(..)) {
+        return;
+    }
     let Node::Call(function, arguments, method) = target.node(node).clone() else {
         return;
     };
@@ -1922,22 +1948,17 @@ fn rewrite_literal_calls(
     }
 }
 
-pub fn fold_literal_function_calls(ast: &mut Ast, root: NodeId, aggressive: bool) -> PassResult {
-    let before = measure_size(ast, root);
-    if ast.strings.contains("_ENV") {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
-    }
-    let source = clone_ast(ast);
-    let res = resolve(&source, root);
-    let infos = function_infos(&source, &res, root);
+fn fold_literal_function_calls_with_analysis(
+    source: &Ast,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
+    aggressive: bool,
+) -> CachedPassOutcome {
+    let infos = function_infos(source, res, root);
     let functions = info_map(&infos);
-    let analyzer = EffectAnalyzer::new(&source, &res, root, true);
-    let timing = read_timing_index(&source, &res, root);
-    let mut candidates = HashMap::<BindingId, NodeId>::new();
+    let timing = read_timing_index(source, res, root);
+    let mut candidates = HashMap::<BindingId, NodeId>::default();
     for info in &infos {
         if info.variadic {
             continue;
@@ -1956,8 +1977,8 @@ pub fn fold_literal_function_calls(ast: &mut Ast, root: NodeId, aggressive: bool
         }
     }
 
-    let mut target = clone_ast(&source);
-    let mut origins = reference_origins(&res);
+    let mut target = clone_ast(source);
+    let mut origins = reference_origins(res);
     let mut folded = 0usize;
     // One shared fact table for every literal-call fold in this pass:
     // all of them run with the same aggressive flag and the default
@@ -1967,7 +1988,7 @@ pub fn fold_literal_function_calls(ast: &mut Ast, root: NodeId, aggressive: bool
         aggressive,
         super::literal_folding::NumericTolerance::default(),
     )
-    .with_metatable(super::literal_folding::ast_uses_metatables(&source, root));
+    .with_metatable(super::literal_folding::ast_uses_metatables(source, root));
     // One shared transformation string for every literal-call relate in
     // this pass: the recorded code is identical, only its allocation is shared.
     let inline_site_code: Arc<str> = Arc::from("function-inline-site");
@@ -1976,13 +1997,13 @@ pub fn fold_literal_function_calls(ast: &mut Ast, root: NodeId, aggressive: bool
     let fold_code: Arc<str> = Arc::from("constant-folding");
     // One tiny tracked arena for every literal-call install in this
     // pass, reset per call (see `try_install_scratch_folded_call`).
-    let mut tiny = storm_lua_syntax::ast_utils::inherit_ast(&source);
+    let mut tiny = storm_lua_syntax::ast_utils::inherit_ast(source);
     rewrite_literal_calls(
-        &source,
+        source,
         &mut target,
-        &res,
-        &statement_call_nodes(&source, root),
-        &analyzer,
+        res,
+        &statement_call_nodes(source, root),
+        analyzer,
         &timing,
         &functions,
         &candidates,
@@ -1995,20 +2016,73 @@ pub fn fold_literal_function_calls(ast: &mut Ast, root: NodeId, aggressive: bool
         &inline_site_code,
         &fold_code,
     );
-    let mut after = measure_size(&target, root);
-    if after <= before && expression_bindings_preserved(&target, root, &res, &origins) {
-        *ast = target;
-    } else {
-        after = before;
-        folded = 0;
+
+    if folded == 0
+        && target.nodes.len() == source.nodes.len()
+        && target.nodes.generation() == source.nodes.generation()
+    {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["folded=0".to_string()]),
+        };
     }
-    PassResult {
-        root,
-        saved: Some(before.saturating_sub(after) as u64),
-        details: Some(vec![format!("folded={folded}")]),
+    let before = measure_size(source, root);
+    let after = measure_size(&target, root);
+    if after <= before && expression_bindings_preserved(&target, root, res, &origins) {
+        CachedPassOutcome::Replaced {
+            ast: target,
+            result: PassResult {
+                root,
+                saved: Some(before.saturating_sub(after) as u64),
+                details: Some(vec![format!("folded={folded}")]),
+            },
+        }
+    } else {
+        CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["folded=0".to_string()]),
+        }
     }
 }
 
+pub(crate) fn fold_literal_function_calls_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+) -> CachedPassOutcome {
+    if cache.ast().strings.contains("_ENV") {
+        return CachedPassOutcome::unchanged();
+    }
+    fold_literal_function_calls_with_analysis(
+        cache.ast(),
+        cache.resolution(),
+        cache.effects(),
+        cache.root(),
+        aggressive,
+    )
+}
+
+pub fn fold_literal_function_calls(ast: &mut Ast, root: NodeId, aggressive: bool) -> PassResult {
+    if ast.strings.contains("_ENV") {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    }
+    let res = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &res, root, true);
+    match fold_literal_function_calls_with_analysis(ast, &res, &analyzer, root, aggressive) {
+        CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
+        }
+        CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
+        },
+    }
+}
 #[allow(clippy::too_many_arguments)]
 /// Read-timing index for the expression-helper inlining gate (T02):
 /// for every node, the innermost function enclosing it (the chunk
@@ -2040,7 +2114,7 @@ fn read_timing_index(source: &Ast, res: &Resolution, root: NodeId) -> ReadTiming
     }
     let mut enclosing = vec![root; source.nodes.len()];
     walk(source, root, root, &mut enclosing);
-    let mut declaring = HashMap::new();
+    let mut declaring = HashMap::default();
     for (bid, binding) in res.bindings.iter().enumerate() {
         if binding.kind == BindingKind::Global {
             continue;
@@ -2113,7 +2187,7 @@ fn inline_call_may_write(
     call: NodeId,
     bid: BindingId,
 ) -> bool {
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     inline_call_may_write_inner(source, res, effects, call, bid, &mut visited)
 }
 
@@ -2616,7 +2690,7 @@ fn rewrite_expression_helpers(
     {
         return;
     }
-    let mut replacements = HashMap::new();
+    let mut replacements = HashMap::default();
     for (index, parameter_bid) in info.parameter_bids.iter().copied().enumerate() {
         let uses = count_param_uses(source, res, *expression, parameter_bid);
         let source_argument = match source.node(node) {
@@ -2686,28 +2760,19 @@ fn rewrite_expression_helpers(
     }
 }
 
-pub fn inline_expression_functions(
-    ast: &mut Ast,
+fn inline_expression_functions_with_analysis(
+    source: &Ast,
+    res: &Resolution,
+    effects: &EffectAnalyzer<'_>,
     root: NodeId,
     aggressive: bool,
     whole_program: bool,
-) -> PassResult {
-    let before = measure_size(ast, root);
-    if ast.strings.contains("_ENV") {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
-    }
-    let source = clone_ast(ast);
-    let res = resolve(&source, root);
-    let infos = function_infos(&source, &res, root);
+) -> CachedPassOutcome {
+    let infos = function_infos(source, res, root);
     let functions = info_map(&infos);
-    let effects = EffectAnalyzer::new(&source, &res, root, true);
-    let timing = read_timing_index(&source, &res, root);
-    let (call_counts, non_call_refs) = function_reference_sets(&source, root, &res, &functions);
-    let mut candidates = HashMap::<BindingId, NodeId>::new();
+    let timing = read_timing_index(source, res, root);
+    let (call_counts, non_call_refs) = function_reference_sets(source, root, res, &functions);
+    let mut candidates = HashMap::<BindingId, NodeId>::default();
     for info in &infos {
         if info.variadic {
             continue;
@@ -2736,14 +2801,14 @@ pub fn inline_expression_functions(
     // does not trip the too-many-arguments lint: it borrows the pass
     // inputs and takes only the arena being built.
     let build = |target: &mut Ast| -> ReferenceOrigins {
-        let mut origins = reference_origins(&res);
-        let mut inlined_counts = HashMap::<BindingId, usize>::new();
+        let mut origins = reference_origins(res);
+        let mut inlined_counts = HashMap::<BindingId, usize>::default();
         rewrite_expression_helpers(
-            &source,
+            source,
             target,
-            &res,
-            &statement_call_nodes(&source, root),
-            &effects,
+            res,
+            &statement_call_nodes(source, root),
+            effects,
             &timing,
             &functions,
             &candidates,
@@ -2769,31 +2834,87 @@ pub fn inline_expression_functions(
         }
         origins
     };
-    let mut trial = storm_lua_syntax::ast_utils::clone_without_origins(&source);
+
+    if candidates.is_empty() {
+        return CachedPassOutcome::unchanged();
+    }
+    let before = measure_size(source, root);
+    let mut trial = storm_lua_syntax::ast_utils::clone_without_origins(source);
     let trial_origins = build(&mut trial);
     let after = measure_size(&trial, root);
-    if after < before && expression_bindings_preserved(&trial, root, &res, &trial_origins) {
-        if ast.nodes.tracks_origins() {
-            let mut target = clone_ast(&source);
+    if after < before && expression_bindings_preserved(&trial, root, res, &trial_origins) {
+        let out = if source.nodes.tracks_origins() {
+            let mut target = clone_ast(source);
             let _ = build(&mut target);
-            *ast = target;
+            target
         } else {
-            *ast = trial;
-        }
-        PassResult {
-            root,
-            saved: Some((before - after) as u64),
-            details: None,
+            trial
+        };
+        CachedPassOutcome::Replaced {
+            ast: out,
+            result: PassResult {
+                root,
+                saved: Some((before - after) as u64),
+                details: None,
+            },
         }
     } else {
-        PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        }
+        CachedPassOutcome::unchanged()
     }
 }
 
+pub(crate) fn inline_expression_functions_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+    whole_program: bool,
+) -> CachedPassOutcome {
+    if cache.ast().strings.contains("_ENV") {
+        return CachedPassOutcome::unchanged();
+    }
+    inline_expression_functions_with_analysis(
+        cache.ast(),
+        cache.resolution(),
+        cache.effects(),
+        cache.root(),
+        aggressive,
+        whole_program,
+    )
+}
+
+pub fn inline_expression_functions(
+    ast: &mut Ast,
+    root: NodeId,
+    aggressive: bool,
+    whole_program: bool,
+) -> PassResult {
+    if ast.strings.contains("_ENV") {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    }
+    let res = resolve(ast, root);
+    let effects = EffectAnalyzer::new(ast, &res, root, true);
+    match inline_expression_functions_with_analysis(
+        ast,
+        &res,
+        &effects,
+        root,
+        aggressive,
+        whole_program,
+    ) {
+        CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
+        }
+        CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
+        },
+    }
+}
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -2847,8 +2968,8 @@ a = f(0.125)
             "do a=1 do b=2 end end function f() c=3 if a then d=4 else e=5 end end while a do f() end",
         )
         .expect("parse");
-        let mut expected_stmt: HashMap<NodeId, NodeId> = HashMap::new();
-        let mut expected_owner: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut expected_stmt: HashMap<NodeId, NodeId> = HashMap::default();
+        let mut expected_owner: HashMap<NodeId, NodeId> = HashMap::default();
         fn walk(
             ast: &Ast,
             node: NodeId,
@@ -3661,16 +3782,21 @@ fn block_enclosing_functions(source: &Ast, root: NodeId) -> HashMap<NodeId, (Nod
         if matches!(source.node(node), Node::Block(_)) {
             out.insert(node, (fn_node, fn_body));
         }
-        match source.node(node).clone() {
+        match source.node(node) {
             Node::Funcstat(target, function) => {
+                let (target, function) = (*target, *function);
                 walk(source, target, fn_node, fn_body, out);
-                if let Node::Function(_, _, body) = source.node(function).clone() {
+                if let Node::Function(_, _, body) = source.node(function) {
+                    let body = *body;
                     walk(source, body, function, body, out);
                 } else {
                     walk(source, function, fn_node, fn_body, out);
                 }
             }
-            Node::Function(_, _, body) => walk(source, body, node, body, out),
+            Node::Function(_, _, body) => {
+                let body = *body;
+                walk(source, body, node, body, out);
+            }
             _ => {
                 storm_lua_analysis::resolver::for_each_child(source, node, &mut |child| {
                     walk(source, child, fn_node, fn_body, out);
@@ -3678,7 +3804,7 @@ fn block_enclosing_functions(source: &Ast, root: NodeId) -> HashMap<NodeId, (Nod
             }
         }
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     walk(source, root, root, root, &mut out);
     out
 }
@@ -3800,7 +3926,7 @@ fn tail_assign_target_safe(
     // binding ids collected here).
     let body_node_list = walk_nodes(source, info.body);
     let body_nodes: HashSet<NodeId> = body_node_list.iter().copied().collect();
-    let mut name_writes = HashSet::<BindingId>::new();
+    let mut name_writes = HashSet::<BindingId>::default();
     let mut member_writes = Vec::<(BindingId, Vec<String>)>::new();
     let mut wild_member_write = false;
     let record_member_write = |ast: &Ast,
@@ -3981,7 +4107,7 @@ fn tail_assign_target_safe(
         if base_live && key_live {
             continue;
         }
-        let mut dep_bids = HashSet::new();
+        let mut dep_bids = HashSet::default();
         let mut dep_chains = Vec::new();
         let mut dep_wild = false;
         if !base_live {
@@ -4034,45 +4160,43 @@ fn one_use_reference_sets(
     ast: &Ast,
     root: NodeId,
     res: &Resolution,
-    functions: &HashMap<BindingId, FunctionInfo>,
+    function_bids: &HashSet<BindingId>,
 ) -> (HashMap<BindingId, usize>, HashSet<BindingId>) {
-    let mut direct_names = HashSet::new();
-    let mut definition_names = HashSet::new();
-    let mut call_counts = HashMap::<BindingId, usize>::new();
-    for node in walk_nodes(ast, root) {
-        match ast.node(node) {
-            Node::Call(function, _, method)
-                if method.is_none() && matches!(ast.node(*function), Node::Name(_)) =>
-            {
-                if let Some(bid) = res.node_bid.get(*function as usize).copied().flatten() {
-                    if functions.contains_key(&bid) {
-                        direct_names.insert(*function);
-                        *call_counts.entry(bid).or_default() += 1;
-                    }
-                }
-            }
-            Node::Funcstat(target, _) if matches!(ast.node(*target), Node::Name(_)) => {
-                if let Some(bid) = res.node_bid.get(*target as usize).copied().flatten() {
-                    if functions.contains_key(&bid) {
-                        definition_names.insert(*target);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut bad_refs = HashSet::new();
-    for node in walk_nodes(ast, root) {
-        if !matches!(ast.node(node), Node::Name(_))
-            || direct_names.contains(&node)
-            || definition_names.contains(&node)
+    let mut direct_names = HashSet::default();
+    let mut definition_names = HashSet::default();
+    let mut call_counts = HashMap::<BindingId, usize>::default();
+    let mut name_refs = Vec::<(NodeId, BindingId)>::new();
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |node| match ast.node(node) {
+        Node::Call(function, _, method)
+            if method.is_none() && matches!(ast.node(*function), Node::Name(_)) =>
         {
-            continue;
-        }
-        if let Some(bid) = res.node_bid.get(node as usize).copied().flatten() {
-            if functions.contains_key(&bid) {
-                bad_refs.insert(bid);
+            if let Some(bid) = res.node_bid.get(*function as usize).copied().flatten() {
+                if function_bids.contains(&bid) {
+                    direct_names.insert(*function);
+                    *call_counts.entry(bid).or_default() += 1;
+                }
             }
+        }
+        Node::Funcstat(target, _) if matches!(ast.node(*target), Node::Name(_)) => {
+            if let Some(bid) = res.node_bid.get(*target as usize).copied().flatten() {
+                if function_bids.contains(&bid) {
+                    definition_names.insert(*target);
+                }
+            }
+        }
+        Node::Name(_) => {
+            if let Some(bid) = res.node_bid.get(node as usize).copied().flatten() {
+                if function_bids.contains(&bid) {
+                    name_refs.push((node, bid));
+                }
+            }
+        }
+        _ => {}
+    });
+    let mut bad_refs = HashSet::default();
+    for (node, bid) in name_refs {
+        if !direct_names.contains(&node) && !definition_names.contains(&node) {
+            bad_refs.insert(bid);
         }
     }
     (call_counts, bad_refs)
@@ -4097,32 +4221,29 @@ fn block_local_budgets(source: &Ast, root: NodeId) -> HashMap<NodeId, usize> {
             });
             budgets.insert(node, max);
         }
-        match source.node(node).clone() {
+        match source.node(node) {
             Node::Funcstat(target, function) => {
+                let (target, function) = (*target, *function);
                 walk(source, target, fn_body, fn_params, memo, budgets);
-                if let Node::Function(params, _, body) = source.node(function).clone() {
+                if let Node::Function(params, _, body) = source.node(function) {
                     let extra = usize::from(matches!(source.node(target), Node::Methodname(..)));
-                    walk(source, body, body, params.len() + extra, memo, budgets);
+                    walk(source, *body, *body, params.len() + extra, memo, budgets);
                 } else {
                     walk(source, function, fn_body, fn_params, memo, budgets);
                 }
             }
             Node::Function(params, _, body) => {
-                walk(source, body, body, params.len(), memo, budgets);
+                walk(source, *body, *body, params.len(), memo, budgets);
             }
             _ => {
-                let mut children = Vec::new();
                 storm_lua_syntax::ast_utils::for_each_child(source, node, &mut |child| {
-                    children.push(child);
-                });
-                for child in children {
                     walk(source, child, fn_body, fn_params, memo, budgets);
-                }
+                });
             }
         }
     }
-    let mut memo = HashMap::new();
-    let mut budgets = HashMap::new();
+    let mut memo = HashMap::default();
+    let mut budgets = HashMap::default();
     walk(source, root, root, 0, &mut memo, &mut budgets);
     budgets
 }
@@ -4141,7 +4262,7 @@ fn fusion_site_jumps_into_new_locals(
     let Node::Block(statements) = source.node(site.block) else {
         return false;
     };
-    let mut labels_after = HashSet::new();
+    let mut labels_after = HashSet::default();
     for statement in statements.iter().skip(site.index + 1) {
         if let Node::Label(symbol) = source.node(*statement) {
             labels_after.insert(*symbol);
@@ -4166,15 +4287,381 @@ fn fusion_site_jumps_into_new_locals(
         })
 }
 
+struct OneUseFusionWin {
+    ast: Ast,
+    detail: String,
+    old_len: usize,
+    new_len: usize,
+    relocated: Option<Resolution>,
+}
+
+fn inline_one_use_statement_and_tail_round(
+    source: &Ast,
+    res: &Resolution,
+    root: NodeId,
+    serial: &mut usize,
+    known_old_len: Option<usize>,
+) -> Option<OneUseFusionWin> {
+    let infos = function_infos(source, res, root);
+    if infos.is_empty() {
+        return None;
+    }
+    let function_bids: HashSet<BindingId> = infos.iter().map(|info| info.bid).collect();
+    let (call_counts, bad_refs) = one_use_reference_sets(source, root, res, &function_bids);
+    let mut budgets: Option<HashMap<NodeId, usize>> = None;
+    let mut enclosing: Option<HashMap<NodeId, (NodeId, NodeId)>> = None;
+    let mut cached_old_len = known_old_len;
+
+    for info in &infos {
+        if call_counts.get(&info.bid).copied().unwrap_or(0) != 1 || bad_refs.contains(&info.bid) {
+            continue;
+        }
+        let binding_name = source.strings.get(res.binding(info.bid).name);
+        if storm_lua_spec::environment::VEHICLE_CALLBACKS.contains(&binding_name) || info.variadic {
+            continue;
+        }
+        let mut has_forbidden = false;
+        let mut return_count = 0usize;
+        let mut single_return = None;
+        storm_lua_syntax::ast_utils::walk(source, info.body, &mut |node| match source.node(node) {
+            Node::Goto(_) | Node::Label(_) | Node::Vararg => has_forbidden = true,
+            Node::Return(_) => {
+                return_count += 1;
+                single_return = Some(node);
+            }
+            _ => {}
+        });
+        if has_forbidden {
+            continue;
+        }
+        let Node::Block(body_statements) = source.node(info.body) else {
+            continue;
+        };
+        let statement_mode = return_count == 0;
+        let tail_mode = return_count == 1 && body_statements.last().copied() == single_return;
+        if !statement_mode && !tail_mode {
+            continue;
+        }
+
+        *serial += 1;
+        // Source-only rejection gates, hoisted ahead of the trial
+        // clone: the fusion site search, the tail-assignment target
+        // check, the goto-into-new-locals check, the surplus-args
+        // check, and the local-budget check read only the round source,
+        // never the trial arena, so evaluating them before the clone
+        // cannot change their outcomes. `serial` is consumed at the
+        // same point as before, so candidates that pass still receive
+        // the same generated names.
+        let Some(site) =
+            find_fusion_site_block(source, res, root, info.bid, statement_mode, tail_mode)
+        else {
+            continue;
+        };
+        // A member target is located before the call runs in source
+        // order unless it denotes a caller register; splicing the
+        // body first would locate it after the body instead.
+        if matches!(site.kind, FusionKind::TailAssign) {
+            let enclosing_map =
+                enclosing.get_or_insert_with(|| block_enclosing_functions(source, root));
+            if !tail_assign_target_safe(source, res, &site, info, enclosing_map) {
+                continue;
+            }
+        }
+        // The splice declares the parameter binding (and any body
+        // locals) at the site; a goto jumping over that point to a
+        // later label in the same block would jump into their scope
+        // and fail to load (candidate N).
+        let splice_declares_locals = !info.parameters.is_empty()
+            || body_statements.iter().any(|statement| {
+                matches!(
+                    source.node(*statement),
+                    Node::Local(..) | Node::Localfunc(..)
+                )
+            });
+        if splice_declares_locals {
+            let enclosing_map =
+                enclosing.get_or_insert_with(|| block_enclosing_functions(source, root));
+            if fusion_site_jumps_into_new_locals(source, enclosing_map, &site) {
+                continue;
+            }
+        }
+        let Node::Call(_, call_args, _) = source.node(site.call) else {
+            continue;
+        };
+        // Safety fix mirrored from TS: a zero-parameter function cannot drop
+        // evaluation of surplus arguments in tail mode (or statement mode).
+        if info.parameters.is_empty() && !call_args.is_empty() {
+            continue;
+        }
+        // Local budget: splicing the callee body into the caller
+        // adds the callee's whole local peak (its parameters plus
+        // its body locals) on top of the caller's active locals.
+        let budgets_map = budgets.get_or_insert_with(|| block_local_budgets(source, root));
+        let caller_max = budgets_map.get(&site.block).copied().unwrap_or(0);
+        let callee_peak =
+            super::single_member_cache::max_active_locals(source, info.parameters.len(), info.body);
+        if caller_max + callee_peak > super::single_member_cache::MAX_LOCALS {
+            continue;
+        }
+        let call_args = call_args.clone();
+
+        let function_scope = res
+            .node_scope_id
+            .get(info.function as usize)
+            .copied()
+            .flatten()
+            .unwrap_or(0);
+        let mut trial = clone_ast(source);
+        let mut renamed = HashMap::<BindingId, SymbolId>::default();
+        for (bid, binding) in res.bindings.iter().enumerate().skip(1) {
+            if binding.kind != storm_lua_analysis::resolver::BindingKind::Global
+                && scope_descendant(res, binding.scope, function_scope)
+            {
+                let base = format!("__i{serial}_{bid}");
+                let mut name = base.clone();
+                let mut suffix = 0;
+                while trial.strings.contains(&name) {
+                    suffix += 1;
+                    name = format!("{base}_{suffix}");
+                }
+                let symbol = trial.strings.intern(&name);
+                renamed.insert(bid as BindingId, symbol);
+            }
+        }
+        let mut free_references = Vec::new();
+        let first_alpha_node = trial.nodes.len();
+        let alpha_function = alpha_clone_node(
+            &mut trial,
+            source,
+            res,
+            info.function,
+            &renamed,
+            &mut free_references,
+        );
+        let Node::Function(alpha_params, _, alpha_body) = trial.node(alpha_function).clone() else {
+            continue;
+        };
+        let Node::Block(alpha_statements) = trial.node(alpha_body).clone() else {
+            continue;
+        };
+        let alpha_tail = alpha_statements.last().copied();
+
+        if trial.nodes.tracks_origins() {
+            for copied in first_alpha_node..trial.nodes.len() {
+                trial
+                    .nodes
+                    .add_inline_context(copied as NodeId, info.function, site.call);
+                trial.nodes.relate_from_role(
+                    copied as NodeId,
+                    &source.nodes,
+                    site.call,
+                    "one-use-function-call-site",
+                    storm_lua_syntax::explanation::RelationRole::CallSite,
+                );
+            }
+        }
+        let mut replacement = Vec::<NodeId>::new();
+        if !alpha_params.is_empty() {
+            let args = call_args;
+            let local = trial.push(Node::Local(alpha_params.clone(), args));
+            trial.nodes.derive_from(
+                local,
+                &source.nodes,
+                site.statement,
+                "inlined-parameter-binding",
+            );
+            for index in 0..alpha_params.len() {
+                trial.nodes.copy_name_from(
+                    local,
+                    storm_lua_syntax::NameSite::Binding(index as u32),
+                    &source.nodes,
+                    info.function,
+                    storm_lua_syntax::NameSite::Parameter(index as u32),
+                );
+            }
+            replacement.push(local);
+        }
+        match site.kind {
+            FusionKind::Statement => {
+                replacement.extend(alpha_statements.iter().copied());
+            }
+            FusionKind::TailLocal => {
+                replacement.extend(
+                    alpha_statements[..alpha_statements.len().saturating_sub(1)]
+                        .iter()
+                        .copied(),
+                );
+                let Some(Node::Return(tail_values)) =
+                    alpha_tail.map(|tail| trial.node(tail).clone())
+                else {
+                    continue;
+                };
+                let Node::Local(names, _) = source.node(site.statement).clone() else {
+                    continue;
+                };
+                let statement = trial.push(Node::Local(names, tail_values));
+                trial.nodes.derive_from(
+                    statement,
+                    &source.nodes,
+                    site.statement,
+                    "inlined-tail-local",
+                );
+                if let Some(tail) = alpha_tail {
+                    trial
+                        .nodes
+                        .relate_within(statement, tail, "inlined-tail-return");
+                }
+                replacement.push(statement);
+            }
+            FusionKind::TailAssign => {
+                replacement.extend(
+                    alpha_statements[..alpha_statements.len().saturating_sub(1)]
+                        .iter()
+                        .copied(),
+                );
+                let Some(Node::Return(mut tail_values)) =
+                    alpha_tail.map(|tail| trial.node(tail).clone())
+                else {
+                    continue;
+                };
+                let Node::Assign(targets, _) = source.node(site.statement).clone() else {
+                    continue;
+                };
+                if tail_values.is_empty() {
+                    let nil_node = trial.push(Node::Nil);
+                    if let Some(tail) = alpha_tail {
+                        trial
+                            .nodes
+                            .relate_within(nil_node, tail, "inlined-tail-return");
+                    }
+                    tail_values.push(nil_node);
+                }
+                let statement = trial.push(Node::Assign(targets, tail_values));
+                trial.nodes.derive_from(
+                    statement,
+                    &source.nodes,
+                    site.statement,
+                    "inlined-tail-assignment",
+                );
+                if let Some(tail) = alpha_tail {
+                    trial
+                        .nodes
+                        .relate_within(statement, tail, "inlined-tail-return");
+                }
+                replacement.push(statement);
+            }
+        }
+        let Node::Block(mut block_statements) = trial.node(site.block).clone() else {
+            continue;
+        };
+        block_statements.splice(site.index..=site.index, replacement);
+        trial.nodes.rewrite(
+            site.block,
+            Node::Block(block_statements),
+            "one-use-function-fusion",
+        );
+        remove_statement_from_blocks(&mut trial, info.declaration);
+
+        // Alpha-renaming protects the callee's own locals, not its free
+        // variables. Resolve the actual inserted references again: the
+        // original declaration node + name + kind must still identify the
+        // same captured storage (BindingIds are rebuilt after insertion).
+        // This also catches caller-local shadowing of an original global.
+        let relocated = if !free_references.is_empty() {
+            let relocated = resolve(&trial, root);
+            if free_references.iter().any(|&(node, old_bid)| {
+                let Some(new_bid) = relocated.node_bid.get(node as usize).copied().flatten() else {
+                    return true;
+                };
+                let (old, new) = (res.binding(old_bid), relocated.binding(new_bid));
+                old.name != new.name || old.kind != new.kind || old.decl_node != new.decl_node
+            }) {
+                continue;
+            }
+            Some(relocated)
+        } else {
+            None
+        };
+
+        let old_len = *cached_old_len.get_or_insert_with(|| measure_size(source, root));
+        let new_len = measure_size(&trial, root);
+        let allowance = 4000.0f64.max(old_len as f64 * 0.4);
+        if (new_len as f64) < old_len as f64 + allowance {
+            let detail = format!(
+                "function={binding_name};mode={};delta={}",
+                if statement_mode { "statement" } else { "tail" },
+                old_len as isize - new_len as isize
+            );
+            return Some(OneUseFusionWin {
+                ast: trial,
+                detail,
+                old_len,
+                new_len,
+                relocated,
+            });
+        }
+    }
+    None
+}
+
+pub(crate) fn inline_one_use_statement_and_tail_functions_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+    max_rounds: usize,
+) -> crate::analysis_cache::CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if max_rounds == 0 || source.strings.contains("_ENV") {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    let mut serial = 0usize;
+    let Some(first_win) = inline_one_use_statement_and_tail_round(
+        source,
+        cache.resolution(),
+        root,
+        &mut serial,
+        None,
+    ) else {
+        return crate::analysis_cache::CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(Vec::new()),
+        };
+    };
+    let original_size = first_win.old_len;
+    let mut current = first_win.ast;
+    let mut current_size = first_win.new_len;
+    let mut next_res = first_win.relocated;
+    let mut details = vec![first_win.detail];
+    for _ in 1..max_rounds {
+        let res = next_res.take().unwrap_or_else(|| resolve(&current, root));
+        let Some(win) = inline_one_use_statement_and_tail_round(
+            &current,
+            &res,
+            root,
+            &mut serial,
+            Some(current_size),
+        ) else {
+            break;
+        };
+        current = win.ast;
+        current_size = win.new_len;
+        next_res = win.relocated;
+        details.push(win.detail);
+    }
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: current,
+        result: PassResult {
+            root,
+            saved: Some(original_size.saturating_sub(current_size) as u64),
+            details: Some(details),
+        },
+    }
+}
+
 pub fn inline_one_use_statement_and_tail_functions(
     ast: &mut Ast,
     root: NodeId,
     max_rounds: usize,
 ) -> PassResult {
-    let original_size = measure_size(ast, root);
-    // Implicit global accesses use the lexical _ENV upvalue in Lua 5.3.
-    // The resolver's global BindingId alone cannot prove that environment is
-    // unchanged after crossing a function boundary.
     if ast.strings.contains("_ENV") {
         return PassResult {
             root,
@@ -4182,347 +4669,66 @@ pub fn inline_one_use_statement_and_tail_functions(
             details: None,
         };
     }
-    let mut serial = 0usize;
-    let mut details = Vec::new();
-
-    for _ in 0..max_rounds {
-        let source = &*ast;
-        let res = resolve(source, root);
-        let budgets = block_local_budgets(source, root);
-        let enclosing = block_enclosing_functions(source, root);
-        let infos = function_infos(source, &res, root);
-        let functions = info_map(&infos);
-        let (call_counts, bad_refs) = one_use_reference_sets(source, root, &res, &functions);
-        let mut applied = false;
-
-        for info in &infos {
-            if call_counts.get(&info.bid).copied().unwrap_or(0) != 1 || bad_refs.contains(&info.bid)
-            {
-                continue;
-            }
-            let binding_name = source.strings.get(res.binding(info.bid).name);
-            if storm_lua_spec::environment::VEHICLE_CALLBACKS.contains(&binding_name)
-                || info.variadic
-            {
-                continue;
-            }
-            let body_nodes = walk_nodes(source, info.body);
-            if body_nodes.iter().any(|node| {
-                matches!(
-                    source.node(*node),
-                    Node::Goto(_) | Node::Label(_) | Node::Vararg
-                )
-            }) {
-                continue;
-            }
-            let returns = body_nodes
-                .iter()
-                .copied()
-                .filter(|node| matches!(source.node(*node), Node::Return(_)))
-                .collect::<Vec<_>>();
-            let Node::Block(body_statements) = source.node(info.body) else {
-                continue;
-            };
-            let statement_mode = returns.is_empty();
-            let tail_mode =
-                returns.len() == 1 && body_statements.last().copied() == Some(returns[0]);
-            if !statement_mode && !tail_mode {
-                continue;
-            }
-
-            serial += 1;
-            // Source-only rejection gates, hoisted ahead of the trial
-            // clone: the fusion site search, the tail-assignment target
-            // check and the goto-into-new-locals check read only the
-            // round source (its AST, resolution and enclosing map),
-            // never the trial arena, so evaluating them before the
-            // clone cannot change their outcomes. `serial` is consumed
-            // at the same point as before, so candidates that pass
-            // still receive the same generated names.
-            let Some(site) =
-                find_fusion_site_block(source, &res, root, info.bid, statement_mode, tail_mode)
-            else {
-                continue;
-            };
-            // A member target is located before the call runs in source
-            // order unless it denotes a caller register; splicing the
-            // body first would locate it after the body instead.
-            if matches!(site.kind, FusionKind::TailAssign)
-                && !tail_assign_target_safe(source, &res, &site, info, &enclosing)
-            {
-                continue;
-            }
-            // The splice declares the parameter binding (and any body
-            // locals) at the site; a goto jumping over that point to a
-            // later label in the same block would jump into their scope
-            // and fail to load (candidate N). The declaration test is
-            // evaluated on the source body: the alpha clone renames
-            // bindings but never changes the parameter count or which
-            // statements are local declarations.
-            let splice_declares_locals = !info.parameters.is_empty()
-                || body_statements.iter().any(|statement| {
-                    matches!(
-                        source.node(*statement),
-                        Node::Local(..) | Node::Localfunc(..)
-                    )
-                });
-            if splice_declares_locals
-                && fusion_site_jumps_into_new_locals(source, &enclosing, &site)
-            {
-                continue;
-            }
-            let function_scope = res
-                .node_scope_id
-                .get(info.function as usize)
-                .copied()
-                .flatten()
-                .unwrap_or(0);
-            let mut trial = clone_ast(source);
-            let mut renamed = HashMap::<BindingId, SymbolId>::new();
-            for (bid, binding) in res.bindings.iter().enumerate().skip(1) {
-                if binding.kind != storm_lua_analysis::resolver::BindingKind::Global
-                    && scope_descendant(&res, binding.scope, function_scope)
-                {
-                    let base = format!("__i{serial}_{bid}");
-                    let mut name = base.clone();
-                    let mut suffix = 0;
-                    while trial.strings.contains(&name) {
-                        suffix += 1;
-                        name = format!("{base}_{suffix}");
-                    }
-                    let symbol = trial.strings.intern(&name);
-                    renamed.insert(bid as BindingId, symbol);
-                }
-            }
-            let mut free_references = Vec::new();
-            let first_alpha_node = trial.nodes.len();
-            let alpha_function = alpha_clone_node(
-                &mut trial,
-                source,
-                &res,
-                info.function,
-                &renamed,
-                &mut free_references,
-            );
-            let Node::Function(alpha_params, _, alpha_body) = trial.node(alpha_function).clone()
-            else {
-                continue;
-            };
-            let Node::Block(alpha_statements) = trial.node(alpha_body).clone() else {
-                continue;
-            };
-            let alpha_tail = alpha_statements.last().copied();
-
-            let Node::Call(_, call_args, _) = source.node(site.call).clone() else {
-                continue;
-            };
-            // Safety fix mirrored from TS: a zero-parameter function cannot drop
-            // evaluation of surplus arguments in tail mode (or statement mode).
-            if alpha_params.is_empty() && !call_args.is_empty() {
-                continue;
-            }
-            // Local budget: splicing the callee body into the caller
-            // adds the callee's whole local peak (its parameters plus
-            // its body locals) on top of the caller's active locals.
-            // Skip the fusion when the sum could exceed the VM's 200
-            // simultaneous-local limit; both sides use the shared
-            // conservative whole-function maximum. (The tail form's
-            // result local is the call statement's own declaration,
-            // already counted in the caller's maximum.)
-            let caller_max = budgets.get(&site.block).copied().unwrap_or(0);
-            let callee_peak = super::single_member_cache::max_active_locals(
-                source,
-                info.parameters.len(),
-                info.body,
-            );
-            if caller_max + callee_peak > super::single_member_cache::MAX_LOCALS {
-                continue;
-            }
-
-            if trial.nodes.tracks_origins() {
-                for copied in first_alpha_node..trial.nodes.len() {
-                    trial
-                        .nodes
-                        .add_inline_context(copied as NodeId, info.function, site.call);
-                    trial.nodes.relate_from_role(
-                        copied as NodeId,
-                        &source.nodes,
-                        site.call,
-                        "one-use-function-call-site",
-                        storm_lua_syntax::explanation::RelationRole::CallSite,
-                    );
-                }
-            }
-            let mut replacement = Vec::<NodeId>::new();
-            if !alpha_params.is_empty() {
-                let args = call_args;
-                let local = trial.push(Node::Local(alpha_params.clone(), args));
-                trial.nodes.derive_from(
-                    local,
-                    &source.nodes,
-                    site.statement,
-                    "inlined-parameter-binding",
-                );
-                for index in 0..alpha_params.len() {
-                    trial.nodes.copy_name_from(
-                        local,
-                        storm_lua_syntax::NameSite::Binding(index as u32),
-                        &source.nodes,
-                        info.function,
-                        storm_lua_syntax::NameSite::Parameter(index as u32),
-                    );
-                }
-                replacement.push(local);
-            }
-            match site.kind {
-                FusionKind::Statement => {
-                    replacement.extend(alpha_statements.iter().copied());
-                }
-                FusionKind::TailLocal => {
-                    replacement.extend(
-                        alpha_statements[..alpha_statements.len().saturating_sub(1)]
-                            .iter()
-                            .copied(),
-                    );
-                    let Some(Node::Return(tail_values)) =
-                        alpha_tail.map(|tail| trial.node(tail).clone())
-                    else {
-                        continue;
-                    };
-                    let Node::Local(names, _) = source.node(site.statement).clone() else {
-                        continue;
-                    };
-                    let statement = trial.push(Node::Local(names, tail_values));
-                    trial.nodes.derive_from(
-                        statement,
-                        &source.nodes,
-                        site.statement,
-                        "inlined-tail-local",
-                    );
-                    if let Some(tail) = alpha_tail {
-                        trial
-                            .nodes
-                            .relate_within(statement, tail, "inlined-tail-return");
-                    }
-                    replacement.push(statement);
-                }
-                FusionKind::TailAssign => {
-                    replacement.extend(
-                        alpha_statements[..alpha_statements.len().saturating_sub(1)]
-                            .iter()
-                            .copied(),
-                    );
-                    let Some(Node::Return(mut tail_values)) =
-                        alpha_tail.map(|tail| trial.node(tail).clone())
-                    else {
-                        continue;
-                    };
-                    let Node::Assign(targets, _) = source.node(site.statement).clone() else {
-                        continue;
-                    };
-                    if tail_values.is_empty() {
-                        let nil_node = trial.push(Node::Nil);
-                        if let Some(tail) = alpha_tail {
-                            trial
-                                .nodes
-                                .relate_within(nil_node, tail, "inlined-tail-return");
-                        }
-                        tail_values.push(nil_node);
-                    }
-                    let statement = trial.push(Node::Assign(targets, tail_values));
-                    trial.nodes.derive_from(
-                        statement,
-                        &source.nodes,
-                        site.statement,
-                        "inlined-tail-assignment",
-                    );
-                    if let Some(tail) = alpha_tail {
-                        trial
-                            .nodes
-                            .relate_within(statement, tail, "inlined-tail-return");
-                    }
-                    replacement.push(statement);
-                }
-            }
-            let Node::Block(mut block_statements) = trial.node(site.block).clone() else {
-                continue;
-            };
-            block_statements.splice(site.index..=site.index, replacement);
-            trial.nodes.rewrite(
-                site.block,
-                Node::Block(block_statements),
-                "one-use-function-fusion",
-            );
-            remove_statement_from_blocks(&mut trial, info.declaration);
-
-            // Alpha-renaming protects the callee's own locals, not its free
-            // variables. Resolve the actual inserted references again: the
-            // original declaration node + name + kind must still identify the
-            // same captured storage (BindingIds are rebuilt after insertion).
-            // This also catches caller-local shadowing of an original global.
-            if !free_references.is_empty() {
-                let relocated = resolve(&trial, root);
-                if free_references.iter().any(|&(node, old_bid)| {
-                    let Some(new_bid) = relocated.node_bid.get(node as usize).copied().flatten()
-                    else {
-                        return true;
-                    };
-                    let (old, new) = (res.binding(old_bid), relocated.binding(new_bid));
-                    old.name != new.name || old.kind != new.kind || old.decl_node != new.decl_node
-                }) {
-                    continue;
-                }
-            }
-
-            let old_len = measure_size(source, root);
-            let new_len = measure_size(&trial, root);
-            let allowance = 4000.0f64.max(old_len as f64 * 0.4);
-            if (new_len as f64) < old_len as f64 + allowance {
-                let detail = format!(
-                    "function={binding_name};mode={};delta={}",
-                    if statement_mode { "statement" } else { "tail" },
-                    old_len as isize - new_len as isize
-                );
-                *ast = trial;
-                details.push(detail);
-                applied = true;
-                break;
-            }
-        }
-        if !applied {
-            break;
-        }
+    if max_rounds == 0 {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: Some(Vec::new()),
+        };
     }
-
+    let mut serial = 0usize;
+    let res = resolve(ast, root);
+    let Some(first_win) =
+        inline_one_use_statement_and_tail_round(ast, &res, root, &mut serial, None)
+    else {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: Some(Vec::new()),
+        };
+    };
+    let original_size = first_win.old_len;
+    let mut current = first_win.ast;
+    let mut current_size = first_win.new_len;
+    let mut next_res = first_win.relocated;
+    let mut details = vec![first_win.detail];
+    for _ in 1..max_rounds {
+        let res = next_res.take().unwrap_or_else(|| resolve(&current, root));
+        let Some(win) = inline_one_use_statement_and_tail_round(
+            &current,
+            &res,
+            root,
+            &mut serial,
+            Some(current_size),
+        ) else {
+            break;
+        };
+        current = win.ast;
+        current_size = win.new_len;
+        next_res = win.relocated;
+        details.push(win.detail);
+    }
+    *ast = current;
     PassResult {
         root,
-        saved: Some(original_size.saturating_sub(measure_size(ast, root)) as u64),
+        saved: Some(original_size.saturating_sub(current_size) as u64),
         details: Some(details),
     }
 }
 
 /// Late reversal of a one-use expression helper (`postprocess.ts`).
-pub fn inline_one_use_expression_helpers(
-    ast: &mut Ast,
+fn inline_one_use_expression_helpers_with_analysis(
+    source: &Ast,
+    res: &Resolution,
+    effects: &EffectAnalyzer<'_>,
     root: NodeId,
     aggressive: bool,
-) -> PassResult {
-    let before = measure_size(ast, root);
-    if ast.strings.contains("_ENV") {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
-    }
-    let source = clone_ast(ast);
-    let res = resolve(&source, root);
-    let infos = function_infos(&source, &res, root);
+) -> CachedPassOutcome {
+    let infos = function_infos(source, res, root);
     let functions = info_map(&infos);
-    let effects = EffectAnalyzer::new(&source, &res, root, true);
-    let timing = read_timing_index(&source, &res, root);
-    let (call_counts, non_call_refs) = function_reference_sets(&source, root, &res, &functions);
-    let mut returns = HashMap::<BindingId, NodeId>::new();
+    let timing = read_timing_index(source, res, root);
+    let (call_counts, non_call_refs) = function_reference_sets(source, root, res, &functions);
+    let mut returns = HashMap::<BindingId, NodeId>::default();
     for info in &infos {
         if info.variadic {
             continue;
@@ -4615,7 +4821,7 @@ pub fn inline_one_use_expression_helpers(
         ) {
             return;
         }
-        let mut replacements = HashMap::new();
+        let mut replacements = HashMap::default();
         for (index, parameter_bid) in info.parameter_bids.iter().copied().enumerate() {
             let uses = count_param_uses(source, res, *return_expr, parameter_bid);
             let source_argument = match source.node(node) {
@@ -4683,15 +4889,15 @@ pub fn inline_one_use_expression_helpers(
         inlined.insert(bid);
     }
 
-    let mut target = clone_ast(&source);
-    let mut origins = reference_origins(&res);
-    let mut inlined = HashSet::new();
+    let mut target = clone_ast(source);
+    let mut origins = reference_origins(res);
+    let mut inlined = HashSet::default();
     rewrite(
-        &source,
+        source,
         &mut target,
-        &res,
-        &statement_call_nodes(&source, root),
-        &effects,
+        res,
+        &statement_call_nodes(source, root),
+        effects,
         &timing,
         &functions,
         &returns,
@@ -4707,19 +4913,71 @@ pub fn inline_one_use_expression_helpers(
             remove_statement_from_blocks(&mut target, info.declaration);
         }
     }
+
+    if inlined.is_empty() {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["inlined=0".to_string()]),
+        };
+    }
+    let before = measure_size(source, root);
     let after = measure_size(&target, root);
-    if after < before && expression_bindings_preserved(&target, root, &res, &origins) {
-        *ast = target;
-        PassResult {
-            root,
-            saved: Some((before - after) as u64),
-            details: Some(vec![format!("inlined={}", inlined.len())]),
+    if after < before && expression_bindings_preserved(&target, root, res, &origins) {
+        CachedPassOutcome::Replaced {
+            ast: target,
+            result: PassResult {
+                root,
+                saved: Some((before - after) as u64),
+                details: Some(vec![format!("inlined={}", inlined.len())]),
+            },
         }
     } else {
-        PassResult {
-            root,
+        CachedPassOutcome::Unchanged {
             saved: Some(0),
             details: Some(vec!["inlined=0".to_string()]),
         }
+    }
+}
+
+pub(crate) fn inline_one_use_expression_helpers_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+) -> CachedPassOutcome {
+    if cache.ast().strings.contains("_ENV") {
+        return CachedPassOutcome::unchanged();
+    }
+    inline_one_use_expression_helpers_with_analysis(
+        cache.ast(),
+        cache.resolution(),
+        cache.effects(),
+        cache.root(),
+        aggressive,
+    )
+}
+
+pub fn inline_one_use_expression_helpers(
+    ast: &mut Ast,
+    root: NodeId,
+    aggressive: bool,
+) -> PassResult {
+    if ast.strings.contains("_ENV") {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    }
+    let res = resolve(ast, root);
+    let effects = EffectAnalyzer::new(ast, &res, root, true);
+    match inline_one_use_expression_helpers_with_analysis(ast, &res, &effects, root, aggressive) {
+        CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
+        }
+        CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
+        },
     }
 }

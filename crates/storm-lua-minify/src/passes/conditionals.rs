@@ -1,5 +1,6 @@
 //! Conditional call/assignment/return lowering (`passes/conditionals.ts`).
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::{ast_same, EffectAnalyzer};
 use storm_lua_analysis::resolver::{resolve, BindingKind, Resolution};
@@ -946,6 +947,79 @@ fn process(ast: &mut Ast, root: NodeId, kind: ConditionalKind) -> PassResult {
         } else {
             vec![format!("lowered={lowered}")]
         }),
+    }
+}
+
+fn process_cached(cache: &AnalysisCache<'_>, kind: ConditionalKind) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    let res = cache.resolution();
+    let analyzer = cache.effects();
+    let mut target = storm_lua_syntax::ast_utils::inherit_ast(source);
+    target.nodes = source.nodes.clone();
+    let mut lowered = 0usize;
+    let pass = ConditionalPass { root, kind };
+    let out = transform_node(&mut target, res, analyzer, root, &pass, &mut lowered);
+    if lowered == 0 {
+        if target.nodes.len() == source.nodes.len()
+            && target.nodes.generation() == source.nodes.generation()
+        {
+            return CachedPassOutcome::Unchanged {
+                saved: Some(0),
+                details: Some(Vec::new()),
+            };
+        }
+        return CachedPassOutcome::Replaced {
+            ast: target,
+            result: PassResult {
+                root: out,
+                saved: Some(0),
+                details: Some(Vec::new()),
+            },
+        };
+    }
+    let original = measure_size(source, root);
+    let after = measure_size(&target, out);
+    CachedPassOutcome::Replaced {
+        ast: target,
+        result: PassResult {
+            root: out,
+            saved: Some(original.saturating_sub(after) as u64),
+            details: Some(vec![format!("lowered={lowered}")]),
+        },
+    }
+}
+
+pub(crate) fn lower_conditional_calls_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    process_cached(cache, ConditionalKind::Calls)
+}
+
+pub(crate) fn lower_conditional_assignments_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    process_cached(cache, ConditionalKind::Assignments)
+}
+
+pub(crate) fn lower_conditional_returns_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    let mut target = storm_lua_syntax::ast_utils::inherit_ast(source);
+    target.nodes = source.nodes.clone();
+    let mut lowered = 0usize;
+    let out = transform_return_node(&mut target, root, &mut lowered);
+    if lowered == 0 {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(Vec::new()),
+        };
+    }
+    let original = measure_size(source, root);
+    let after = measure_size(&target, out);
+    CachedPassOutcome::Replaced {
+        ast: target,
+        result: PassResult {
+            root: out,
+            saved: Some(original.saturating_sub(after) as u64),
+            details: Some(vec![format!("lowered={lowered}")]),
+        },
     }
 }
 

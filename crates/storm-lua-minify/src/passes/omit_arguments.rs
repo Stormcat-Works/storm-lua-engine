@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::EffectAnalyzer;
 use storm_lua_analysis::resolver::{resolve, BindingId, BindingKind, Resolution};
@@ -12,12 +13,6 @@ struct FunctionInfo {
     parameter_bids: Vec<BindingId>,
     body: NodeId,
     variadic: bool,
-}
-
-fn clone_ast(source: &Ast) -> Ast {
-    let mut ast = storm_lua_syntax::ast_utils::inherit_ast(source);
-    ast.nodes = source.nodes.clone();
-    ast
 }
 
 fn unconditional_direct_call_args(
@@ -179,11 +174,14 @@ fn can_omit(
     normalized_body(source, res, info.body, &original) == *missing
 }
 
-pub fn omit_equivalent_trailing_arguments(ast: &mut Ast, root: NodeId) -> PassResult {
-    let source = clone_ast(ast);
-    let res = resolve(&source, root);
-    let analyzer = EffectAnalyzer::new(&source, &res, root, true);
-    let functions = functions(&source, &res);
+fn omit_equivalent_trailing_arguments_with_analysis(
+    source: &Ast,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
+) -> CachedPassOutcome {
+    let mut target: Option<Ast> = None;
+    let functions = functions(source, res);
     // `normalized_body` folds a trial copy of the body in a fragment
     // arena, where chunk-level redefinitions or shadowing of a builtin
     // root (a Funcstat or assignment writing `math.max`, a write through
@@ -200,7 +198,7 @@ pub fn omit_equivalent_trailing_arguments(ast: &mut Ast, root: NodeId) -> PassRe
     let mut missing_cache = HashMap::new();
     let mut direct_call_args_cache = HashMap::<BindingId, u64>::new();
     let mut nodes = Vec::new();
-    storm_lua_analysis::effects::walk(&source, root, &mut nodes);
+    storm_lua_analysis::effects::walk(source, root, &mut nodes);
 
     for node in nodes.into_iter().rev() {
         let Node::Call(function, arguments, method) = source.node(node).clone() else {
@@ -219,7 +217,7 @@ pub fn omit_equivalent_trailing_arguments(ast: &mut Ast, root: NodeId) -> PassRe
             continue;
         };
         let safe = *fragment_safe.entry(bid).or_insert_with(|| {
-            super::inline_functions::fragment_fold_builtin_safe(&source, &analyzer, info.body)
+            super::inline_functions::fragment_fold_builtin_safe(source, analyzer, info.body)
         });
         if !safe {
             continue;
@@ -232,7 +230,7 @@ pub fn omit_equivalent_trailing_arguments(ast: &mut Ast, root: NodeId) -> PassRe
         // same impossible prefixes inside normalized-body comparisons.
         let literal_suffix_start = arguments
             .iter()
-            .rposition(|argument| !literal(&source, *argument))
+            .rposition(|argument| !literal(source, *argument))
             .map_or(0, |index| index + 1);
         if literal_suffix_start == arguments.len() {
             continue;
@@ -244,7 +242,7 @@ pub fn omit_equivalent_trailing_arguments(ast: &mut Ast, root: NodeId) -> PassRe
         // this proof lazily only for functions that actually have an omittable
         // literal suffix, then cache it across their call sites.
         let direct_call_args = *direct_call_args_cache.entry(bid).or_insert_with(|| {
-            unconditional_direct_call_args(&source, &res, info.body, &info.parameter_bids)
+            unconditional_direct_call_args(source, res, info.body, &info.parameter_bids)
         });
         let first_possible_keep = arguments
             .iter()
@@ -259,17 +257,18 @@ pub fn omit_equivalent_trailing_arguments(ast: &mut Ast, root: NodeId) -> PassRe
             .max()
             .unwrap_or(literal_suffix_start);
         for keep in first_possible_keep..arguments.len() {
-            if can_omit(&source, &res, info, &arguments, keep, &mut missing_cache) {
+            if can_omit(source, res, info, &arguments, keep, &mut missing_cache) {
                 omitted += arguments.len() - keep;
+                let out = target.get_or_insert_with(|| source.clone());
                 let mut kept = arguments[..keep].to_vec();
                 // If omitting a trailing argument promotes a previously non-final
                 // Call or Vararg into the final argument slot, wrap it in Paren
                 // so it stays adjusted to a single value.
                 if let Some(last_arg) = kept.last_mut() {
-                    if matches!(ast.node(*last_arg), Node::Call(..) | Node::Vararg) {
-                        let origin = ast.nodes.capture_origin(*last_arg);
-                        let wrapped = ast.push(Node::Paren(*last_arg));
-                        ast.nodes.finish_rewrite(
+                    if matches!(out.node(*last_arg), Node::Call(..) | Node::Vararg) {
+                        let origin = out.nodes.capture_origin(*last_arg);
+                        let wrapped = out.push(Node::Paren(*last_arg));
+                        out.nodes.finish_rewrite(
                             wrapped,
                             origin,
                             "trailing-argument-omission-single-value",
@@ -277,7 +276,7 @@ pub fn omit_equivalent_trailing_arguments(ast: &mut Ast, root: NodeId) -> PassRe
                         *last_arg = wrapped;
                     }
                 }
-                ast.nodes.rewrite(
+                out.nodes.rewrite(
                     node,
                     Node::Call(function, kept, method),
                     "trailing-argument-omission",
@@ -287,13 +286,49 @@ pub fn omit_equivalent_trailing_arguments(ast: &mut Ast, root: NodeId) -> PassRe
         }
     }
 
-    PassResult {
-        root,
-        saved: None,
-        details: Some(vec![format!("omitted={omitted}")]),
+    let details = Some(vec![format!("omitted={omitted}")]);
+    match target {
+        Some(ast) => CachedPassOutcome::Replaced {
+            ast,
+            result: PassResult {
+                root,
+                saved: None,
+                details,
+            },
+        },
+        None => CachedPassOutcome::Unchanged {
+            saved: None,
+            details,
+        },
     }
 }
 
+pub(crate) fn omit_equivalent_trailing_arguments_cached(
+    cache: &AnalysisCache<'_>,
+) -> CachedPassOutcome {
+    omit_equivalent_trailing_arguments_with_analysis(
+        cache.ast(),
+        cache.resolution(),
+        cache.effects(),
+        cache.root(),
+    )
+}
+
+pub fn omit_equivalent_trailing_arguments(ast: &mut Ast, root: NodeId) -> PassResult {
+    let res = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &res, root, true);
+    match omit_equivalent_trailing_arguments_with_analysis(ast, &res, &analyzer, root) {
+        CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
+        }
+        CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
+        },
+    }
+}
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

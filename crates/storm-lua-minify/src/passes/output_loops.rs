@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::EffectAnalyzer;
 use storm_lua_analysis::resolver::{resolve, BindingKind, Resolution};
@@ -415,6 +416,53 @@ pub fn synthesize_output_loops_with_trusted_tables(
 
 pub fn synthesize_output_loops(ast: &mut Ast, root: NodeId) -> PassResult {
     synthesize_output_loops_with_trusted_tables(ast, root, HashSet::new())
+}
+
+pub(crate) fn synthesize_output_loops_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    let res = cache.resolution();
+    let analyzer = cache.effects();
+    let budgets = block_local_budgets(source, root);
+    let trusted_tables = HashSet::new();
+    let mut target = source.clone();
+    let mut sequence = 0usize;
+    let mut synthesized = 0usize;
+    let out = transform_block(
+        &mut target,
+        source,
+        res,
+        analyzer,
+        root,
+        &trusted_tables,
+        &budgets,
+        &mut sequence,
+        &mut synthesized,
+    );
+    if synthesized == 0
+        && out == root
+        && target.nodes.len() == source.nodes.len()
+        && target.nodes.generation() == source.nodes.generation()
+    {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: None,
+        };
+    }
+    let before = measure_size(source, root);
+    let after = measure_size(&target, out);
+    CachedPassOutcome::Replaced {
+        ast: target,
+        result: PassResult {
+            root: out,
+            saved: Some(before.saturating_sub(after) as u64),
+            details: if synthesized == 0 {
+                None
+            } else {
+                Some(vec![format!("synthesized={synthesized}")])
+            },
+        },
+    }
 }
 
 #[cfg(test)]

@@ -615,6 +615,116 @@ fn apply_candidate(source: &Ast, candidate: &Candidate) -> Ast {
     ast
 }
 
+fn shift_interval_origins_round(
+    source: &Ast,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
+    measure_renamed: bool,
+    known_baseline: Option<usize>,
+    considered: &mut usize,
+) -> Option<(Ast, usize)> {
+    let candidates = collect_candidates(source, root, res, analyzer);
+    if candidates.is_empty() {
+        return None;
+    }
+    let baseline = known_baseline.unwrap_or_else(|| {
+        if measure_renamed {
+            crate::scope_rename::measure_renamed_size_with_resolution(source, res, root)
+        } else {
+            measure_size(source, root)
+        }
+    });
+    let tracking = source.nodes.tracks_origins();
+    let trial_source = tracking.then(|| storm_lua_syntax::ast_utils::clone_without_origins(source));
+    let eval_source = trial_source.as_ref().unwrap_or(source);
+    let mut best_untracked: Option<(Ast, usize)> = None;
+    let mut best_tracked: Option<(Candidate, usize)> = None;
+    for candidate in candidates.into_iter().take(32) {
+        *considered += 1;
+        let transformed = apply_candidate(eval_source, &candidate);
+        let size = measured(&transformed, root, measure_renamed);
+        if tracking {
+            if size < baseline && best_tracked.as_ref().is_none_or(|entry| size < entry.1) {
+                best_tracked = Some((candidate, size));
+            }
+        } else if size < baseline && best_untracked.as_ref().is_none_or(|entry| size < entry.1) {
+            best_untracked = Some((transformed, size));
+        }
+    }
+    if tracking {
+        best_tracked.map(|(winner, size)| (apply_candidate(source, &winner), size))
+    } else {
+        best_untracked
+    }
+}
+
+pub(crate) fn shift_interval_origins_with_options_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+    aggressive: bool,
+    measure_renamed: bool,
+    max_rounds: usize,
+) -> crate::analysis_cache::CachedPassOutcome {
+    if !aggressive || max_rounds == 0 {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    let source = cache.ast();
+    let root = cache.root();
+    let mut considered = 0usize;
+    let Some((mut current, mut current_size)) = shift_interval_origins_round(
+        source,
+        cache.resolution(),
+        cache.effects(),
+        root,
+        measure_renamed,
+        None,
+        &mut considered,
+    ) else {
+        return crate::analysis_cache::CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: if considered == 0 {
+                None
+            } else {
+                Some(vec![
+                    "shifted=0".to_string(),
+                    format!("considered={considered}"),
+                ])
+            },
+        };
+    };
+    let original = measured(source, root, measure_renamed);
+    let mut shifted = 1usize;
+    for _ in 1..max_rounds {
+        let res = resolve(&current, root);
+        let analyzer = EffectAnalyzer::new(&current, &res, root, true);
+        let Some((transformed, next_size)) = shift_interval_origins_round(
+            &current,
+            &res,
+            &analyzer,
+            root,
+            measure_renamed,
+            Some(current_size),
+            &mut considered,
+        ) else {
+            break;
+        };
+        current = transformed;
+        current_size = next_size;
+        shifted += 1;
+    }
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: current,
+        result: PassResult {
+            root,
+            saved: Some(original.saturating_sub(current_size) as u64),
+            details: Some(vec![
+                format!("shifted={shifted}"),
+                format!("considered={considered}"),
+            ]),
+        },
+    }
+}
+
 pub fn shift_interval_origins_with_options(
     ast: &mut Ast,
     root: NodeId,
@@ -622,48 +732,66 @@ pub fn shift_interval_origins_with_options(
     measure_renamed: bool,
     max_rounds: usize,
 ) -> PassResult {
-    if !aggressive {
+    if !aggressive || max_rounds == 0 {
         return PassResult {
             root,
             saved: Some(0),
             details: None,
         };
     }
-    let original = measured(ast, root, measure_renamed);
-    let mut shifted = 0usize;
     let mut considered = 0usize;
-    for _ in 0..max_rounds {
-        let source = clone_ast(ast);
-        let res = resolve(&source, root);
-        let analyzer = EffectAnalyzer::new(&source, &res, root, true);
-        let candidates = collect_candidates(&source, root, &res, &analyzer);
-        let baseline = measured(&source, root, measure_renamed);
-        let mut best: Option<(Ast, usize)> = None;
-        for candidate in candidates.into_iter().take(32) {
-            considered += 1;
-            let transformed = apply_candidate(&source, &candidate);
-            let size = measured(&transformed, root, measure_renamed);
-            if size < baseline && best.as_ref().is_none_or(|entry| size < entry.1) {
-                best = Some((transformed, size));
-            }
-        }
-        let Some((transformed, _)) = best else {
+    let res = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &res, root, true);
+    let Some((mut current, mut current_size)) = shift_interval_origins_round(
+        ast,
+        &res,
+        &analyzer,
+        root,
+        measure_renamed,
+        None,
+        &mut considered,
+    ) else {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: if considered == 0 {
+                None
+            } else {
+                Some(vec![
+                    "shifted=0".to_string(),
+                    format!("considered={considered}"),
+                ])
+            },
+        };
+    };
+    let original = measured(ast, root, measure_renamed);
+    let mut shifted = 1usize;
+    for _ in 1..max_rounds {
+        let res = resolve(&current, root);
+        let analyzer = EffectAnalyzer::new(&current, &res, root, true);
+        let Some((transformed, next_size)) = shift_interval_origins_round(
+            &current,
+            &res,
+            &analyzer,
+            root,
+            measure_renamed,
+            Some(current_size),
+            &mut considered,
+        ) else {
             break;
         };
-        *ast = transformed;
+        current = transformed;
+        current_size = next_size;
         shifted += 1;
     }
+    *ast = current;
     PassResult {
         root,
-        saved: Some(original.saturating_sub(measured(ast, root, measure_renamed)) as u64),
-        details: if shifted == 0 && considered == 0 {
-            None
-        } else {
-            Some(vec![
-                format!("shifted={shifted}"),
-                format!("considered={considered}"),
-            ])
-        },
+        saved: Some(original.saturating_sub(current_size) as u64),
+        details: Some(vec![
+            format!("shifted={shifted}"),
+            format!("considered={considered}"),
+        ]),
     }
 }
 

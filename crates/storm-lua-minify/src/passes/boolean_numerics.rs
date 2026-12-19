@@ -324,13 +324,16 @@ fn has_metatable_or_env_access(ast: &Ast, root: NodeId) -> bool {
 }
 
 /// 1 ラウンド: 改善が見つかれば (new_ast, new_root, consumers) を返す。
-fn specialize_round(ast: &Ast, root: NodeId) -> Option<(Ast, NodeId, usize)> {
-    if has_metatable_or_env_access(ast, root) {
+fn specialize_round_with_resolution(
+    ast: &Ast,
+    res: &Resolution,
+    root: NodeId,
+) -> Option<(Ast, NodeId, usize)> {
+    let (writes, definitions) = collect(ast, res, root);
+    if definitions.is_empty() {
         return None;
     }
-    let res = resolve(ast, root);
-    let (writes, definitions) = collect(ast, &res, root);
-    let baseline = measured(ast, root);
+    let mut baseline: Option<usize> = None;
     let mut best: Option<Candidate> = None;
 
     for def in definitions {
@@ -340,18 +343,19 @@ fn specialize_round(ast: &Ast, root: NodeId) -> Option<(Ast, NodeId, usize)> {
         }
         let mut consumers = 0usize;
         let mut invalid = false;
-        validate(ast, &res, def.bid, root, &mut consumers, &mut invalid);
+        validate(ast, res, def.bid, root, &mut consumers, &mut invalid);
         if invalid || consumers == 0 {
             continue;
         }
+        let base_size = *baseline.get_or_insert_with(|| measured(ast, root));
         let binding_name = ast.strings.get(binding.name);
-        let (cand, cand_root) = build_candidate(ast, root, &res, &def, binding_name);
+        let (cand, cand_root) = build_candidate(ast, root, res, &def, binding_name);
         let size = measured(&cand, cand_root);
         let is_better = match &best {
             Some(current) => size < current.size,
             None => true,
         };
-        if size < baseline && is_better {
+        if size < base_size && is_better {
             best = Some(Candidate {
                 ast: cand,
                 root: cand_root,
@@ -363,13 +367,59 @@ fn specialize_round(ast: &Ast, root: NodeId) -> Option<(Ast, NodeId, usize)> {
     best.map(|candidate| (candidate.ast, candidate.root, candidate.consumers))
 }
 
+fn specialize_round(ast: &Ast, root: NodeId) -> Option<(Ast, NodeId, usize)> {
+    if has_metatable_or_env_access(ast, root) {
+        return None;
+    }
+    let res = resolve(ast, root);
+    specialize_round_with_resolution(ast, &res, root)
+}
+
+pub(crate) fn specialize_numeric_booleans_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+) -> crate::analysis_cache::CachedPassOutcome {
+    let ast = cache.ast();
+    let root = cache.root();
+    if has_metatable_or_env_access(ast, root) {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    let Some((mut current, mut current_root, first_n)) =
+        specialize_round_with_resolution(ast, cache.resolution(), root)
+    else {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    };
+    let mut specialized = first_n as u64;
+    for _ in 1..16 {
+        match specialize_round(&current, current_root) {
+            Some((na, nr, n)) => {
+                current = na;
+                current_root = nr;
+                specialized += n as u64;
+            }
+            None => break,
+        }
+    }
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: current,
+        result: PassResult {
+            root: current_root,
+            saved: Some(specialized),
+            details: None,
+        },
+    }
+}
+
 /// numeric-boolean-bit-specialization の公開エントリ（TS specializeNumericBooleans）。
 pub fn specialize_numeric_booleans(ast: &mut Ast, root: NodeId) -> PassResult {
-    let mut current = inherit_ast(ast);
-    current.nodes = ast.nodes.clone();
-    let mut current_root = root;
-    let mut specialized = 0u64;
-    for _ in 0..16 {
+    let Some((mut current, mut current_root, first_n)) = specialize_round(ast, root) else {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    };
+    let mut specialized = first_n as u64;
+    for _ in 1..16 {
         match specialize_round(&current, current_root) {
             Some((na, nr, n)) => {
                 current = na;

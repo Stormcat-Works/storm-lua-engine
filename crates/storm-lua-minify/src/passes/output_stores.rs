@@ -170,6 +170,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::{mutated_builtin_roots, CallbackPhase, EffectAnalyzer};
 use storm_lua_analysis::resolver::{resolve, BindingId, Resolution};
@@ -1661,6 +1662,42 @@ pub fn eliminate_redundant_output_stores(ast: &mut Ast, root: NodeId) -> PassRes
         root,
         saved: None,
         details: Some(vec![format!("removed={removed}")]),
+    }
+}
+
+pub(crate) fn eliminate_redundant_output_stores_cached(
+    cache: &AnalysisCache<'_>,
+) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !matches!(source.node(root), Node::Block(_)) || !has_syntactic_candidate(source, root) {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["removed=0".to_string()]),
+        };
+    }
+    if cache.mutated_builtin_roots().contains("output") {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["removed=0".to_string()]),
+        };
+    }
+    let mut transformer = Transformer::new(source, root, cache.resolution());
+    transformer.transform_block(root);
+    let removed = transformer.removed;
+    if removed == 0 {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["removed=0".to_string()]),
+        };
+    }
+    CachedPassOutcome::Replaced {
+        ast: transformer.output,
+        result: PassResult {
+            root,
+            saved: None,
+            details: Some(vec![format!("removed={removed}")]),
+        },
     }
 }
 

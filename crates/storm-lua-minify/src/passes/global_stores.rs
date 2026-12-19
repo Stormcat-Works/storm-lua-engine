@@ -2,27 +2,52 @@
 //! Unknown external bindings are not inferred to be nil from missing source writes.
 //! The whole-program pipeline is bypassed for explicit _ENV access or extended hosts.
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::resolver::{resolve, BindingKind, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId};
 
 /// `propagateUnwrittenGlobalsAsNil` の移植。resolution は内部で実行する。
-pub fn propagate_unwritten_globals_as_nil(ast: &mut Ast, root: NodeId) -> PassResult {
-    let res = resolve(ast, root);
-    let (new_ast, new_root, replaced) = propagate_unwritten_globals_as_nil_impl(ast, &res, root);
-    ast.nodes = new_ast.nodes;
-    PassResult {
-        root: new_root,
-        saved: Some(replaced as u64),
-        details: None,
+pub(crate) fn propagate_unwritten_globals_as_nil_cached(
+    cache: &AnalysisCache<'_>,
+) -> CachedPassOutcome {
+    match propagate_unwritten_globals_as_nil_opt(cache.ast(), cache.resolution(), cache.root()) {
+        Some((new_ast, new_root, replaced)) => CachedPassOutcome::Replaced {
+            ast: new_ast,
+            result: PassResult {
+                root: new_root,
+                saved: Some(replaced as u64),
+                details: None,
+            },
+        },
+        None => CachedPassOutcome::unchanged(),
     }
 }
 
-fn propagate_unwritten_globals_as_nil_impl(
+pub fn propagate_unwritten_globals_as_nil(ast: &mut Ast, root: NodeId) -> PassResult {
+    let res = resolve(ast, root);
+    match propagate_unwritten_globals_as_nil_opt(ast, &res, root) {
+        Some((new_ast, new_root, replaced)) => {
+            ast.nodes = new_ast.nodes;
+            PassResult {
+                root: new_root,
+                saved: Some(replaced as u64),
+                details: None,
+            }
+        }
+        None => PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        },
+    }
+}
+
+fn propagate_unwritten_globals_as_nil_opt(
     ast: &Ast,
     res: &Resolution,
     root: NodeId,
-) -> (Ast, NodeId, usize) {
+) -> Option<(Ast, NodeId, usize)> {
     // `__fsN`/`__sN` are also valid user globals.  Their spelling is reserved
     // by older slotting passes, so when one is present we cannot prove that a
     // resolver write is compiler-generated rather than user-visible state.
@@ -35,9 +60,7 @@ fn propagate_unwritten_globals_as_nil_impl(
                 !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
             })
     }) {
-        let mut new_ast = storm_lua_syntax::ast_utils::inherit_ast(ast);
-        new_ast.nodes = ast.nodes.clone();
-        return (new_ast, root, 0);
+        return None;
     }
     // 動的 global access がある場合は何もしない
     let mut dynamic = false;
@@ -58,9 +81,7 @@ fn propagate_unwritten_globals_as_nil_impl(
         _ => {}
     });
     if dynamic {
-        let mut new_ast = storm_lua_syntax::ast_utils::inherit_ast(ast);
-        new_ast.nodes = ast.nodes.clone();
-        return (new_ast, root, 0);
+        return None;
     }
 
     let mut written = vec![false; res.bindings.len()];
@@ -90,11 +111,18 @@ fn propagate_unwritten_globals_as_nil_impl(
         }
     }
 
+    if !nil_globals.iter().any(|&b| b) {
+        return None;
+    }
     let mut replaced = 0usize;
     let mut new_ast = storm_lua_syntax::ast_utils::inherit_ast(ast);
     new_ast.nodes = ast.nodes.clone();
     let new_root = rewrite(&mut new_ast, res, &nil_globals, root, &mut replaced);
-    (new_ast, new_root, replaced)
+    if replaced == 0 {
+        None
+    } else {
+        Some((new_ast, new_root, replaced))
+    }
 }
 
 fn rewrite(
@@ -579,28 +607,14 @@ fn cleanup_rewrite_node(
     Some(id)
 }
 
-pub fn cleanup_global_stores_with_options(
-    ast: &mut Ast,
+fn cleanup_global_stores_with_analysis(
+    source: &Ast,
+    res: &Resolution,
+    analyzer: &storm_lua_analysis::effects::EffectAnalyzer<'_>,
     root: NodeId,
     aggressive: bool,
-) -> PassResult {
-    let before = storm_lua_syntax::size::measure_size(ast, root);
-    // A root-level scratch spelling may be user-owned state rather than a
-    // compiler temporary.  The backwards scratch liveness pass cannot tell
-    // those cases apart across callback boundaries; retain the whole cleanup
-    // transaction instead of deleting a live initialization.
-    if has_root_scratch_assignment(ast, root) {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
-    }
-    let mut source = storm_lua_syntax::ast_utils::inherit_ast(ast);
-    source.nodes = ast.nodes.clone();
-    let res = resolve(&source, root);
-    let analyzer = storm_lua_analysis::effects::EffectAnalyzer::new(&source, &res, root, false);
-    let reads = cleanup_read_counts(&source, &res, root);
+) -> (Ast, NodeId) {
+    let reads = cleanup_read_counts(source, res, root);
     let scratch = res
         .bindings
         .iter()
@@ -614,13 +628,13 @@ pub fn cleanup_global_stores_with_options(
                 .then_some(bid as u32)
         })
         .collect::<std::collections::HashSet<_>>();
-    let mut root_cleaned = storm_lua_syntax::ast_utils::inherit_ast(&source);
+    let mut root_cleaned = storm_lua_syntax::ast_utils::inherit_ast(source);
     root_cleaned.nodes = source.nodes.clone();
     let (root_cleaned_id, _) = cleanup_block(
         &mut root_cleaned,
-        &source,
-        &res,
-        &analyzer,
+        source,
+        res,
+        analyzer,
         &reads,
         &scratch,
         root,
@@ -633,14 +647,62 @@ pub fn cleanup_global_stores_with_options(
     let rewritten_root = cleanup_rewrite_node(
         &mut target,
         &rewritten_source,
-        &res,
-        &analyzer,
+        res,
+        analyzer,
         &reads,
         &scratch,
         root_cleaned_id,
         aggressive,
     )
     .unwrap_or_else(|| target.block(Vec::new()));
+    (target, rewritten_root)
+}
+
+pub(crate) fn cleanup_global_stores_with_options_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if has_root_scratch_assignment(source, root) {
+        return CachedPassOutcome::unchanged();
+    }
+    let res = cache.resolution();
+    let analyzer = cache.effects_with_stable_reads(false);
+    let (target, rewritten_root) =
+        cleanup_global_stores_with_analysis(source, res, analyzer, root, aggressive);
+    if !source.nodes.tracks_origins() && rewritten_root == root && target == *source {
+        return CachedPassOutcome::unchanged();
+    }
+    let before = storm_lua_syntax::size::measure_size(source, root);
+    let after = storm_lua_syntax::size::measure_size(&target, rewritten_root);
+    CachedPassOutcome::Replaced {
+        ast: target,
+        result: PassResult {
+            root: rewritten_root,
+            saved: Some(before.saturating_sub(after) as u64),
+            details: None,
+        },
+    }
+}
+
+pub fn cleanup_global_stores_with_options(
+    ast: &mut Ast,
+    root: NodeId,
+    aggressive: bool,
+) -> PassResult {
+    let before = storm_lua_syntax::size::measure_size(ast, root);
+    if has_root_scratch_assignment(ast, root) {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    }
+    let res = resolve(ast, root);
+    let analyzer = storm_lua_analysis::effects::EffectAnalyzer::new(ast, &res, root, false);
+    let (target, rewritten_root) =
+        cleanup_global_stores_with_analysis(ast, &res, &analyzer, root, aggressive);
     *ast = target;
     PassResult {
         root: rewritten_root,
@@ -741,6 +803,50 @@ fn remove_unread_rewrite(
     id
 }
 
+pub(crate) fn remove_unread_global_stores_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if has_root_scratch_assignment(source, root) {
+        return CachedPassOutcome::unchanged();
+    }
+    let res = cache.resolution();
+    let analyzer = cache.effects();
+    let reads = cleanup_read_counts(source, res, root);
+    let mut target = storm_lua_syntax::ast_utils::inherit_ast(source);
+    target.nodes = source.nodes.clone();
+    let mut removed = 0usize;
+    let out = remove_unread_rewrite(
+        &mut target,
+        source,
+        res,
+        analyzer,
+        &reads,
+        root,
+        &mut removed,
+    );
+    if removed == 0
+        && out == root
+        && target.nodes.len() == source.nodes.len()
+        && target.nodes.generation() == source.nodes.generation()
+    {
+        return CachedPassOutcome::unchanged();
+    }
+    let before = storm_lua_syntax::size::measure_size(source, root);
+    let after = storm_lua_syntax::size::measure_size(&target, out);
+    CachedPassOutcome::Replaced {
+        ast: target,
+        result: PassResult {
+            root: out,
+            saved: Some(before.saturating_sub(after) as u64),
+            details: if removed == 0 {
+                None
+            } else {
+                Some(vec![format!("removed={removed}")])
+            },
+        },
+    }
+}
+
 pub fn remove_unread_global_stores(ast: &mut Ast, root: NodeId) -> PassResult {
     let before = storm_lua_syntax::size::measure_size(ast, root);
     if has_root_scratch_assignment(ast, root) {
@@ -750,27 +856,35 @@ pub fn remove_unread_global_stores(ast: &mut Ast, root: NodeId) -> PassResult {
             details: None,
         };
     }
-    let mut source = storm_lua_syntax::ast_utils::inherit_ast(ast);
-    source.nodes = ast.nodes.clone();
-    let res = resolve(&source, root);
-    let analyzer = storm_lua_analysis::effects::EffectAnalyzer::new(&source, &res, root, true);
-    let reads = cleanup_read_counts(&source, &res, root);
-    let mut target = storm_lua_syntax::ast_utils::inherit_ast(&source);
-    target.nodes = source.nodes.clone();
+    let res = resolve(ast, root);
+    let analyzer = storm_lua_analysis::effects::EffectAnalyzer::new(ast, &res, root, true);
+    let reads = cleanup_read_counts(ast, &res, root);
+    let mut target = storm_lua_syntax::ast_utils::inherit_ast(ast);
+    target.nodes = ast.nodes.clone();
     let mut removed = 0usize;
     let out = remove_unread_rewrite(
         &mut target,
-        &source,
+        ast,
         &res,
         &analyzer,
         &reads,
         root,
         &mut removed,
     );
-    *ast = target;
+    let mutated = removed > 0
+        || out != root
+        || target.nodes.len() != ast.nodes.len()
+        || target.nodes.generation() != ast.nodes.generation();
+    if mutated {
+        *ast = target;
+    }
     PassResult {
-        root: out,
-        saved: Some(before.saturating_sub(storm_lua_syntax::size::measure_size(ast, out)) as u64),
+        root: if mutated { out } else { root },
+        saved: if mutated {
+            Some(before.saturating_sub(storm_lua_syntax::size::measure_size(ast, out)) as u64)
+        } else {
+            Some(0)
+        },
         details: if removed == 0 {
             None
         } else {

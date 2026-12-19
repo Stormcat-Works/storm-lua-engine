@@ -635,6 +635,9 @@ pub fn scan_requires(
     positions: &NodePositions,
     module: &str,
 ) -> (Vec<RequireSite>, Vec<Diagnostic>) {
+    if !ast.strings.contains("require") && !ast.strings.contains("_ENV") {
+        return (Vec::new(), Vec::new());
+    }
     let resolution = resolve(ast, root);
     let mut ctx = ScanCtx {
         ast,

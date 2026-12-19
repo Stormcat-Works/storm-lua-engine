@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::{empty_effects, mutated_builtin_roots, EffectAnalyzer, Effects};
 use storm_lua_analysis::resolver::{for_each_child, resolve, BindingId, BindingKind, Resolution};
@@ -475,10 +476,10 @@ fn barrier_stable_pure_call(
 struct Transformer<'a> {
     source: &'a Ast,
     resolution: &'a Resolution,
-    analyzer: EffectAnalyzer<'a>,
-    output: Ast,
+    analyzer: &'a EffectAnalyzer<'a>,
+    output: Option<Ast>,
     reused: usize,
-    mutated: HashSet<String>,
+    mutated: &'a HashSet<String>,
     barrier_relaxed: bool,
     expr_scratch: Effects,
 }
@@ -486,20 +487,29 @@ struct Transformer<'a> {
 impl<'a> Transformer<'a> {
     fn new(
         source: &'a Ast,
-        root: NodeId,
         resolution: &'a Resolution,
+        analyzer: &'a EffectAnalyzer<'a>,
+        mutated: &'a HashSet<String>,
         barrier_relaxed: bool,
     ) -> Self {
         Self {
             source,
             resolution,
-            analyzer: EffectAnalyzer::new(source, resolution, root, true),
-            output: clone_source(source),
+            analyzer,
+            output: None,
             reused: 0,
-            mutated: mutated_builtin_roots(source, resolution, root),
+            mutated,
             barrier_relaxed,
             expr_scratch: empty_effects(),
         }
+    }
+
+    fn output_mut(&mut self) -> &mut Ast {
+        self.output.get_or_insert_with(|| clone_source(self.source))
+    }
+
+    fn output_ref(&self) -> &Ast {
+        self.output.as_ref().unwrap_or(self.source)
     }
 
     /// Invalidate `available` entries that may be mutated by side effects
@@ -516,10 +526,10 @@ impl<'a> Transformer<'a> {
             return;
         }
         let unknown_call = self.expr_scratch.calls
-            && !api_call_preserves_lua_values(self.source, &self.analyzer, expr);
-        let preserves_host = statement_preserves_host_state(self.source, &self.analyzer, expr);
+            && !api_call_preserves_lua_values(self.source, self.analyzer, expr);
+        let preserves_host = statement_preserves_host_state(self.source, self.analyzer, expr);
         let may_store_fields =
-            statement_may_store_fields(self.source, self.resolution, &self.analyzer, expr);
+            statement_may_store_fields(self.source, self.resolution, self.analyzer, expr);
         let barrier_relaxed = self.barrier_relaxed;
         let writes = &self.expr_scratch.writes;
         available.retain(|_, bucket| {
@@ -556,21 +566,14 @@ impl<'a> Transformer<'a> {
             if let Some(entry) = find_available(self.source, self.resolution, available, node) {
                 let carrier_len = self.source.strings.get(entry.carrier).len();
                 if carrier_len < measure_expr(self.source, node) {
-                    self.output.nodes.rewrite(
+                    let source = self.source;
+                    let out = self.output_mut();
+                    out.nodes
+                        .rewrite(node, Node::Name(entry.carrier), "available-expression-use");
+                    super::origins::derive(out, node, source, &[node], "available-expression-use");
+                    out.nodes.relate_from_role(
                         node,
-                        Node::Name(entry.carrier),
-                        "available-expression-use",
-                    );
-                    super::origins::derive(
-                        &mut self.output,
-                        node,
-                        self.source,
-                        &[node],
-                        "available-expression-use",
-                    );
-                    self.output.nodes.relate_from_role(
-                        node,
-                        &self.source.nodes,
+                        &source.nodes,
                         entry.definition,
                         "available-expression-definition",
                         storm_lua_syntax::explanation::RelationRole::Definition,
@@ -806,13 +809,13 @@ impl<'a> Transformer<'a> {
             self.analyzer
                 .effects_for_statement_into(statement, &mut effect);
             let unknown_call = effect.calls
-                && !api_call_preserves_lua_values(self.source, &self.analyzer, statement);
+                && !api_call_preserves_lua_values(self.source, self.analyzer, statement);
             let preserves_host =
-                statement_preserves_host_state(self.source, &self.analyzer, statement);
+                statement_preserves_host_state(self.source, self.analyzer, statement);
             // Q05: フィールドストアは束縛単位の effect.writes に現れない
             // ため、サマリ経由でフィールドを読むエントリはここで落とす。
             let may_store_fields =
-                statement_may_store_fields(self.source, self.resolution, &self.analyzer, statement);
+                statement_may_store_fields(self.source, self.resolution, self.analyzer, statement);
             let barrier_relaxed = self.barrier_relaxed;
             available.retain(|_, bucket| {
                 bucket.retain(|entry| {
@@ -878,17 +881,17 @@ impl<'a> Transformer<'a> {
                             (self.expr_scratch.calls
                                 && (!api_call_preserves_lua_values(
                                     self.source,
-                                    &self.analyzer,
+                                    self.analyzer,
                                     later_expr,
                                 ) || !statement_preserves_host_state(
                                     self.source,
-                                    &self.analyzer,
+                                    self.analyzer,
                                     later_expr,
                                 )))
                                 || statement_may_store_fields(
                                     self.source,
                                     self.resolution,
-                                    &self.analyzer,
+                                    self.analyzer,
                                     later_expr,
                                 )
                         });
@@ -958,17 +961,13 @@ impl<'a> Transformer<'a> {
         statement_writes: &[BindingId],
         available: &mut AvailableMap,
     ) {
-        let pure_host_root = pure_host_read(self.source, &self.analyzer, source_expression);
+        let pure_host_root = pure_host_read(self.source, self.analyzer, source_expression);
         let is_pure_host = match &pure_host_root {
             Some(root) => !self.mutated.contains(root),
             None => false,
         };
-        let is_pure_math = pure_math_root(
-            self.source,
-            &self.analyzer,
-            &self.mutated,
-            source_expression,
-        );
+        let is_pure_math =
+            pure_math_root(self.source, self.analyzer, self.mutated, source_expression);
         self.analyzer
             .effects_for_expr_into(source_expression, &mut self.expr_scratch);
         let expression_effect = &self.expr_scratch;
@@ -979,12 +978,12 @@ impl<'a> Transformer<'a> {
             || !expression_effect.writes.is_empty()
             || stable_blocked
             || contains_fresh_reference(self.source, source_expression)
-            || contains_mutable_index_read(self.source, &self.analyzer, source_expression)
+            || contains_mutable_index_read(self.source, self.analyzer, source_expression)
             || expression_effect
                 .reads
                 .iter()
                 .any(|read| statement_writes.contains(read))
-            || is_atom(self.output.node(output_expression))
+            || is_atom(self.output_ref().node(output_expression))
         {
             return;
         }
@@ -1005,8 +1004,8 @@ impl<'a> Transformer<'a> {
             && carrier_is_non_global
             && barrier_stable_pure_call(
                 self.source,
-                &self.analyzer,
-                &self.mutated,
+                self.analyzer,
+                self.mutated,
                 source_expression,
             );
         let hash = expression_key_hash(self.source, self.resolution, source_expression);
@@ -1040,7 +1039,7 @@ impl<'a> Transformer<'a> {
             && subtree_has_field_reading_call(
                 self.source,
                 self.resolution,
-                &self.analyzer,
+                self.analyzer,
                 source_expression,
             );
         let entry = AvailableExpression {
@@ -1327,9 +1326,9 @@ fn alias_saving(source: &Ast, analyzer: &EffectAnalyzer<'_>, node: NodeId) -> i6
 struct SynthTransformer<'a> {
     source: &'a Ast,
     resolution: &'a Resolution,
-    analyzer: EffectAnalyzer<'a>,
-    mutated: HashSet<String>,
-    output: Ast,
+    analyzer: &'a EffectAnalyzer<'a>,
+    mutated: &'a HashSet<String>,
+    output: Option<Ast>,
     synthesized: usize,
     allow_positive_net: bool,
     barrier_relaxed: bool,
@@ -1350,15 +1349,17 @@ impl<'a> SynthTransformer<'a> {
         source: &'a Ast,
         root: NodeId,
         resolution: &'a Resolution,
+        analyzer: &'a EffectAnalyzer<'a>,
+        mutated: &'a HashSet<String>,
         allow_positive_net: bool,
         barrier_relaxed: bool,
     ) -> Self {
         Self {
             source,
             resolution,
-            analyzer: EffectAnalyzer::new(source, resolution, root, true),
-            mutated: mutated_builtin_roots(source, resolution, root),
-            output: clone_source(source),
+            analyzer,
+            mutated,
+            output: None,
             synthesized: 0,
             allow_positive_net,
             barrier_relaxed,
@@ -1367,6 +1368,10 @@ impl<'a> SynthTransformer<'a> {
             fn_local_max: HashMap::new(),
             fn_inserted: HashMap::new(),
         }
+    }
+
+    fn output_mut(&mut self) -> &mut Ast {
+        self.output.get_or_insert_with(|| clone_source(self.source))
     }
 
     /// Collect synth-pure calls in `node` into `groups`, without
@@ -1408,8 +1413,8 @@ impl<'a> SynthTransformer<'a> {
         }
         if let Some(key) = synth_pure_call(
             self.source,
-            &self.analyzer,
-            &self.mutated,
+            self.analyzer,
+            self.mutated,
             self.resolution,
             node,
         ) {
@@ -1419,12 +1424,7 @@ impl<'a> SynthTransformer<'a> {
                     let idx = groups.len();
                     index.insert(key.clone(), idx);
                     let stable = self.barrier_relaxed
-                        && barrier_stable_pure_call(
-                            self.source,
-                            &self.analyzer,
-                            &self.mutated,
-                            node,
-                        );
+                        && barrier_stable_pure_call(self.source, self.analyzer, self.mutated, node);
                     groups.push(SynthGroup {
                         template: node,
                         first_stmt: None,
@@ -1607,7 +1607,7 @@ impl<'a> SynthTransformer<'a> {
                 continue;
             }
             let key_len = measure_expr(self.source, group.template) as i64
-                - alias_saving(self.source, &self.analyzer, group.template);
+                - alias_saving(self.source, self.analyzer, group.template);
             let occurrences = group.occurrences.len() as i64;
             let net = (key_len + 8) - occurrences * (key_len - 1) + (1 + occurrences);
             if net > 0 && !self.allow_positive_net {
@@ -1630,29 +1630,25 @@ impl<'a> SynthTransformer<'a> {
                 continue;
             }
             *inserted += 1;
-            let symbol = self.output.strings.fresh("__cse");
-            let cloned = clone_subtree(&mut self.output, self.source, group.template);
+            let source = self.source;
+            let out = self.output_mut();
+            let symbol = out.strings.fresh("__cse");
+            let cloned = clone_subtree(out, source, group.template);
             let mut cloned_nodes = Vec::new();
-            storm_lua_syntax::ast_utils::walk(&self.output, cloned, &mut |id| {
-                cloned_nodes.push(id)
-            });
+            storm_lua_syntax::ast_utils::walk(out, cloned, &mut |id| cloned_nodes.push(id));
             for id in cloned_nodes {
-                self.output
-                    .nodes
-                    .mark_synthetic(id, "pure-call-carrier-synthesis");
+                out.nodes.mark_synthetic(id, "pure-call-carrier-synthesis");
             }
-            let local = self.output.push(Node::Local(vec![symbol], vec![cloned]));
-            self.output
-                .nodes
+            let local = out.push(Node::Local(vec![symbol], vec![cloned]));
+            out.nodes
                 .mark_synthetic(local, "pure-call-carrier-synthesis");
             for occurrence in &group.occurrences {
-                self.output
-                    .nodes
+                out.nodes
                     .rewrite(*occurrence, Node::Name(symbol), "pure-call-carrier-use");
                 super::origins::derive(
-                    &mut self.output,
+                    out,
                     *occurrence,
-                    self.source,
+                    source,
                     &[*occurrence],
                     "pure-call-carrier-use",
                 );
@@ -1700,7 +1696,7 @@ impl<'a> SynthTransformer<'a> {
                 // reuse: a statement that does not preserve host state
                 // splits the segment, so later occurrences start a fresh
                 // group instead of joining the earlier one.
-                if !statement_preserves_host_state(self.source, &self.analyzer, statement) {
+                if !statement_preserves_host_state(self.source, self.analyzer, statement) {
                     for group in groups.iter_mut() {
                         if !group.stable {
                             group.occurrences.clear();
@@ -1741,9 +1737,11 @@ impl<'a> SynthTransformer<'a> {
                 }
                 rewritten.push(*statement);
             }
-            self.output
-                .nodes
-                .rewrite(block, Node::Block(rewritten), "pure-call-carrier-synthesis");
+            self.output_mut().nodes.rewrite(
+                block,
+                Node::Block(rewritten),
+                "pure-call-carrier-synthesis",
+            );
         }
     }
 }
@@ -1759,136 +1757,192 @@ impl<'a> SynthTransformer<'a> {
 /// target-size restriction applies. The segment and barrier rules match
 /// available-expression reuse; loop headers and conditions are never
 /// collected, and blocks mentioning `goto` or labels are skipped.
+fn run_synth_with_analysis(
+    source: &Ast,
+    root: NodeId,
+    resolution: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    mutated: &HashSet<String>,
+    allow_positive_net: bool,
+    barrier_relaxed: bool,
+) -> (Option<Ast>, usize) {
+    let mut transformer = SynthTransformer::new(
+        source,
+        root,
+        resolution,
+        analyzer,
+        mutated,
+        allow_positive_net,
+        barrier_relaxed,
+    );
+    transformer.process_block(root);
+    let synthesized = transformer.synthesized;
+    (transformer.output, synthesized)
+}
+
+fn run_synth_standalone(
+    ast: &mut Ast,
+    root: NodeId,
+    allow_positive_net: bool,
+    barrier_relaxed: bool,
+) -> PassResult {
+    let resolution = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &resolution, root, true);
+    let mutated = mutated_builtin_roots(ast, &resolution, root);
+    let (output, synthesized) = run_synth_with_analysis(
+        ast,
+        root,
+        &resolution,
+        &analyzer,
+        &mutated,
+        allow_positive_net,
+        barrier_relaxed,
+    );
+    if let Some(out) = output {
+        *ast = out;
+    }
+    PassResult {
+        root,
+        saved: None,
+        details: Some(vec![format!("synthesized={synthesized}")]),
+    }
+}
+
+fn run_synth_cached(
+    cache: &AnalysisCache<'_>,
+    allow_positive_net: bool,
+    barrier_relaxed: bool,
+) -> CachedPassOutcome {
+    let (output, synthesized) = run_synth_with_analysis(
+        cache.ast(),
+        cache.root(),
+        cache.resolution(),
+        cache.effects(),
+        cache.mutated_builtin_roots(),
+        allow_positive_net,
+        barrier_relaxed,
+    );
+    let details = Some(vec![format!("synthesized={synthesized}")]);
+    match output {
+        Some(ast) => CachedPassOutcome::Replaced {
+            ast,
+            result: PassResult {
+                root: cache.root(),
+                saved: None,
+                details,
+            },
+        },
+        None => CachedPassOutcome::Unchanged {
+            saved: None,
+            details,
+        },
+    }
+}
+
+fn run_reuse_with_analysis(
+    source: &Ast,
+    resolution: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    mutated: &HashSet<String>,
+    root: NodeId,
+    barrier_relaxed: bool,
+) -> (Option<Ast>, usize) {
+    let mut transformer = Transformer::new(source, resolution, analyzer, mutated, barrier_relaxed);
+    transformer.transform_block(root);
+    let reused = transformer.reused;
+    (transformer.output, reused)
+}
+
+fn run_reuse_standalone(ast: &mut Ast, root: NodeId, barrier_relaxed: bool) -> PassResult {
+    let resolution = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &resolution, root, true);
+    let mutated = mutated_builtin_roots(ast, &resolution, root);
+    let (output, reused) =
+        run_reuse_with_analysis(ast, &resolution, &analyzer, &mutated, root, barrier_relaxed);
+    if let Some(out) = output {
+        *ast = out;
+    }
+    PassResult {
+        root,
+        saved: None,
+        details: Some(vec![format!("reused={reused}")]),
+    }
+}
+
+fn run_reuse_cached(cache: &AnalysisCache<'_>, barrier_relaxed: bool) -> CachedPassOutcome {
+    let (output, reused) = run_reuse_with_analysis(
+        cache.ast(),
+        cache.resolution(),
+        cache.effects(),
+        cache.mutated_builtin_roots(),
+        cache.root(),
+        barrier_relaxed,
+    );
+    let details = Some(vec![format!("reused={reused}")]);
+    match output {
+        Some(ast) => CachedPassOutcome::Replaced {
+            ast,
+            result: PassResult {
+                root: cache.root(),
+                saved: None,
+                details,
+            },
+        },
+        None => CachedPassOutcome::Unchanged {
+            saved: None,
+            details,
+        },
+    }
+}
+
+pub(crate) fn synthesize_pure_call_carriers_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    run_synth_cached(cache, false, false)
+}
+
+pub(crate) fn synthesize_pure_call_carriers_barrier_relaxed_cached(
+    cache: &AnalysisCache<'_>,
+) -> CachedPassOutcome {
+    run_synth_cached(cache, false, true)
+}
+
+pub(crate) fn synthesize_pure_call_carriers_relaxed_barrier_cached(
+    cache: &AnalysisCache<'_>,
+) -> CachedPassOutcome {
+    run_synth_cached(cache, true, true)
+}
+
+pub(crate) fn reuse_available_expressions_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    run_reuse_cached(cache, true)
+}
+
+pub(crate) fn reuse_available_expressions_barrier_relaxed_cached(
+    cache: &AnalysisCache<'_>,
+) -> CachedPassOutcome {
+    run_reuse_cached(cache, true)
+}
+
 pub fn synthesize_pure_call_carriers(ast: &mut Ast, root: NodeId) -> PassResult {
-    let source = clone_source(ast);
-    let resolution = resolve(&source, root);
-    let mut transformer = SynthTransformer::new(&source, root, &resolution, false, false);
-    transformer.process_block(root);
-    let synthesized = transformer.synthesized;
-    *ast = transformer.output;
-    PassResult {
-        root,
-        saved: None,
-        details: Some(vec![format!("synthesized={synthesized}")]),
-    }
+    run_synth_standalone(ast, root, false, false)
 }
 
-/// Strict-gate, barrier-relaxed variant of `synthesize_pure_call_carriers`:
-/// the character gate stays strict (a group is synthesized only when its
-/// modeled net character delta is non-positive), but barrier-stable groups
-/// survive a non-preserving statement, including an unknown call. This
-/// entry must only run on a scratch clone that becomes an *additional*
-/// layout candidate in `search.rs`, never as a replacement of the phase
-/// AST: cycles 42/44 measured that applying the same relaxation in place
-/// moves the size-minimal winner by +14 characters on two corpus files
-/// (and -6 on one), because the new carrier perturbs downstream alias
-/// selection. As an additional candidate the size-minimal selection can
-/// only adopt it when it wins, so the winner size never regresses.
 pub fn synthesize_pure_call_carriers_barrier_relaxed(ast: &mut Ast, root: NodeId) -> PassResult {
-    let source = clone_source(ast);
-    let resolution = resolve(&source, root);
-    let mut transformer = SynthTransformer::new(&source, root, &resolution, false, true);
-    transformer.process_block(root);
-    let synthesized = transformer.synthesized;
-    *ast = transformer.output;
-    PassResult {
-        root,
-        saved: None,
-        details: Some(vec![format!("synthesized={synthesized}")]),
-    }
+    run_synth_standalone(ast, root, false, true)
 }
 
-/// Target-size only variant of `synthesize_pure_call_carriers`: the
-/// character gate is relaxed, so a group is synthesized even when its
-/// net character delta is positive. The semantics are unchanged (same
-/// candidate set, same segment and barrier rules, literal-only
-/// operands); only profitability changes. This is safe only where the
-/// winner selection can still reject an over-target result, i.e.
-/// inside the target-size layouts in `search.rs`, which keep the
-/// strict-gate candidates alongside. It must never run on the
-/// target-free path or as a phase pass: without a target budget the
-/// positive delta would be pure loss.
 pub fn synthesize_pure_call_carriers_relaxed(ast: &mut Ast, root: NodeId) -> PassResult {
-    let source = clone_source(ast);
-    let resolution = resolve(&source, root);
-    let mut transformer = SynthTransformer::new(&source, root, &resolution, true, false);
-    transformer.process_block(root);
-    let synthesized = transformer.synthesized;
-    *ast = transformer.output;
-    PassResult {
-        root,
-        saved: None,
-        details: Some(vec![format!("synthesized={synthesized}")]),
-    }
+    run_synth_standalone(ast, root, true, false)
 }
 
-/// Target-size only variant combining `synthesize_pure_call_carriers_relaxed`
-/// (positive character delta allowed) with barrier relaxation: groups
-/// whose call is barrier-stable (screen size, or literal-only pure math;
-/// see `barrier_stable_pure_call`) survive a non-preserving statement,
-/// including an unknown call. Same safety scope as the relaxed variant:
-/// only inside the target-size layouts in `search.rs`, which keep the
-/// strict-gate candidates alongside. It must never run on the
-/// target-free path or as a phase pass: without a target budget the
-/// barrier relaxation could change the size-minimal winner (cycle 42
-/// measured +22 characters of alias churn from the same relaxation
-/// applied target-free).
 pub fn synthesize_pure_call_carriers_relaxed_barrier(ast: &mut Ast, root: NodeId) -> PassResult {
-    let source = clone_source(ast);
-    let resolution = resolve(&source, root);
-    let mut transformer = SynthTransformer::new(&source, root, &resolution, true, true);
-    transformer.process_block(root);
-    let synthesized = transformer.synthesized;
-    *ast = transformer.output;
-    PassResult {
-        root,
-        saved: None,
-        details: Some(vec![format!("synthesized={synthesized}")]),
-    }
+    run_synth_standalone(ast, root, true, true)
 }
 
-/// Barrier-relaxed variant of `reuse_available_expressions`: carriers
-/// for barrier-stable pure calls survive an intervening statement that
-/// does not preserve host state, including an unknown call, because
-/// their value cannot change across it. Other carriers keep the
-/// existing barrier rule. Since cycle 44 the strict entry applies the
-/// same relaxation, so this entry is equivalent to it and is kept so
-/// the target-size layouts keep their explicit form. (Synthesis
-/// relaxation, unlike reuse relaxation, stays target-size only.)
 pub fn reuse_available_expressions_barrier_relaxed(ast: &mut Ast, root: NodeId) -> PassResult {
-    let source = clone_source(ast);
-    let resolution = resolve(&source, root);
-    let mut transformer = Transformer::new(&source, root, &resolution, true);
-    transformer.transform_block(root);
-    let reused = transformer.reused;
-    *ast = transformer.output;
-    PassResult {
-        root,
-        saved: None,
-        details: Some(vec![format!("reused={reused}")]),
-    }
+    run_reuse_standalone(ast, root, true)
 }
 
-/// Strict reuse: carriers for barrier-stable pure calls (screen size,
-/// literal-only pure math; see `barrier_stable_pure_call`) survive an
-/// intervening non-preserving statement, including an unknown call.
-/// Cycle 44 dissection: relaxing reuse alone changed no corpus winner
-/// (0/4,155 files in all 4 conditions) and wins on the screen-size
-/// probe, while relaxing synthesis alone reproduced the cycle 42
-/// +22-character alias churn, so synthesis relaxation stays
-/// target-size only and reuse relaxation applies here too.
 pub fn reuse_available_expressions(ast: &mut Ast, root: NodeId) -> PassResult {
-    let source = clone_source(ast);
-    let resolution = resolve(&source, root);
-    let mut transformer = Transformer::new(&source, root, &resolution, true);
-    transformer.transform_block(root);
-    let reused = transformer.reused;
-    *ast = transformer.output;
-    PassResult {
-        root,
-        saved: None,
-        details: Some(vec![format!("reused={reused}")]),
-    }
+    run_reuse_standalone(ast, root, true)
 }
 
 #[cfg(test)]

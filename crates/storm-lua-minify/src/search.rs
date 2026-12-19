@@ -2,6 +2,9 @@
 //! Public packaging/report metadata belongs to Phase 6; this module owns the
 //! candidate graph, beam pruning, reparse validation, and deterministic winner.
 
+use crate::analysis_cache::{
+    AnalysisCache, AnalysisEffectsStorage, AnalysisResolutionStorage, CachedPassOutcome,
+};
 use crate::config::{
     pass_enabled, resolve_pass_toggles, CompileMode, CompileOptions, NumericMode, NumericTolerance,
     PassRecord, SearchMode,
@@ -103,33 +106,6 @@ impl CompileCodeResult {
         }
         self
     }
-}
-
-fn folding_tolerance(t: Option<NumericTolerance>) -> passes::literal_folding::NumericTolerance {
-    let t = crate::config::resolve_folding_tolerance(t);
-    passes::literal_folding::NumericTolerance {
-        abs: t.abs,
-        rel: t.rel,
-    }
-}
-
-fn constant_fold_with(
-    ast: &mut Ast,
-    root: NodeId,
-    aggressive: bool,
-    tolerance: Option<NumericTolerance>,
-) -> NodeId {
-    let (folded, folded_root) = passes::literal_folding::fold_expressions_with_options(
-        ast,
-        root,
-        aggressive,
-        folding_tolerance(tolerance),
-        aggressive,
-    );
-    let (simplified, simplified_root) =
-        passes::literal_folding::simplify_control_flow(&folded, folded_root, aggressive);
-    *ast = simplified;
-    simplified_root
 }
 
 fn renamed_size(ast: &Ast, root: NodeId, toggles: &PassToggles) -> usize {
@@ -465,13 +441,205 @@ fn prepare_search_from_parsed(
     )
 }
 
+struct TrackedCoreState {
+    ast: Ast,
+    root: NodeId,
+    passes: Vec<PassRecord>,
+    aggressive: bool,
+    toggles: PassMask,
+    numeric_tolerance: Option<NumericTolerance>,
+    exact_safe_constant_folding: bool,
+    zero_cost_newlines: bool,
+    target_speed: bool,
+}
+
+fn build_tracked_structural_variant(
+    winner_structural: &str,
+    tracked: TrackedCoreState,
+) -> Option<Variant> {
+    let TrackedCoreState {
+        mut ast,
+        root,
+        passes,
+        ..
+    } = tracked;
+    match winner_structural {
+        "optimized:locals" => Some(Variant {
+            name: winner_structural.to_string(),
+            ast,
+            root,
+            passes,
+        }),
+        "optimized:root-global" => {
+            let r = passes::root_globals::globalize_root_locals(&mut ast, root);
+            Some(Variant {
+                name: winner_structural.to_string(),
+                ast,
+                root: r.root,
+                passes,
+            })
+        }
+        "optimized:function-global" => {
+            let r = passes::function_globalization::globalize_function_locals(&mut ast, root, 0);
+            Some(Variant {
+                name: winner_structural.to_string(),
+                ast,
+                root: r.root,
+                passes,
+            })
+        }
+        "optimized:all-global" => {
+            let r1 = passes::root_globals::globalize_root_locals(&mut ast, root);
+            let r2 =
+                passes::function_globalization::globalize_function_locals(&mut ast, r1.root, 0);
+            Some(Variant {
+                name: winner_structural.to_string(),
+                ast,
+                root: r2.root,
+                passes,
+            })
+        }
+        other => {
+            let freq = other
+                .strip_prefix("optimized:hybrid-f")
+                .and_then(|s| s.parse::<u32>().ok())?;
+            let r1 = passes::root_globals::globalize_root_locals(&mut ast, root);
+            let r2 =
+                passes::function_globalization::globalize_function_locals(&mut ast, r1.root, freq);
+            Some(Variant {
+                name: winner_structural.to_string(),
+                ast,
+                root: r2.root,
+                passes,
+            })
+        }
+    }
+}
+
+fn attach_deferred_origins(
+    result: &mut CompileCodeResult,
+    tracked: TrackedCoreState,
+    source: &str,
+    options: &CompileOptions,
+) -> Result<(), String> {
+    if result.origins.is_some() || result.lexical_origins.is_some() {
+        return Ok(());
+    }
+    let winner_structural = result.stats.winner_structural.clone();
+    let winner_layout = result.stats.winner_layout.clone();
+    let aggressive = tracked.aggressive;
+    let toggles = tracked.toggles;
+    let numeric_tolerance = tracked.numeric_tolerance;
+    let exact_safe_constant_folding = tracked.exact_safe_constant_folding;
+    let zero_cost_newlines = tracked.zero_cost_newlines;
+    let target_speed = tracked.target_speed;
+
+    if let Some(variant) = build_tracked_structural_variant(&winner_structural, tracked) {
+        let tracked_job = CandidateJob {
+            lexical_origins: None,
+            lexical_source: None,
+            variant,
+            aggressive,
+            toggles,
+            numeric_tolerance,
+            exact_safe_constant_folding,
+            zero_cost_newlines,
+            order_base: 0,
+            target_speed,
+            target_size: None,
+        };
+        let mut no_verifier = None;
+        let batch = evaluate_candidate_internal(
+            tracked_job,
+            &mut no_verifier,
+            Some(winner_layout.as_str()),
+        )?;
+        if let Some(replayed) = batch
+            .candidates
+            .into_iter()
+            .find(|c| c.layout == winner_layout && c.code == result.code)
+        {
+            if let Some(deferred) = replayed.origins {
+                let origins = match Arc::try_unwrap(deferred) {
+                    Ok(value) => value.into_owned(),
+                    Err(shared) => shared.get().clone(),
+                };
+                origins.validate_for_code(&result.code)?;
+                result.origins = Some(origins);
+                return Ok(());
+            }
+        }
+    }
+
+    // Defensive fallback: rebuild tracked AST from source and run full tracked
+    // evaluation of the winning structural variant so correctness is guaranteed.
+    let (parsed_ast, parsed_root, _) = parse_for_search(source, options)?;
+    let (base_ast, base_root, property_reads_hardcoded) =
+        passes::property_reads::transform_property_reads(
+            &parsed_ast,
+            parsed_root,
+            options.property.as_ref(),
+        );
+    let (_, jobs, _) = prepare_search_from_base_internal(
+        options,
+        base_ast,
+        base_root,
+        property_reads_hardcoded,
+        false,
+        false,
+    )?;
+    if let Some(mut job) = jobs
+        .into_iter()
+        .find(|j| j.variant.name == winner_structural)
+    {
+        job.target_size = None;
+        let mut no_verifier = None;
+        let batch = evaluate_candidate_internal(job, &mut no_verifier, None)?;
+        if let Some(replayed) = batch
+            .candidates
+            .into_iter()
+            .find(|c| c.layout == winner_layout && c.code == result.code)
+        {
+            if let Some(deferred) = replayed.origins {
+                let origins = match Arc::try_unwrap(deferred) {
+                    Ok(value) => value.into_owned(),
+                    Err(shared) => shared.get().clone(),
+                };
+                origins.validate_for_code(&result.code)?;
+                result.origins = Some(origins);
+                return Ok(());
+            }
+        }
+    }
+    Err("deferred origin replay failed to match winning candidate".into())
+}
+
 fn prepare_search_from_base(
+    options: &CompileOptions,
+    base_ast: storm_lua_syntax::ast::Ast,
+    base_root: NodeId,
+    property_reads_hardcoded: usize,
+    deduplicate: bool,
+) -> Result<(SearchContext, Vec<CandidateJob>), String> {
+    let (context, jobs, _) = prepare_search_from_base_internal(
+        options,
+        base_ast,
+        base_root,
+        property_reads_hardcoded,
+        deduplicate,
+        false,
+    )?;
+    Ok((context, jobs))
+}
+
+fn prepare_search_from_base_internal(
     options: &CompileOptions,
     mut base_ast: storm_lua_syntax::ast::Ast,
     base_root: NodeId,
     property_reads_hardcoded: usize,
     deduplicate: bool,
-) -> Result<(SearchContext, Vec<CandidateJob>), String> {
+    defer_origins: bool,
+) -> Result<(SearchContext, Vec<CandidateJob>, Option<TrackedCoreState>), String> {
     let aggressive = options.mode == CompileMode::Smallest;
     let exact_safe_constant_folding = options.numeric_mode == NumericMode::Exact
         && pass_enabled(&options.pass_toggles, "constant-folding");
@@ -499,8 +667,8 @@ fn prepare_search_from_base(
         }
     }
 
-    let mut optimized_ast = base_ast.clone();
-    let mut optimized_passes = initial_passes.clone();
+    let mut optimized_ast = base_ast;
+    let mut optimized_passes = initial_passes;
     let optimized_root = core_optimize(
         &mut optimized_ast,
         base_root,
@@ -510,84 +678,130 @@ fn prepare_search_from_base(
         options.numeric_tolerance,
         None,
     );
+    let job_toggles_preview = PassMask::from_toggles(&toggles);
+    let (search_core_ast, tracked_core) = if defer_origins && optimized_ast.nodes.tracks_origins() {
+        let untracked = storm_lua_syntax::ast_utils::clone_without_origins(&optimized_ast);
+        let tracked = TrackedCoreState {
+            ast: optimized_ast,
+            root: optimized_root,
+            passes: optimized_passes.clone(),
+            aggressive,
+            toggles: job_toggles_preview,
+            numeric_tolerance: options.numeric_tolerance,
+            exact_safe_constant_folding,
+            zero_cost_newlines: options.zero_cost_newlines,
+            target_speed: options.target_size.is_some(),
+        };
+        (untracked, Some(tracked))
+    } else {
+        (optimized_ast, None)
+    };
     let core_variants = vec![Variant {
         name: "optimized".into(),
-        ast: optimized_ast,
+        ast: search_core_ast,
         root: optimized_root,
-        passes: optimized_passes.clone(),
+        passes: optimized_passes,
     }];
 
+    let core_variants_len = core_variants.len();
     let mut structural = Vec::<Variant>::new();
-    for variant in &core_variants {
-        structural.push(Variant {
-            name: format!("{}:locals", variant.name),
-            ast: variant.ast.clone(),
-            root: variant.root,
-            passes: variant.passes.clone(),
-        });
+    let root_global_enabled = pass_enabled(&toggles, "root-local-globalization");
+    let func_global_enabled = pass_enabled(&toggles, "function-local-globalization");
+    let hybrid_enabled = pass_enabled(&toggles, "hybrid-function-local-globalization");
+    for variant in core_variants {
+        let Variant {
+            name: variant_name,
+            ast: variant_ast,
+            root: variant_root,
+            passes: variant_passes,
+        } = variant;
 
-        let root_global = if pass_enabled(&toggles, "root-local-globalization") {
-            let mut ast = variant.ast.clone();
-            let result = passes::root_globals::globalize_root_locals(&mut ast, variant.root);
+        let root_global = if root_global_enabled {
+            let mut ast = variant_ast.clone();
+            let result = passes::root_globals::globalize_root_locals(&mut ast, variant_root);
             Some((ast, result.root))
         } else {
             None
         };
-        if let Some((ast, root)) = &root_global {
-            structural.push(Variant {
-                name: format!("{}:root-global", variant.name),
-                ast: ast.clone(),
-                root: *root,
-                passes: variant.passes.clone(),
-            });
-        }
 
-        if pass_enabled(&toggles, "function-local-globalization") {
-            let mut ast = variant.ast.clone();
+        let func_global_variant = if func_global_enabled {
+            let mut ast = variant_ast.clone();
             let result = passes::function_globalization::globalize_function_locals(
                 &mut ast,
-                variant.root,
+                variant_root,
                 0,
             );
-            structural.push(Variant {
-                name: format!("{}:function-global", variant.name),
+            Some(Variant {
+                name: format!("{variant_name}:function-global"),
                 ast,
                 root: result.root,
-                passes: variant.passes.clone(),
-            });
+                passes: variant_passes.clone(),
+            })
+        } else {
+            None
+        };
 
-            if let Some((root_ast, root_root)) = &root_global {
+        // Move `variant_ast` into the `locals` variant (no clone).
+        structural.push(Variant {
+            name: format!("{variant_name}:locals"),
+            ast: variant_ast,
+            root: variant_root,
+            passes: variant_passes.clone(),
+        });
+
+        if let Some((root_ast, root_root)) = root_global {
+            if let Some(func_variant) = func_global_variant {
                 let mut all_ast = root_ast.clone();
                 let all = passes::function_globalization::globalize_function_locals(
                     &mut all_ast,
-                    *root_root,
+                    root_root,
                     0,
                 );
                 let all_root = all.root;
-                structural.push(Variant {
-                    name: format!("{}:all-global", variant.name),
-                    ast: all_ast.clone(),
-                    root: all_root,
-                    passes: variant.passes.clone(),
-                });
 
-                if pass_enabled(&toggles, "hybrid-function-local-globalization") {
+                let mut hybrids = Vec::new();
+                if hybrid_enabled {
                     for minimum_frequency in [2_u32, 3, 5, 8] {
                         let mut hybrid_ast = root_ast.clone();
                         let hybrid = passes::function_globalization::globalize_function_locals(
                             &mut hybrid_ast,
-                            *root_root,
+                            root_root,
                             minimum_frequency,
                         );
-                        structural.push(Variant {
-                            name: format!("{}:hybrid-f{minimum_frequency}", variant.name),
+                        hybrids.push(Variant {
+                            name: format!("{variant_name}:hybrid-f{minimum_frequency}"),
                             ast: hybrid_ast,
                             root: hybrid.root,
-                            passes: variant.passes.clone(),
+                            passes: variant_passes.clone(),
                         });
                     }
                 }
+
+                // Preserve exact candidate order: root-global, function-global, all-global, hybrids.
+                structural.push(Variant {
+                    name: format!("{variant_name}:root-global"),
+                    ast: root_ast,
+                    root: root_root,
+                    passes: variant_passes.clone(),
+                });
+                structural.push(func_variant);
+                structural.push(Variant {
+                    name: format!("{variant_name}:all-global"),
+                    ast: all_ast,
+                    root: all_root,
+                    passes: variant_passes,
+                });
+                structural.extend(hybrids);
+            } else {
+                structural.push(Variant {
+                    name: format!("{variant_name}:root-global"),
+                    ast: root_ast,
+                    root: root_root,
+                    passes: variant_passes,
+                });
             }
+        } else if let Some(func_variant) = func_global_variant {
+            structural.push(func_variant);
         }
     }
 
@@ -686,18 +900,488 @@ fn prepare_search_from_base(
             // carries `options.target_size` the same way.
             lexical_target: options.target_size,
             property_reads_hardcoded,
-            core_variants: core_variants.len(),
+            core_variants: core_variants_len,
             structural_variants: structural_total,
             structural_names,
             completed_batches: Vec::new(),
         },
         jobs,
+        tracked_core,
     ))
 }
 
+fn run_cached_pass_sequence<F>(ast: &mut Ast, root: &mut NodeId, count: usize, mut dispatch: F)
+where
+    F: FnMut(usize, &AnalysisCache<'_>) -> CachedPassOutcome,
+{
+    let mut step = 0usize;
+    while step < count {
+        let mut pending: Option<(Ast, NodeId)> = None;
+        {
+            let res_storage = AnalysisResolutionStorage::new();
+            let effects_storage = AnalysisEffectsStorage::new();
+            let cache = AnalysisCache::new(ast, *root, &res_storage, &effects_storage);
+            while step < count {
+                let current = step;
+                step += 1;
+                if let CachedPassOutcome::Replaced { ast: next, result } = dispatch(current, &cache)
+                {
+                    pending = Some((next, result.root));
+                    break;
+                }
+            }
+        }
+        if let Some((next, next_root)) = pending {
+            *ast = next;
+            *root = next_root;
+        }
+    }
+}
+
+fn run_relaxed_carrier_pair_from_cache(
+    cache: &AnalysisCache<'_>,
+    enable_reuse: bool,
+) -> Option<(Ast, NodeId)> {
+    let mut owned_ast: Option<Ast> = None;
+    let mut current_root = cache.root();
+
+    if enable_reuse {
+        if let CachedPassOutcome::Replaced { ast, result } =
+            passes::available_expressions::reuse_available_expressions_barrier_relaxed_cached(cache)
+        {
+            let reused_count = result
+                .details
+                .as_ref()
+                .and_then(|details| details.first())
+                .and_then(|detail| detail.strip_prefix("reused="))
+                .and_then(|count| count.parse::<usize>().ok())
+                .unwrap_or(0);
+            if reused_count > 0 {
+                current_root = result.root;
+                owned_ast = Some(ast);
+            }
+        }
+    }
+
+    if let Some(mut ast) = owned_ast {
+        let relaxed = passes::available_expressions::synthesize_pure_call_carriers_relaxed_barrier(
+            &mut ast,
+            current_root,
+        );
+        return Some((ast, relaxed.root));
+    }
+
+    if let CachedPassOutcome::Replaced { ast, result } =
+        passes::available_expressions::synthesize_pure_call_carriers_relaxed_barrier_cached(cache)
+    {
+        let relaxed_count = result
+            .details
+            .as_ref()
+            .and_then(|details| details.first())
+            .and_then(|detail| detail.strip_prefix("synthesized="))
+            .and_then(|count| count.parse::<usize>().ok())
+            .unwrap_or(0);
+        if relaxed_count > 0 {
+            return Some((ast, result.root));
+        }
+    }
+
+    None
+}
+
+struct SpeedLayoutNames {
+    base: &'static str,
+    s1_smc: &'static str,
+    s1_smc_partial: &'static str,
+    s1: &'static str,
+    s1_partial: &'static str,
+    mr_smc: &'static str,
+    mr_smc_partial: &'static str,
+    mr: &'static str,
+    smc: &'static str,
+    smc_partial: &'static str,
+}
+
+const LOCALIZED_LAYOUT_NAMES: SpeedLayoutNames = SpeedLayoutNames {
+    base: "joint-api-local",
+    s1_smc: "joint-api-local-s1-smc",
+    s1_smc_partial: "joint-api-local-s1-smc-partial",
+    s1: "joint-api-local-s1",
+    s1_partial: "joint-api-local-s1-partial",
+    mr_smc: "joint-api-local-mr-smc",
+    mr_smc_partial: "joint-api-local-mr-smc-partial",
+    mr: "joint-api-local-mr",
+    smc: "joint-api-local-smc",
+    smc_partial: "joint-api-local-smc-partial",
+};
+
+const LICM_LAYOUT_NAMES: SpeedLayoutNames = SpeedLayoutNames {
+    base: "joint-api-local-licm",
+    s1_smc: "joint-api-local-licm-s1-smc",
+    s1_smc_partial: "joint-api-local-licm-s1-smc-partial",
+    s1: "joint-api-local-licm-s1",
+    s1_partial: "joint-api-local-licm-s1-partial",
+    mr_smc: "joint-api-local-licm-mr-smc",
+    mr_smc_partial: "joint-api-local-licm-mr-smc-partial",
+    mr: "joint-api-local-licm-mr",
+    smc: "joint-api-local-licm-smc",
+    smc_partial: "joint-api-local-licm-smc-partial",
+};
+
+fn push_localized_speed_layouts(
+    layouts: &mut Vec<(&'static str, Ast, NodeId, Vec<String>)>,
+    base_ast: Ast,
+    base_root: NodeId,
+    aliases: Vec<String>,
+    names: SpeedLayoutNames,
+) {
+    let mut derived = Vec::<(&'static str, Ast, NodeId, Vec<String>)>::new();
+    {
+        let speed_resolution = storm_lua_analysis::resolver::resolve(&base_ast, base_root);
+        let speed_effects = storm_lua_analysis::effects::EffectAnalyzer::new(
+            &base_ast,
+            &speed_resolution,
+            base_root,
+            true,
+        );
+        let speed_mutated = storm_lua_analysis::effects::mutated_builtin_roots(
+            &base_ast,
+            &speed_resolution,
+            base_root,
+        );
+        let speed_analysis = passes::speed_analysis::SpeedAnalysis {
+            resolution: &speed_resolution,
+            effects: &speed_effects,
+            mutated: &speed_mutated,
+        };
+
+        let (s1_out, s1_cached, _) =
+            passes::single_member_cache::try_cache_single_member_calls_post_alias_with_analysis(
+                &base_ast,
+                base_root,
+                &speed_analysis,
+            );
+        if s1_cached > 0 {
+            if let Some(s1_ast) = s1_out {
+                let s1_res = storm_lua_analysis::resolver::resolve(&s1_ast, base_root);
+                let (s1_smc_out, s1_smc_cached, s1_smc) =
+                    passes::straightline_member_reads::try_cache_straightline_member_reads_with_resolution(
+                        &s1_ast,
+                        base_root,
+                        &s1_res,
+                    );
+                if s1_smc_cached > 0 {
+                    if let Some(s1_smc_ast) = s1_smc_out {
+                        derived.push((names.s1_smc, s1_smc_ast, s1_smc.root, aliases.clone()));
+                    }
+                }
+                if s1_smc_cached > 1 {
+                    let (s1_smc_partial_out, s1_smc_partial_cached, s1_smc_partial) =
+                        passes::straightline_member_reads::try_cache_straightline_member_reads_partial_with_resolution(
+                            &s1_ast,
+                            base_root,
+                            &s1_res,
+                        );
+                    if s1_smc_partial_cached > 0 {
+                        if let Some(s1_smc_partial_ast) = s1_smc_partial_out {
+                            derived.push((
+                                names.s1_smc_partial,
+                                s1_smc_partial_ast,
+                                s1_smc_partial.root,
+                                aliases.clone(),
+                            ));
+                        }
+                    }
+                }
+                derived.push((names.s1, s1_ast, base_root, aliases.clone()));
+            }
+        }
+        if s1_cached > 1 {
+            let (s1_partial_out, s1_partial_cached, s1_partial) =
+                passes::single_member_cache::try_cache_single_member_calls_post_alias_partial_with_analysis(
+                    &base_ast,
+                    base_root,
+                    &speed_analysis,
+                );
+            if s1_partial_cached > 0 {
+                if let Some(s1_partial_ast) = s1_partial_out {
+                    derived.push((
+                        names.s1_partial,
+                        s1_partial_ast,
+                        s1_partial.root,
+                        aliases.clone(),
+                    ));
+                }
+            }
+        }
+
+        let (mr_out, mr_cached, mr) =
+            passes::loop_member_reads::try_cache_loop_member_reads_with_analysis(
+                &base_ast,
+                base_root,
+                &speed_analysis,
+            );
+        if mr_cached > 0 {
+            if let Some(mr_ast) = mr_out {
+                let mr_res = storm_lua_analysis::resolver::resolve(&mr_ast, mr.root);
+                let (mr_smc_out, mr_smc_cached, mr_smc) =
+                    passes::straightline_member_reads::try_cache_straightline_member_reads_with_resolution(
+                        &mr_ast,
+                        mr.root,
+                        &mr_res,
+                    );
+                if mr_smc_cached > 0 {
+                    if let Some(mr_smc_ast) = mr_smc_out {
+                        derived.push((names.mr_smc, mr_smc_ast, mr_smc.root, aliases.clone()));
+                    }
+                }
+                if mr_smc_cached > 1 {
+                    let (mr_smc_partial_out, mr_smc_partial_cached, mr_smc_partial) =
+                        passes::straightline_member_reads::try_cache_straightline_member_reads_partial_with_resolution(
+                            &mr_ast,
+                            mr.root,
+                            &mr_res,
+                        );
+                    if mr_smc_partial_cached > 0 {
+                        if let Some(mr_smc_partial_ast) = mr_smc_partial_out {
+                            derived.push((
+                                names.mr_smc_partial,
+                                mr_smc_partial_ast,
+                                mr_smc_partial.root,
+                                aliases.clone(),
+                            ));
+                        }
+                    }
+                }
+                derived.push((names.mr, mr_ast, mr.root, aliases.clone()));
+            }
+        }
+
+        let (smc_out, smc_cached, smc) =
+            passes::straightline_member_reads::try_cache_straightline_member_reads_with_resolution(
+                &base_ast,
+                base_root,
+                &speed_resolution,
+            );
+        if smc_cached > 0 {
+            if let Some(smc_ast) = smc_out {
+                derived.push((names.smc, smc_ast, smc.root, aliases.clone()));
+            }
+        }
+        if smc_cached > 1 {
+            let (smc_partial_out, smc_partial_cached, smc_partial) =
+                passes::straightline_member_reads::try_cache_straightline_member_reads_partial_with_resolution(
+                    &base_ast,
+                    base_root,
+                    &speed_resolution,
+                );
+            if smc_partial_cached > 0 {
+                if let Some(smc_partial_ast) = smc_partial_out {
+                    derived.push((
+                        names.smc_partial,
+                        smc_partial_ast,
+                        smc_partial.root,
+                        aliases.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    layouts.push((names.base, base_ast, base_root, aliases));
+    layouts.extend(derived);
+}
+
+fn push_targeted_speed_layout(
+    layouts: &mut Vec<(&'static str, Ast, NodeId, Vec<String>)>,
+    base_ast: Ast,
+    base_root: NodeId,
+    aliases: Vec<String>,
+    names: SpeedLayoutNames,
+    target_layout: &str,
+) {
+    if target_layout == names.base {
+        layouts.push((names.base, base_ast, base_root, aliases));
+        return;
+    }
+    if target_layout == names.smc {
+        let speed_resolution = storm_lua_analysis::resolver::resolve(&base_ast, base_root);
+        let (smc_out, smc_cached, smc) =
+            passes::straightline_member_reads::try_cache_straightline_member_reads_with_resolution(
+                &base_ast,
+                base_root,
+                &speed_resolution,
+            );
+        if smc_cached > 0 {
+            if let Some(smc_ast) = smc_out {
+                layouts.push((names.smc, smc_ast, smc.root, aliases));
+            }
+        }
+        return;
+    }
+    if target_layout == names.smc_partial {
+        let speed_resolution = storm_lua_analysis::resolver::resolve(&base_ast, base_root);
+        let (smc_partial_out, smc_partial_cached, smc_partial) =
+            passes::straightline_member_reads::try_cache_straightline_member_reads_partial_with_resolution(
+                &base_ast,
+                base_root,
+                &speed_resolution,
+            );
+        if smc_partial_cached > 0 {
+            if let Some(smc_partial_ast) = smc_partial_out {
+                layouts.push((
+                    names.smc_partial,
+                    smc_partial_ast,
+                    smc_partial.root,
+                    aliases,
+                ));
+            }
+        }
+        return;
+    }
+
+    let speed_resolution = storm_lua_analysis::resolver::resolve(&base_ast, base_root);
+    let speed_effects = storm_lua_analysis::effects::EffectAnalyzer::new(
+        &base_ast,
+        &speed_resolution,
+        base_root,
+        true,
+    );
+    let speed_mutated =
+        storm_lua_analysis::effects::mutated_builtin_roots(&base_ast, &speed_resolution, base_root);
+    let speed_analysis = passes::speed_analysis::SpeedAnalysis {
+        resolution: &speed_resolution,
+        effects: &speed_effects,
+        mutated: &speed_mutated,
+    };
+
+    if target_layout == names.s1
+        || target_layout == names.s1_smc
+        || target_layout == names.s1_smc_partial
+    {
+        let (s1_out, s1_cached, _) =
+            passes::single_member_cache::try_cache_single_member_calls_post_alias_with_analysis(
+                &base_ast,
+                base_root,
+                &speed_analysis,
+            );
+        if s1_cached > 0 {
+            if let Some(s1_ast) = s1_out {
+                if target_layout == names.s1 {
+                    layouts.push((names.s1, s1_ast, base_root, aliases));
+                } else if target_layout == names.s1_smc {
+                    let s1_res = storm_lua_analysis::resolver::resolve(&s1_ast, base_root);
+                    let (s1_smc_out, s1_smc_cached, s1_smc) =
+                        passes::straightline_member_reads::try_cache_straightline_member_reads_with_resolution(
+                            &s1_ast,
+                            base_root,
+                            &s1_res,
+                        );
+                    if s1_smc_cached > 0 {
+                        if let Some(s1_smc_ast) = s1_smc_out {
+                            layouts.push((names.s1_smc, s1_smc_ast, s1_smc.root, aliases));
+                        }
+                    }
+                } else {
+                    let s1_res = storm_lua_analysis::resolver::resolve(&s1_ast, base_root);
+                    let (s1_smc_partial_out, s1_smc_partial_cached, s1_smc_partial) =
+                        passes::straightline_member_reads::try_cache_straightline_member_reads_partial_with_resolution(
+                            &s1_ast,
+                            base_root,
+                            &s1_res,
+                        );
+                    if s1_smc_partial_cached > 0 {
+                        if let Some(s1_smc_partial_ast) = s1_smc_partial_out {
+                            layouts.push((
+                                names.s1_smc_partial,
+                                s1_smc_partial_ast,
+                                s1_smc_partial.root,
+                                aliases,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if target_layout == names.s1_partial {
+        let (s1_partial_out, s1_partial_cached, s1_partial) =
+            passes::single_member_cache::try_cache_single_member_calls_post_alias_partial_with_analysis(
+                &base_ast,
+                base_root,
+                &speed_analysis,
+            );
+        if s1_partial_cached > 0 {
+            if let Some(s1_partial_ast) = s1_partial_out {
+                layouts.push((names.s1_partial, s1_partial_ast, s1_partial.root, aliases));
+            }
+        }
+        return;
+    }
+
+    if target_layout == names.mr
+        || target_layout == names.mr_smc
+        || target_layout == names.mr_smc_partial
+    {
+        let (mr_out, mr_cached, mr) =
+            passes::loop_member_reads::try_cache_loop_member_reads_with_analysis(
+                &base_ast,
+                base_root,
+                &speed_analysis,
+            );
+        if mr_cached > 0 {
+            if let Some(mr_ast) = mr_out {
+                if target_layout == names.mr {
+                    layouts.push((names.mr, mr_ast, mr.root, aliases));
+                } else if target_layout == names.mr_smc {
+                    let mr_res = storm_lua_analysis::resolver::resolve(&mr_ast, mr.root);
+                    let (mr_smc_out, mr_smc_cached, mr_smc) =
+                        passes::straightline_member_reads::try_cache_straightline_member_reads_with_resolution(
+                            &mr_ast,
+                            mr.root,
+                            &mr_res,
+                        );
+                    if mr_smc_cached > 0 {
+                        if let Some(mr_smc_ast) = mr_smc_out {
+                            layouts.push((names.mr_smc, mr_smc_ast, mr_smc.root, aliases));
+                        }
+                    }
+                } else {
+                    let mr_res = storm_lua_analysis::resolver::resolve(&mr_ast, mr.root);
+                    let (mr_smc_partial_out, mr_smc_partial_cached, mr_smc_partial) =
+                        passes::straightline_member_reads::try_cache_straightline_member_reads_partial_with_resolution(
+                            &mr_ast,
+                            mr.root,
+                            &mr_res,
+                        );
+                    if mr_smc_partial_cached > 0 {
+                        if let Some(mr_smc_partial_ast) = mr_smc_partial_out {
+                            layouts.push((
+                                names.mr_smc_partial,
+                                mr_smc_partial_ast,
+                                mr_smc_partial.root,
+                                aliases,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn evaluate_candidate_with_verifier(
+    job: CandidateJob,
+    verify_candidate: &mut Option<&mut dyn FnMut(&str) -> bool>,
+) -> Result<CandidateBatch, String> {
+    evaluate_candidate_internal(job, verify_candidate, None)
+}
+
+fn evaluate_candidate_internal(
     mut job: CandidateJob,
     verify_candidate: &mut Option<&mut dyn FnMut(&str) -> bool>,
+    only_layout: Option<&str>,
 ) -> Result<CandidateBatch, String> {
     if let Some(code) = job.lexical_source.take() {
         if let Some(verify) = verify_candidate.as_deref_mut() {
@@ -754,112 +1438,85 @@ fn evaluate_candidate_with_verifier(
     let mut ast = structural_candidate.ast;
     let mut root = structural_candidate.root;
 
-    if toggles.enabled("destructive-radix-helper-synthesis") {
-        let r = passes::radix_helpers::synthesize_destructive_radix_helpers(
-            &mut ast, root, aggressive, 4,
-        );
-        root = r.root;
-    }
-    if toggles.enabled("destructive-radix-terminal-reuse") {
-        let r =
-            passes::radix_helpers::reuse_terminal_radix_quotients(&mut ast, root, aggressive, 8);
-        root = r.root;
-    }
-    if toggles.enabled("coefficient-carrier-synthesis") {
-        let r = passes::coefficient_carriers::synthesize_coefficient_carriers(
-            &mut ast, root, aggressive, 8,
-        );
-        root = r.root;
-    }
-    if toggles.enabled("destructive-result-globalization") {
-        let r = passes::destructive_results::globalize_destructive_results_with_options(
-            &mut ast, root, aggressive, 8,
-        );
-        root = r.root;
-    }
-    if toggles.enabled("ordered-screen-loop-synthesis") {
-        let periodic = toggles.enabled("periodic-screen-loop-synthesis");
-        let r = passes::screen_loops::synthesize_screen_loops(&mut ast, root, periodic);
-        root = r.root;
-    }
-    if toggles.enabled("redundant-output-store-elimination") {
-        let r = passes::output_stores::eliminate_redundant_output_stores(&mut ast, root);
-        root = r.root;
-    }
-    if toggles.enabled("negated-comparison-inversion") {
-        let r = passes::negated_comparison::invert_negated_comparisons(&mut ast, root);
-        root = r.root;
-    }
-    if toggles.enabled("straightline-arithmetic-cse") {
-        let r = passes::arithmetic_cse::cse_straightline_arithmetic(&mut ast, root);
-        root = r.root;
-    }
-    if toggles.enabled("output-sequence-loop-synthesis") {
-        let r = passes::output_loops::synthesize_output_loops(&mut ast, root);
-        root = r.root;
-    }
-    if toggles.enabled("uniform-table-fill-scalarization") {
-        let r = passes::uniform_tables::scalarize_uniform_fill_tables(&mut ast, root);
-        root = r.root;
-    }
-    if toggles.enabled("global-store-cleanup") {
-        let r =
-            passes::global_stores::cleanup_global_stores_with_options(&mut ast, root, aggressive);
-        root = r.root;
-    }
-    if toggles.enabled("equal-scratch-value-coalescing") {
-        let r = passes::scratch_coalescing::coalesce_equal_scratch_values(&mut ast, root);
-        root = r.root;
-    }
-    if toggles.enabled("single-use-global-forwarding") {
-        let r = passes::single_use_forwarding::forward_single_use_globals(&mut ast, root);
-        root = r.root;
-    }
-    if toggles.enabled("temporary-global-packing") {
-        let r = passes::temporary_globals::pack_temporary_globals(&mut ast, root);
-        root = r.root;
-    }
-    if toggles.enabled("global-store-cleanup") {
-        let r =
-            passes::global_stores::cleanup_global_stores_with_options(&mut ast, root, aggressive);
-        root = r.root;
-    }
-    if toggles.enabled("immutable-carrier-synthesis") {
-        let r = passes::immutable_synthesis::synthesize_immutable_carriers_with_options(
-            &mut ast, root, aggressive, 8,
-        );
-        root = r.root;
-    }
-    if toggles.enabled("available-expression-reuse") {
-        let r = passes::available_expressions::reuse_available_expressions(&mut ast, root);
-        root = r.root;
-    }
-    if toggles.enabled("pure-call-carrier-synthesis") {
-        let r = passes::available_expressions::synthesize_pure_call_carriers(&mut ast, root);
-        root = r.root;
-    }
-    if toggles.enabled("literal-call-folding") {
-        let r = passes::inline_functions::fold_literal_function_calls(&mut ast, root, aggressive);
-        root = r.root;
-    }
-    if toggles.enabled("split-sign-recomposition-elimination") {
-        let r = passes::split_sign::eliminate_split_sign_recomposition(&mut ast, root, aggressive);
-        root = r.root;
-    }
-    if toggles.enabled("else-default-hoisting") {
-        let r = passes::default_hoisting::hoist_else_defaults_with_options(
-            &mut ast, root, aggressive, 8,
-        );
-        root = r.root;
-    }
-    if toggles.enabled("screen-button-outlining") {
-        let r = passes::screen_buttons::outline_screen_buttons(&mut ast, root, aggressive);
-        root = r.root;
-    }
-    if toggles.enabled("callback-exclusive-function-slotting") {
-        let r = passes::callback_slots::slot_callback_exclusive_functions(&mut ast, root);
-        root = r.root;
-    }
+    run_cached_pass_sequence(&mut ast, &mut root, 23, |step, cache| match step {
+        0 if toggles.enabled("destructive-radix-helper-synthesis") => {
+            passes::radix_helpers::synthesize_destructive_radix_helpers_cached(cache, aggressive, 4)
+        }
+        1 if toggles.enabled("destructive-radix-terminal-reuse") => {
+            passes::radix_helpers::reuse_terminal_radix_quotients_cached(cache, aggressive, 8)
+        }
+        2 if toggles.enabled("coefficient-carrier-synthesis") => {
+            passes::coefficient_carriers::synthesize_coefficient_carriers_cached(
+                cache, aggressive, 8,
+            )
+        }
+        3 if toggles.enabled("destructive-result-globalization") => {
+            passes::destructive_results::globalize_destructive_results_with_options_cached(
+                cache, aggressive, 8,
+            )
+        }
+        4 if toggles.enabled("ordered-screen-loop-synthesis") => {
+            let periodic = toggles.enabled("periodic-screen-loop-synthesis");
+            passes::screen_loops::synthesize_screen_loops_cached(cache, periodic)
+        }
+        5 if toggles.enabled("redundant-output-store-elimination") => {
+            passes::output_stores::eliminate_redundant_output_stores_cached(cache)
+        }
+        6 if toggles.enabled("negated-comparison-inversion") => {
+            passes::negated_comparison::invert_negated_comparisons_cached(cache)
+        }
+        7 if toggles.enabled("straightline-arithmetic-cse") => {
+            passes::arithmetic_cse::cse_straightline_arithmetic_cached(cache)
+        }
+        8 if toggles.enabled("output-sequence-loop-synthesis") => {
+            passes::output_loops::synthesize_output_loops_cached(cache)
+        }
+        9 if toggles.enabled("uniform-table-fill-scalarization") => {
+            passes::uniform_tables::scalarize_uniform_fill_tables_cached(cache)
+        }
+        10 if toggles.enabled("global-store-cleanup") => {
+            passes::global_stores::cleanup_global_stores_with_options_cached(cache, aggressive)
+        }
+        11 if toggles.enabled("equal-scratch-value-coalescing") => {
+            passes::scratch_coalescing::coalesce_equal_scratch_values_cached(cache)
+        }
+        12 if toggles.enabled("single-use-global-forwarding") => {
+            passes::single_use_forwarding::forward_single_use_globals_cached(cache)
+        }
+        13 if toggles.enabled("temporary-global-packing") => {
+            passes::temporary_globals::pack_temporary_globals_cached(cache)
+        }
+        14 if toggles.enabled("global-store-cleanup") => {
+            passes::global_stores::cleanup_global_stores_with_options_cached(cache, aggressive)
+        }
+        15 if toggles.enabled("immutable-carrier-synthesis") => {
+            passes::immutable_synthesis::synthesize_immutable_carriers_with_options_cached(
+                cache, aggressive, 8,
+            )
+        }
+        16 if toggles.enabled("available-expression-reuse") => {
+            passes::available_expressions::reuse_available_expressions_cached(cache)
+        }
+        17 if toggles.enabled("pure-call-carrier-synthesis") => {
+            passes::available_expressions::synthesize_pure_call_carriers_cached(cache)
+        }
+        18 if toggles.enabled("literal-call-folding") => {
+            passes::inline_functions::fold_literal_function_calls_cached(cache, aggressive)
+        }
+        19 if toggles.enabled("split-sign-recomposition-elimination") => {
+            passes::split_sign::eliminate_split_sign_recomposition_cached(cache, aggressive)
+        }
+        20 if toggles.enabled("else-default-hoisting") => {
+            passes::default_hoisting::hoist_else_defaults_with_options_cached(cache, aggressive, 8)
+        }
+        21 if toggles.enabled("screen-button-outlining") => {
+            passes::screen_buttons::outline_screen_buttons_cached(cache, aggressive)
+        }
+        22 if toggles.enabled("callback-exclusive-function-slotting") => {
+            passes::callback_slots::slot_callback_exclusive_functions_cached(cache)
+        }
+        _ => CachedPassOutcome::unchanged(),
+    });
 
     let phase_ast = ast;
     let phase_root = root;
@@ -874,13 +1531,27 @@ fn evaluate_candidate_with_verifier(
     // carries identical node/symbol tables, so the shared values equal
     // what each call would compute on its own; no selection or output
     // changes (see passes::api_aliases::ApiAliasAnalysis).
-    let alias_shared_source = if target_speed && toggles.enabled("api-alias-optimization") {
-        Some(storm_lua_syntax::ast_utils::clone_without_origins(
-            &phase_ast,
-        ))
-    } else {
-        None
-    };
+    let want_none = only_layout.is_none_or(|target| target == "none");
+    let want_joint_api = only_layout.is_none_or(|target| target == "joint-api");
+    let want_barrier_relaxed = only_layout.is_none_or(|target| {
+        target == "none-barrier-relaxed" || target == "joint-api-barrier-relaxed"
+    });
+    let want_localized = only_layout.is_none_or(|target| {
+        target == LOCALIZED_LAYOUT_NAMES.base
+            || (target.starts_with("joint-api-local-")
+                && !target.starts_with("joint-api-local-licm"))
+    });
+    let want_licm = only_layout.is_none_or(|target| {
+        target == LICM_LAYOUT_NAMES.base || target.starts_with("joint-api-local-licm-")
+    });
+    let alias_shared_source =
+        if only_layout.is_none() && target_speed && toggles.enabled("api-alias-optimization") {
+            Some(storm_lua_syntax::ast_utils::clone_without_origins(
+                &phase_ast,
+            ))
+        } else {
+            None
+        };
     let alias_shared_resolution = alias_shared_source
         .as_ref()
         .map(|source| storm_lua_analysis::resolver::resolve(source, phase_root));
@@ -890,13 +1561,15 @@ fn evaluate_candidate_with_verifier(
         )),
         _ => None,
     };
-    if toggles.enabled("scope-renaming") {
-        let renamed = scope_rename_fast(&phase_ast, phase_root);
-        layouts.push(("none", renamed.ast, renamed.root, Vec::new()));
-    } else {
-        layouts.push(("none", phase_ast.clone(), phase_root, Vec::new()));
+    if want_none {
+        if toggles.enabled("scope-renaming") {
+            let renamed = scope_rename_fast(&phase_ast, phase_root);
+            layouts.push(("none", renamed.ast, renamed.root, Vec::new()));
+        } else {
+            layouts.push(("none", phase_ast.clone(), phase_root, Vec::new()));
+        }
     }
-    if toggles.enabled("api-alias-optimization") {
+    if want_joint_api && toggles.enabled("api-alias-optimization") {
         let mut alias_ast = phase_ast.clone();
         let alias = match &alias_analysis {
             Some(analysis) => passes::api_aliases::optimize_api_aliases_with_analysis(
@@ -922,401 +1595,30 @@ fn evaluate_candidate_with_verifier(
     // speed wins are deliberately left for a later decision. In
     // target-size mode this block is skipped: the target layouts already
     // run the relaxed-barrier synthesis on their scratch clones.
-    if !target_speed && toggles.enabled("pure-call-carrier-synthesis") {
-        let mut relaxed_ast = phase_ast.clone();
-        let relaxed = passes::available_expressions::synthesize_pure_call_carriers_barrier_relaxed(
-            &mut relaxed_ast,
+    // Lazily populated shared analysis over `(&phase_ast, phase_root)` for
+    // barrier-relaxed carrier synthesis/reuse and LICM, avoiding speculative
+    // `phase_ast.clone()` and redundant `resolve()`/`EffectAnalyzer::new()` calls
+    // when those passes find no opportunities.
+    {
+        let phase_res_storage = AnalysisResolutionStorage::new();
+        let phase_effects_storage = AnalysisEffectsStorage::new();
+        let phase_cache = AnalysisCache::new(
+            &phase_ast,
             phase_root,
+            &phase_res_storage,
+            &phase_effects_storage,
         );
-        let relaxed_count = relaxed
-            .details
-            .as_ref()
-            .and_then(|details| details.first())
-            .and_then(|detail| detail.strip_prefix("synthesized="))
-            .and_then(|count| count.parse::<usize>().ok())
-            .unwrap_or(0);
-        if relaxed_count > 0 {
-            if toggles.enabled("scope-renaming") {
-                let renamed = scope_rename_fast(&relaxed_ast, relaxed.root);
-                layouts.push((
-                    "none-barrier-relaxed",
-                    renamed.ast,
-                    renamed.root,
-                    Vec::new(),
-                ));
-            } else {
-                layouts.push((
-                    "none-barrier-relaxed",
-                    relaxed_ast.clone(),
-                    relaxed.root,
-                    Vec::new(),
-                ));
-            }
-            if toggles.enabled("api-alias-optimization") {
-                let mut alias_ast = relaxed_ast.clone();
-                let alias = passes::api_aliases::optimize_api_aliases(&mut alias_ast, relaxed.root);
-                let aliases = alias.details.clone().unwrap_or_default();
-                layouts.push(("joint-api-barrier-relaxed", alias_ast, alias.root, aliases));
-            }
-        }
-    }
-    // Target-size only: the same alias selection, rerun under local costs,
-    // with definitions emitted as chunk locals. This layout is longer than
-    // the global one; it can only win through target-size winner selection
-    // (see select_best_candidates), never through size minimization.
-    // Before aliasing, relaxed carrier synthesis runs on a scratch clone:
-    // groups the strict gate rejected (positive character delta) are
-    // synthesized here, because within the target budget speed outranks
-    // size. Barrier-stable reuse and relaxed-barrier synthesis run on
-    // the same scratch clone, so barrier-split screen-size / literal-math
-    // duplicates also collapse here without touching the target-free
-    // winner. The scratch clone is adopted only when either step fires,
-    // so inputs without an opportunity keep exactly the previous layout.
-    if target_speed && toggles.enabled("api-alias-optimization") {
-        let mut alias_ast = phase_ast.clone();
-        let mut alias_root = phase_root;
-        let mut alias_base_shared = alias_analysis.is_some();
-        if toggles.enabled("pure-call-carrier-synthesis") {
-            let mut relaxed_ast = phase_ast.clone();
-            let mut reused_count = 0;
-            if toggles.enabled("available-expression-reuse") {
-                let reuse =
-                    passes::available_expressions::reuse_available_expressions_barrier_relaxed(
-                        &mut relaxed_ast,
-                        phase_root,
-                    );
-                reused_count = reuse
-                    .details
-                    .as_ref()
-                    .and_then(|details| details.first())
-                    .and_then(|detail| detail.strip_prefix("reused="))
-                    .and_then(|count| count.parse::<usize>().ok())
-                    .unwrap_or(0);
-            }
-            let relaxed =
-                passes::available_expressions::synthesize_pure_call_carriers_relaxed_barrier(
-                    &mut relaxed_ast,
-                    phase_root,
+
+        if !target_speed && toggles.enabled("pure-call-carrier-synthesis") && want_barrier_relaxed {
+            let outcome =
+                passes::available_expressions::synthesize_pure_call_carriers_barrier_relaxed_cached(
+                    &phase_cache,
                 );
-            let relaxed_count = relaxed
-                .details
-                .as_ref()
-                .and_then(|details| details.first())
-                .and_then(|detail| detail.strip_prefix("synthesized="))
-                .and_then(|count| count.parse::<usize>().ok())
-                .unwrap_or(0);
-            if reused_count > 0 || relaxed_count > 0 {
-                alias_ast = relaxed_ast;
-                alias_root = relaxed.root;
-                alias_base_shared = false;
-            }
-        }
-        let alias = match &alias_analysis {
-            Some(analysis) if alias_base_shared => {
-                passes::api_aliases::optimize_api_aliases_localized_with_analysis(
-                    &mut alias_ast,
-                    alias_root,
-                    analysis,
-                )
-            }
-            _ => passes::api_aliases::optimize_api_aliases_localized(&mut alias_ast, alias_root),
-        };
-        let aliases = alias.details.clone().unwrap_or_default();
-        // Shared first analyses for the speed passes on this base
-        // (S1 / MR / SMC each used to rebuild the same resolve +
-        // EffectAnalyzer + mutated set; see passes::speed_analysis).
-        // The analyses are pure and side-effect free, and every pass
-        // still applies its own non-Block early return, so building
-        // them here changes no pass result.
-        let speed_resolution = storm_lua_analysis::resolver::resolve(&alias_ast, alias.root);
-        let speed_effects = storm_lua_analysis::effects::EffectAnalyzer::new(
-            &alias_ast,
-            &speed_resolution,
-            alias.root,
-            true,
-        );
-        let speed_mutated = storm_lua_analysis::effects::mutated_builtin_roots(
-            &alias_ast,
-            &speed_resolution,
-            alias.root,
-        );
-        let speed_analysis = passes::speed_analysis::SpeedAnalysis {
-            resolution: &speed_resolution,
-            effects: &speed_effects,
-            mutated: &speed_mutated,
-        };
-        // Target-size only: single member-call caching on top of the
-        // localized layout (see passes::single_member_cache). The
-        // scratch clone is adopted only when caching fires, so inputs
-        // without an S1 opportunity keep exactly the previous layout.
-        let mut s1_ast = alias_ast.clone();
-        let s1 = passes::single_member_cache::cache_single_member_calls_post_alias_with_analysis(
-            &mut s1_ast,
-            alias.root,
-            &speed_analysis,
-        );
-        let s1_cached = s1
-            .details
-            .as_ref()
-            .and_then(|details| details.first())
-            .and_then(|detail| detail.strip_prefix("cached="))
-            .and_then(|count| count.parse::<usize>().ok())
-            .unwrap_or(0);
-        let s1_aliases = aliases.clone();
-        let s1_partial_aliases = s1_aliases.clone();
-        layouts.push(("joint-api-local", alias_ast.clone(), alias.root, aliases));
-        if s1_cached > 0 {
-            let mut s1_smc_ast = s1_ast.clone();
-            let s1_smc = passes::straightline_member_reads::cache_straightline_member_reads(
-                &mut s1_smc_ast,
-                alias.root,
-            );
-            let s1_smc_cached = s1_smc
-                .details
-                .as_ref()
-                .and_then(|details| details.first())
-                .and_then(|detail| detail.strip_prefix("cached="))
-                .and_then(|count| count.parse::<usize>().ok())
-                .unwrap_or(0);
-            if s1_smc_cached > 0 {
-                layouts.push((
-                    "joint-api-local-s1-smc",
-                    s1_smc_ast,
-                    alias.root,
-                    s1_aliases.clone(),
-                ));
-            }
-            // Partial composite: S1 in full, SMC first-group-only.
-            // Offered only when the full composite cached more than
-            // one SMC group, so it differs from the full composite.
-            // It ranks directly below the full composite, so it can
-            // only win when the full composite exceeds the target
-            // while this layout still fits.
-            if s1_smc_cached > 1 {
-                let mut s1_smc_partial_ast = s1_ast.clone();
-                let s1_smc_partial =
-                    passes::straightline_member_reads::cache_straightline_member_reads_partial(
-                        &mut s1_smc_partial_ast,
-                        alias.root,
-                    );
-                let s1_smc_partial_cached = s1_smc_partial
-                    .details
-                    .as_ref()
-                    .and_then(|details| details.first())
-                    .and_then(|detail| detail.strip_prefix("cached="))
-                    .and_then(|count| count.parse::<usize>().ok())
-                    .unwrap_or(0);
-                if s1_smc_partial_cached > 0 {
-                    layouts.push((
-                        "joint-api-local-s1-smc-partial",
-                        s1_smc_partial_ast,
-                        alias.root,
-                        s1_aliases.clone(),
-                    ));
-                }
-            }
-            layouts.push(("joint-api-local-s1", s1_ast, alias.root, s1_aliases));
-        }
-        // Partial S1: only when the full run cached more than one
-        // group, so this layout differs from the full one. It ranks
-        // below the full S1 layout but above the base layout, so it
-        // can only win when the full layout exceeds the target while
-        // the single-group layout still fits.
-        if s1_cached > 1 {
-            let mut s1_partial_ast = alias_ast.clone();
-            let s1_partial = passes::single_member_cache::cache_single_member_calls_post_alias_partial_with_analysis(
-                    &mut s1_partial_ast,
-                    alias.root,
-                    &speed_analysis,
-                );
-            let s1_partial_cached = s1_partial
-                .details
-                .as_ref()
-                .and_then(|details| details.first())
-                .and_then(|detail| detail.strip_prefix("cached="))
-                .and_then(|count| count.parse::<usize>().ok())
-                .unwrap_or(0);
-            if s1_partial_cached > 0 {
-                layouts.push((
-                    "joint-api-local-s1-partial",
-                    s1_partial_ast,
-                    alias.root,
-                    s1_partial_aliases,
-                ));
-            }
-        }
-        // Target-size only: loop member-read caching on top of the
-        // localized layout (see passes::loop_member_reads). Adopted
-        // only when caching fires, as with S1.
-        let mut mr_ast = alias_ast.clone();
-        let mr = passes::loop_member_reads::cache_loop_member_reads_with_analysis(
-            &mut mr_ast,
-            alias.root,
-            &speed_analysis,
-        );
-        let mr_cached = mr
-            .details
-            .as_ref()
-            .and_then(|details| details.first())
-            .and_then(|detail| detail.strip_prefix("cached="))
-            .and_then(|count| count.parse::<usize>().ok())
-            .unwrap_or(0);
-        if mr_cached > 0 {
-            let mut mr_smc_ast = mr_ast.clone();
-            let mr_smc = passes::straightline_member_reads::cache_straightline_member_reads(
-                &mut mr_smc_ast,
-                alias.root,
-            );
-            let mr_smc_cached = mr_smc
-                .details
-                .as_ref()
-                .and_then(|details| details.first())
-                .and_then(|detail| detail.strip_prefix("cached="))
-                .and_then(|count| count.parse::<usize>().ok())
-                .unwrap_or(0);
-            if mr_smc_cached > 0 {
-                layouts.push((
-                    "joint-api-local-mr-smc",
-                    mr_smc_ast,
-                    alias.root,
-                    alias.details.clone().unwrap_or_default(),
-                ));
-            }
-            // Partial composite: MR in full, SMC first-group-only.
-            // Same gating and ranking convention as the S1 partial
-            // composite above.
-            if mr_smc_cached > 1 {
-                let mut mr_smc_partial_ast = mr_ast.clone();
-                let mr_smc_partial =
-                    passes::straightline_member_reads::cache_straightline_member_reads_partial(
-                        &mut mr_smc_partial_ast,
-                        alias.root,
-                    );
-                let mr_smc_partial_cached = mr_smc_partial
-                    .details
-                    .as_ref()
-                    .and_then(|details| details.first())
-                    .and_then(|detail| detail.strip_prefix("cached="))
-                    .and_then(|count| count.parse::<usize>().ok())
-                    .unwrap_or(0);
-                if mr_smc_partial_cached > 0 {
-                    layouts.push((
-                        "joint-api-local-mr-smc-partial",
-                        mr_smc_partial_ast,
-                        alias.root,
-                        alias.details.clone().unwrap_or_default(),
-                    ));
-                }
-            }
-            layouts.push((
-                "joint-api-local-mr",
-                mr_ast,
-                alias.root,
-                alias.details.clone().unwrap_or_default(),
-            ));
-        }
-        // Target-size only: straight-line member-read caching on top of
-        // the localized layout (see passes::straightline_member_reads).
-        // Adopted only when caching fires, as with S1/MR.
-        let mut smc_ast = alias_ast.clone();
-        let smc =
-            passes::straightline_member_reads::cache_straightline_member_reads_with_resolution(
-                &mut smc_ast,
-                alias.root,
-                speed_analysis.resolution,
-            );
-        let smc_cached = smc
-            .details
-            .as_ref()
-            .and_then(|details| details.first())
-            .and_then(|detail| detail.strip_prefix("cached="))
-            .and_then(|count| count.parse::<usize>().ok())
-            .unwrap_or(0);
-        if smc_cached > 0 {
-            layouts.push((
-                "joint-api-local-smc",
-                smc_ast,
-                alias.root,
-                alias.details.clone().unwrap_or_default(),
-            ));
-        }
-        // Partial SMC: only when the full run cached more than one
-        // group, so this layout differs from the full one. It ranks
-        // below the full SMC layout but above the base layout, so it
-        // can only win when the full layout exceeds the target while
-        // the single-group layout still fits.
-        if smc_cached > 1 {
-            let mut smc_partial_ast = alias_ast.clone();
-            let smc_partial = passes::straightline_member_reads::cache_straightline_member_reads_partial_with_resolution(
-                    &mut smc_partial_ast,
-                    alias.root,
-                    speed_analysis.resolution,
-                );
-            let smc_partial_cached = smc_partial
-                .details
-                .as_ref()
-                .and_then(|details| details.first())
-                .and_then(|detail| detail.strip_prefix("cached="))
-                .and_then(|count| count.parse::<usize>().ok())
-                .unwrap_or(0);
-            if smc_partial_cached > 0 {
-                layouts.push((
-                    "joint-api-local-smc-partial",
-                    smc_partial_ast,
-                    alias.root,
-                    alias.details.clone().unwrap_or_default(),
-                ));
-            }
-        }
-    }
-    // Target-size only: loop-invariant pure host reads and total
-    // arithmetic hoisted out of loops, then localized aliases on top. The LICM pass runs
-    // first so it sees the original host names; the alias pass then
-    // shortens the remaining references, including hoist definitions.
-    // The layout is only added when at least one call was hoisted, so
-    // inputs without a LICM opportunity keep the previous candidate set.
-    if target_speed && toggles.enabled("api-alias-optimization") {
-        let mut licm_ast = phase_ast.clone();
-        let licm =
-            passes::loop_invariant::hoist_loop_invariant_host_reads(&mut licm_ast, phase_root);
-        let hoisted = licm
-            .details
-            .as_ref()
-            .and_then(|details| details.first())
-            .and_then(|detail| detail.strip_prefix("hoisted="))
-            .and_then(|count| count.parse::<usize>().ok())
-            .unwrap_or(0);
-        if hoisted > 0 {
-            // Relaxed carrier synthesis on top of LICM, for the same
-            // reason as the localized layout: LICM runs first so
-            // loop-invariant reads are hoisted before any remaining
-            // straight-line duplicate is given a carrier, and the
-            // scratch clone is adopted only when a step fires.
-            // Barrier-stable reuse and relaxed-barrier synthesis run
-            // here too, matching the localized layout.
-            let mut licm_root = licm.root;
-            if toggles.enabled("pure-call-carrier-synthesis") {
-                let mut relaxed_ast = licm_ast.clone();
-                let mut reused_count = 0;
-                if toggles.enabled("available-expression-reuse") {
-                    let reuse =
-                        passes::available_expressions::reuse_available_expressions_barrier_relaxed(
-                            &mut relaxed_ast,
-                            licm.root,
-                        );
-                    reused_count = reuse
-                        .details
-                        .as_ref()
-                        .and_then(|details| details.first())
-                        .and_then(|detail| detail.strip_prefix("reused="))
-                        .and_then(|count| count.parse::<usize>().ok())
-                        .unwrap_or(0);
-                }
-                let relaxed =
-                    passes::available_expressions::synthesize_pure_call_carriers_relaxed_barrier(
-                        &mut relaxed_ast,
-                        licm.root,
-                    );
+            if let CachedPassOutcome::Replaced {
+                ast: relaxed_ast,
+                result: relaxed,
+            } = outcome
+            {
                 let relaxed_count = relaxed
                     .details
                     .as_ref()
@@ -1324,265 +1626,163 @@ fn evaluate_candidate_with_verifier(
                     .and_then(|detail| detail.strip_prefix("synthesized="))
                     .and_then(|count| count.parse::<usize>().ok())
                     .unwrap_or(0);
-                if reused_count > 0 || relaxed_count > 0 {
-                    licm_ast = relaxed_ast;
-                    licm_root = relaxed.root;
+                if relaxed_count > 0 {
+                    let api_enabled = toggles.enabled("api-alias-optimization");
+                    if toggles.enabled("scope-renaming") {
+                        let renamed = scope_rename_fast(&relaxed_ast, relaxed.root);
+                        layouts.push((
+                            "none-barrier-relaxed",
+                            renamed.ast,
+                            renamed.root,
+                            Vec::new(),
+                        ));
+                        if api_enabled {
+                            let mut alias_ast = relaxed_ast;
+                            let alias = passes::api_aliases::optimize_api_aliases(
+                                &mut alias_ast,
+                                relaxed.root,
+                            );
+                            let aliases = alias.details.clone().unwrap_or_default();
+                            layouts.push((
+                                "joint-api-barrier-relaxed",
+                                alias_ast,
+                                alias.root,
+                                aliases,
+                            ));
+                        }
+                    } else if api_enabled {
+                        let mut alias_ast = relaxed_ast.clone();
+                        let alias =
+                            passes::api_aliases::optimize_api_aliases(&mut alias_ast, relaxed.root);
+                        let aliases = alias.details.clone().unwrap_or_default();
+                        layouts.push((
+                            "none-barrier-relaxed",
+                            relaxed_ast,
+                            relaxed.root,
+                            Vec::new(),
+                        ));
+                        layouts.push(("joint-api-barrier-relaxed", alias_ast, alias.root, aliases));
+                    } else {
+                        layouts.push((
+                            "none-barrier-relaxed",
+                            relaxed_ast,
+                            relaxed.root,
+                            Vec::new(),
+                        ));
+                    }
                 }
             }
-            let alias =
-                passes::api_aliases::optimize_api_aliases_localized(&mut licm_ast, licm_root);
-            let aliases = alias.details.clone().unwrap_or_default();
-            // Shared first analyses for the speed passes on the
-            // LICM base, as on the localized base above (see
-            // passes::speed_analysis).
-            let licm_speed_resolution =
-                storm_lua_analysis::resolver::resolve(&licm_ast, alias.root);
-            let licm_speed_effects = storm_lua_analysis::effects::EffectAnalyzer::new(
-                &licm_ast,
-                &licm_speed_resolution,
-                alias.root,
-                true,
-            );
-            let licm_speed_mutated = storm_lua_analysis::effects::mutated_builtin_roots(
-                &licm_ast,
-                &licm_speed_resolution,
-                alias.root,
-            );
-            let licm_speed_analysis = passes::speed_analysis::SpeedAnalysis {
-                resolution: &licm_speed_resolution,
-                effects: &licm_speed_effects,
-                mutated: &licm_speed_mutated,
+        }
+        if target_speed && toggles.enabled("api-alias-optimization") && want_localized {
+            let (mut alias_ast, alias_root, alias_base_shared) =
+                if toggles.enabled("pure-call-carrier-synthesis") {
+                    match run_relaxed_carrier_pair_from_cache(
+                        &phase_cache,
+                        toggles.enabled("available-expression-reuse"),
+                    ) {
+                        Some((relaxed_ast, relaxed_root)) => (relaxed_ast, relaxed_root, false),
+                        None => (phase_ast.clone(), phase_root, alias_analysis.is_some()),
+                    }
+                } else {
+                    (phase_ast.clone(), phase_root, alias_analysis.is_some())
+                };
+            let alias = match &alias_analysis {
+                Some(analysis) if alias_base_shared => {
+                    passes::api_aliases::optimize_api_aliases_localized_with_analysis(
+                        &mut alias_ast,
+                        alias_root,
+                        analysis,
+                    )
+                }
+                _ => {
+                    passes::api_aliases::optimize_api_aliases_localized(&mut alias_ast, alias_root)
+                }
             };
-            // Target-size only: single member-call caching on top of
-            // the LICM layout, for member calls LICM did not hoist
-            // (LICM hoists whole calls; S1 caches callees). Adopted
-            // only when caching fires, as above.
-            let mut s1_ast = licm_ast.clone();
-            let s1 =
-                passes::single_member_cache::cache_single_member_calls_post_alias_with_analysis(
-                    &mut s1_ast,
+            let aliases = alias.details.clone().unwrap_or_default();
+            if let Some(target_layout) = only_layout {
+                push_targeted_speed_layout(
+                    &mut layouts,
+                    alias_ast,
                     alias.root,
-                    &licm_speed_analysis,
+                    aliases,
+                    LOCALIZED_LAYOUT_NAMES,
+                    target_layout,
                 );
-            let s1_cached = s1
-                .details
-                .as_ref()
-                .and_then(|details| details.first())
-                .and_then(|detail| detail.strip_prefix("cached="))
-                .and_then(|count| count.parse::<usize>().ok())
-                .unwrap_or(0);
-            let s1_aliases = aliases.clone();
-            let s1_partial_aliases = s1_aliases.clone();
-            layouts.push((
-                "joint-api-local-licm",
-                licm_ast.clone(),
-                alias.root,
-                aliases,
-            ));
-            if s1_cached > 0 {
-                let mut s1_smc_ast = s1_ast.clone();
-                let s1_smc = passes::straightline_member_reads::cache_straightline_member_reads(
-                    &mut s1_smc_ast,
+            } else {
+                push_localized_speed_layouts(
+                    &mut layouts,
+                    alias_ast,
                     alias.root,
+                    aliases,
+                    LOCALIZED_LAYOUT_NAMES,
                 );
-                let s1_smc_cached = s1_smc
-                    .details
-                    .as_ref()
-                    .and_then(|details| details.first())
-                    .and_then(|detail| detail.strip_prefix("cached="))
-                    .and_then(|count| count.parse::<usize>().ok())
-                    .unwrap_or(0);
-                if s1_smc_cached > 0 {
-                    layouts.push((
-                        "joint-api-local-licm-s1-smc",
-                        s1_smc_ast,
-                        alias.root,
-                        s1_aliases.clone(),
-                    ));
-                }
-                // Partial composite: S1 in full, SMC
-                // first-group-only (same convention as the
-                // non-LICM layout above).
-                if s1_smc_cached > 1 {
-                    let mut s1_smc_partial_ast = s1_ast.clone();
-                    let s1_smc_partial =
-                        passes::straightline_member_reads::cache_straightline_member_reads_partial(
-                            &mut s1_smc_partial_ast,
-                            alias.root,
+            }
+        }
+        if target_speed && toggles.enabled("api-alias-optimization") && want_licm {
+            let (licm_out, hoisted, licm) =
+                passes::loop_invariant::try_hoist_loop_invariant_host_reads_cached(&phase_cache);
+            if hoisted > 0 {
+                if let Some(mut licm_ast) = licm_out {
+                    let mut licm_root = licm.root;
+                    if toggles.enabled("pure-call-carrier-synthesis") {
+                        let licm_res_storage = AnalysisResolutionStorage::new();
+                        let licm_effects_storage = AnalysisEffectsStorage::new();
+                        let licm_cache = AnalysisCache::new(
+                            &licm_ast,
+                            licm_root,
+                            &licm_res_storage,
+                            &licm_effects_storage,
                         );
-                    let s1_smc_partial_cached = s1_smc_partial
-                        .details
-                        .as_ref()
-                        .and_then(|details| details.first())
-                        .and_then(|detail| detail.strip_prefix("cached="))
-                        .and_then(|count| count.parse::<usize>().ok())
-                        .unwrap_or(0);
-                    if s1_smc_partial_cached > 0 {
-                        layouts.push((
-                            "joint-api-local-licm-s1-smc-partial",
-                            s1_smc_partial_ast,
-                            alias.root,
-                            s1_aliases.clone(),
-                        ));
+                        if let Some((relaxed_ast, relaxed_root)) =
+                            run_relaxed_carrier_pair_from_cache(
+                                &licm_cache,
+                                toggles.enabled("available-expression-reuse"),
+                            )
+                        {
+                            licm_ast = relaxed_ast;
+                            licm_root = relaxed_root;
+                        }
                     }
-                }
-                layouts.push(("joint-api-local-licm-s1", s1_ast, alias.root, s1_aliases));
-            }
-            if s1_cached > 1 {
-                let mut s1_partial_ast = licm_ast.clone();
-                let s1_partial = passes::single_member_cache::cache_single_member_calls_post_alias_partial_with_analysis(
-                        &mut s1_partial_ast,
-                        alias.root,
-                        &licm_speed_analysis,
+                    let alias = passes::api_aliases::optimize_api_aliases_localized(
+                        &mut licm_ast,
+                        licm_root,
                     );
-                let s1_partial_cached = s1_partial
-                    .details
-                    .as_ref()
-                    .and_then(|details| details.first())
-                    .and_then(|detail| detail.strip_prefix("cached="))
-                    .and_then(|count| count.parse::<usize>().ok())
-                    .unwrap_or(0);
-                if s1_partial_cached > 0 {
-                    layouts.push((
-                        "joint-api-local-licm-s1-partial",
-                        s1_partial_ast,
-                        alias.root,
-                        s1_partial_aliases,
-                    ));
-                }
-            }
-            // Target-size only: loop member-read caching on top of the
-            // LICM layout (see passes::loop_member_reads). Adopted only
-            // when caching fires, as with S1.
-            let mut mr_ast = licm_ast.clone();
-            let mr = passes::loop_member_reads::cache_loop_member_reads_with_analysis(
-                &mut mr_ast,
-                alias.root,
-                &licm_speed_analysis,
-            );
-            let mr_cached = mr
-                .details
-                .as_ref()
-                .and_then(|details| details.first())
-                .and_then(|detail| detail.strip_prefix("cached="))
-                .and_then(|count| count.parse::<usize>().ok())
-                .unwrap_or(0);
-            if mr_cached > 0 {
-                let mut mr_smc_ast = mr_ast.clone();
-                let mr_smc = passes::straightline_member_reads::cache_straightline_member_reads(
-                    &mut mr_smc_ast,
-                    alias.root,
-                );
-                let mr_smc_cached = mr_smc
-                    .details
-                    .as_ref()
-                    .and_then(|details| details.first())
-                    .and_then(|detail| detail.strip_prefix("cached="))
-                    .and_then(|count| count.parse::<usize>().ok())
-                    .unwrap_or(0);
-                if mr_smc_cached > 0 {
-                    layouts.push((
-                        "joint-api-local-licm-mr-smc",
-                        mr_smc_ast,
-                        alias.root,
-                        alias.details.clone().unwrap_or_default(),
-                    ));
-                }
-                // Partial composite: MR in full, SMC
-                // first-group-only (same convention as the
-                // non-LICM layout above).
-                if mr_smc_cached > 1 {
-                    let mut mr_smc_partial_ast = mr_ast.clone();
-                    let mr_smc_partial =
-                        passes::straightline_member_reads::cache_straightline_member_reads_partial(
-                            &mut mr_smc_partial_ast,
+                    let aliases = alias.details.clone().unwrap_or_default();
+                    if let Some(target_layout) = only_layout {
+                        push_targeted_speed_layout(
+                            &mut layouts,
+                            licm_ast,
                             alias.root,
+                            aliases,
+                            LICM_LAYOUT_NAMES,
+                            target_layout,
                         );
-                    let mr_smc_partial_cached = mr_smc_partial
-                        .details
-                        .as_ref()
-                        .and_then(|details| details.first())
-                        .and_then(|detail| detail.strip_prefix("cached="))
-                        .and_then(|count| count.parse::<usize>().ok())
-                        .unwrap_or(0);
-                    if mr_smc_partial_cached > 0 {
-                        layouts.push((
-                            "joint-api-local-licm-mr-smc-partial",
-                            mr_smc_partial_ast,
+                    } else {
+                        push_localized_speed_layouts(
+                            &mut layouts,
+                            licm_ast,
                             alias.root,
-                            alias.details.clone().unwrap_or_default(),
-                        ));
+                            aliases,
+                            LICM_LAYOUT_NAMES,
+                        );
                     }
-                }
-                layouts.push((
-                    "joint-api-local-licm-mr",
-                    mr_ast,
-                    alias.root,
-                    alias.details.clone().unwrap_or_default(),
-                ));
-            }
-            // Target-size only: straight-line member-read caching on top
-            // of the LICM layout (see passes::straightline_member_reads).
-            // Adopted only when caching fires, as with S1/MR.
-            let mut smc_ast = licm_ast.clone();
-            let smc =
-                passes::straightline_member_reads::cache_straightline_member_reads_with_resolution(
-                    &mut smc_ast,
-                    alias.root,
-                    licm_speed_analysis.resolution,
-                );
-            let smc_cached = smc
-                .details
-                .as_ref()
-                .and_then(|details| details.first())
-                .and_then(|detail| detail.strip_prefix("cached="))
-                .and_then(|count| count.parse::<usize>().ok())
-                .unwrap_or(0);
-            if smc_cached > 0 {
-                layouts.push((
-                    "joint-api-local-licm-smc",
-                    smc_ast,
-                    alias.root,
-                    alias.details.clone().unwrap_or_default(),
-                ));
-            }
-            // Partial SMC: only when the full run cached more than one
-            // group, so this layout differs from the full one. It ranks
-            // below the full SMC layout but above the base layout, so it
-            // can only win when the full layout exceeds the target while
-            // the single-group layout still fits.
-            if smc_cached > 1 {
-                let mut smc_partial_ast = licm_ast.clone();
-                let smc_partial = passes::straightline_member_reads::cache_straightline_member_reads_partial_with_resolution(
-                        &mut smc_partial_ast,
-                        alias.root,
-                        licm_speed_analysis.resolution,
-                    );
-                let smc_partial_cached = smc_partial
-                    .details
-                    .as_ref()
-                    .and_then(|details| details.first())
-                    .and_then(|detail| detail.strip_prefix("cached="))
-                    .and_then(|count| count.parse::<usize>().ok())
-                    .unwrap_or(0);
-                if smc_partial_cached > 0 {
-                    layouts.push((
-                        "joint-api-local-licm-smc-partial",
-                        smc_partial_ast,
-                        alias.root,
-                        alias.details.clone().unwrap_or_default(),
-                    ));
                 }
             }
         }
     }
+    drop(alias_analysis);
+    drop(alias_shared_resolution);
+    drop(alias_shared_source);
 
-    // Best speed rank among accepted fitting candidates in this job, for
-    // winner-preserving target-size pruning (see the loop head).
     let mut best_fitting_rank: Option<usize> = None;
     for (layout_index, (layout, mut candidate_ast, mut candidate_root, aliases)) in
         layouts.into_iter().enumerate()
     {
+        if let Some(target_layout) = only_layout {
+            if layout != target_layout {
+                continue;
+            }
+        }
         // Winner-preserving target-size pruning (option B full search):
         // selection sorts fitting candidates by (fits, speed rank, size,
         // order). Once this job holds an accepted fitting candidate of
@@ -1602,32 +1802,27 @@ fn evaluate_candidate_with_verifier(
         let mut candidate_passes = structural_passes.clone();
         attempted += 1;
         let order = order_base + layout_index;
-        if toggles.enabled("one-use-expression-helper-reversal") {
-            let r = passes::inline_functions::inline_one_use_expression_helpers(
-                &mut candidate_ast,
-                candidate_root,
-                aggressive,
-            );
-            candidate_root = r.root;
-        }
-        if toggles.enabled("constant-folding") {
-            candidate_root = constant_fold_with(
-                &mut candidate_ast,
-                candidate_root,
-                aggressive,
-                numeric_tolerance,
-            );
-        } else if exact_safe_constant_folding {
+        let fold_tol = {
+            let resolved = crate::config::resolve_folding_tolerance(numeric_tolerance);
+            passes::literal_folding::NumericTolerance {
+                abs: resolved.abs,
+                rel: resolved.rel,
+            }
+        };
+        if !toggles.enabled("constant-folding") && exact_safe_constant_folding {
+            if toggles.enabled("one-use-expression-helper-reversal") {
+                let r = passes::inline_functions::inline_one_use_expression_helpers(
+                    &mut candidate_ast,
+                    candidate_root,
+                    aggressive,
+                );
+                candidate_root = r.root;
+            }
             let result = passes::literal_folding::fold_exact_safe_control_flow(
                 &mut candidate_ast,
                 candidate_root,
             );
             candidate_root = result.root;
-            // The subset fold is reported whenever it rewrote the tree,
-            // not only when it shrank it: `saved` is measured against the
-            // printed size, so a fold whose input the printer would drop
-            // anyway (a dead `if`) honestly reports 0 while still having
-            // performed the selection.
             if result.saved.unwrap_or(0) > 0 || result.details.is_some() {
                 candidate_passes.push(PassRecord {
                     name: "constant folding".into(),
@@ -1636,113 +1831,159 @@ fn evaluate_candidate_with_verifier(
                     elapsed_ms: None,
                 });
             }
-            // Exact-safe branch pruning runs after core optimization and may
-            // introduce `do ... end` solely to preserve the selected branch's
-            // lexical scope. Once that body has no directly scoped declaration
-            // or control-flow boundary, the wrapper is redundant even before a
-            // following statement. Keep this cleanup on the exact-safe path so
-            // tolerant/default candidates pay no extra whole-AST traversal.
-            if toggles.enabled("terminal-scope-flattening") {
-                let r =
-                    passes::locals::flatten_terminal_do_blocks(&mut candidate_ast, candidate_root);
-                candidate_root = r.root;
-            }
-        }
-        if toggles.enabled("split-sign-recomposition-elimination") {
-            let r = passes::split_sign::eliminate_split_sign_recomposition(
+            run_cached_pass_sequence(
                 &mut candidate_ast,
-                candidate_root,
-                aggressive,
+                &mut candidate_root,
+                14,
+                |step, cache| match step {
+                    0 if toggles.enabled("terminal-scope-flattening") => {
+                        passes::locals::flatten_terminal_do_blocks_cached(cache)
+                    }
+                    1 if toggles.enabled("split-sign-recomposition-elimination") => {
+                        passes::split_sign::eliminate_split_sign_recomposition_cached(
+                            cache, aggressive,
+                        )
+                    }
+                    2 if toggles.enabled("conditional-call-lowering") => {
+                        passes::conditionals::lower_conditional_calls_cached(cache)
+                    }
+                    3 if toggles.enabled("conditional-assignment-lowering") => {
+                        passes::conditionals::lower_conditional_assignments_cached(cache)
+                    }
+                    4 if toggles.enabled("conditional-return-lowering") => {
+                        passes::conditionals::lower_conditional_returns_cached(cache)
+                    }
+                    5 if toggles.enabled("final-dead-store-elimination") => {
+                        passes::final_stores::eliminate_overwritten_assignments_with_options_cached(
+                            cache, aggressive,
+                        )
+                    }
+                    6 if toggles.enabled("global-store-cleanup") => {
+                        passes::global_stores::remove_unread_global_stores_cached(cache)
+                    }
+                    7 if toggles.enabled("quotient-chain-fusion") => {
+                        passes::decode_chains::fuse_quotient_chains_cached(cache)
+                    }
+                    8 if toggles.enabled("split-sign-recomposition-elimination") => {
+                        passes::split_sign::eliminate_split_sign_recomposition_cached(
+                            cache, aggressive,
+                        )
+                    }
+                    9 if toggles.enabled("available-expression-reuse") => {
+                        passes::available_expressions::reuse_available_expressions_cached(cache)
+                    }
+                    10 if toggles.enabled("pure-call-carrier-synthesis") => {
+                        passes::available_expressions::synthesize_pure_call_carriers_cached(cache)
+                    }
+                    11 if toggles.enabled("binding-unit-rescaling") => {
+                        passes::binding_rescaling::rescale_bindings_with_options_cached(
+                            cache, aggressive, false, 4,
+                        )
+                    }
+                    12 if toggles.enabled("final-dead-store-elimination") => {
+                        passes::final_stores::eliminate_overwritten_assignments_with_options_cached(
+                            cache, aggressive,
+                        )
+                    }
+                    13 if toggles.enabled("redundant-parentheses-elimination") => {
+                        passes::parentheses::remove_redundant_parentheses_cached(cache)
+                    }
+                    _ => CachedPassOutcome::unchanged(),
+                },
             );
-            candidate_root = r.root;
-        }
-        if toggles.enabled("conditional-call-lowering") {
-            let r =
-                passes::conditionals::lower_conditional_calls(&mut candidate_ast, candidate_root);
-            candidate_root = r.root;
-        }
-        if toggles.enabled("conditional-assignment-lowering") {
-            let r = passes::conditionals::lower_conditional_assignments(
+        } else {
+            run_cached_pass_sequence(
                 &mut candidate_ast,
-                candidate_root,
+                &mut candidate_root,
+                15,
+                |step, cache| match step {
+                    0 if toggles.enabled("one-use-expression-helper-reversal") => {
+                        passes::inline_functions::inline_one_use_expression_helpers_cached(
+                            cache, aggressive,
+                        )
+                    }
+                    1 if toggles.enabled("constant-folding") => {
+                        passes::literal_folding::fold_expressions_and_simplify_cached(
+                            cache, aggressive, fold_tol,
+                        )
+                    }
+                    2 if toggles.enabled("split-sign-recomposition-elimination") => {
+                        passes::split_sign::eliminate_split_sign_recomposition_cached(
+                            cache, aggressive,
+                        )
+                    }
+                    3 if toggles.enabled("conditional-call-lowering") => {
+                        passes::conditionals::lower_conditional_calls_cached(cache)
+                    }
+                    4 if toggles.enabled("conditional-assignment-lowering") => {
+                        passes::conditionals::lower_conditional_assignments_cached(cache)
+                    }
+                    5 if toggles.enabled("conditional-return-lowering") => {
+                        passes::conditionals::lower_conditional_returns_cached(cache)
+                    }
+                    6 if toggles.enabled("final-dead-store-elimination") => {
+                        passes::final_stores::eliminate_overwritten_assignments_with_options_cached(
+                            cache, aggressive,
+                        )
+                    }
+                    7 if toggles.enabled("global-store-cleanup") => {
+                        passes::global_stores::remove_unread_global_stores_cached(cache)
+                    }
+                    8 if toggles.enabled("quotient-chain-fusion") => {
+                        passes::decode_chains::fuse_quotient_chains_cached(cache)
+                    }
+                    9 if toggles.enabled("split-sign-recomposition-elimination") => {
+                        passes::split_sign::eliminate_split_sign_recomposition_cached(
+                            cache, aggressive,
+                        )
+                    }
+                    10 if toggles.enabled("available-expression-reuse") => {
+                        passes::available_expressions::reuse_available_expressions_cached(cache)
+                    }
+                    11 if toggles.enabled("pure-call-carrier-synthesis") => {
+                        passes::available_expressions::synthesize_pure_call_carriers_cached(cache)
+                    }
+                    12 if toggles.enabled("binding-unit-rescaling") => {
+                        passes::binding_rescaling::rescale_bindings_with_options_cached(
+                            cache, aggressive, false, 4,
+                        )
+                    }
+                    13 if toggles.enabled("final-dead-store-elimination") => {
+                        passes::final_stores::eliminate_overwritten_assignments_with_options_cached(
+                            cache, aggressive,
+                        )
+                    }
+                    14 if toggles.enabled("redundant-parentheses-elimination") => {
+                        passes::parentheses::remove_redundant_parentheses_cached(cache)
+                    }
+                    _ => CachedPassOutcome::unchanged(),
+                },
             );
-            candidate_root = r.root;
-        }
-        if toggles.enabled("conditional-return-lowering") {
-            let r =
-                passes::conditionals::lower_conditional_returns(&mut candidate_ast, candidate_root);
-            candidate_root = r.root;
-        }
-        if toggles.enabled("final-dead-store-elimination") {
-            let r = passes::final_stores::eliminate_overwritten_assignments_with_options(
-                &mut candidate_ast,
-                candidate_root,
-                aggressive,
-            );
-            candidate_root = r.root;
-        }
-        if toggles.enabled("global-store-cleanup") {
-            let r = passes::global_stores::remove_unread_global_stores(
-                &mut candidate_ast,
-                candidate_root,
-            );
-            candidate_root = r.root;
-        }
-        if toggles.enabled("quotient-chain-fusion") {
-            let r = passes::decode_chains::fuse_quotient_chains(&mut candidate_ast, candidate_root);
-            candidate_root = r.root;
-        }
-        if toggles.enabled("split-sign-recomposition-elimination") {
-            let r = passes::split_sign::eliminate_split_sign_recomposition(
-                &mut candidate_ast,
-                candidate_root,
-                aggressive,
-            );
-            candidate_root = r.root;
-        }
-        if toggles.enabled("available-expression-reuse") {
-            let r = passes::available_expressions::reuse_available_expressions(
-                &mut candidate_ast,
-                candidate_root,
-            );
-            candidate_root = r.root;
-        }
-        if toggles.enabled("pure-call-carrier-synthesis") {
-            let r = passes::available_expressions::synthesize_pure_call_carriers(
-                &mut candidate_ast,
-                candidate_root,
-            );
-            candidate_root = r.root;
-        }
-        if toggles.enabled("binding-unit-rescaling") {
-            let r = passes::binding_rescaling::rescale_bindings_with_options(
-                &mut candidate_ast,
-                candidate_root,
-                aggressive,
-                false,
-                4,
-            );
-            candidate_root = r.root;
-        }
-        if toggles.enabled("final-dead-store-elimination") {
-            let r = passes::final_stores::eliminate_overwritten_assignments_with_options(
-                &mut candidate_ast,
-                candidate_root,
-                aggressive,
-            );
-            candidate_root = r.root;
-        }
-        if toggles.enabled("redundant-parentheses-elimination") {
-            let r = passes::parentheses::remove_redundant_parentheses(
-                &mut candidate_ast,
-                candidate_root,
-            );
-            candidate_root = r.root;
         }
 
+        let ast_sig = |ast: &Ast, root: NodeId| (ast.nodes.generation(), ast.nodes.len(), root);
+        let mut layout_sig = ast_sig(&candidate_ast, candidate_root);
+        let mut layout_res: Option<storm_lua_analysis::resolver::Resolution> = None;
+        let mut layout_closed: Option<bool> = None;
+
         if aggressive && toggles.enabled("closed-table-field-renaming") {
-            let r = passes::closed_fields::rename_closed_fields(&mut candidate_ast, candidate_root);
+            let res = layout_res.get_or_insert_with(|| {
+                storm_lua_analysis::resolver::resolve(&candidate_ast, candidate_root)
+            });
+            let (r, is_closed) = passes::closed_fields::rename_closed_fields_with_resolution(
+                &mut candidate_ast,
+                candidate_root,
+                res,
+            );
             candidate_root = r.root;
+            let new_sig = ast_sig(&candidate_ast, candidate_root);
+            if r.saved.unwrap_or(0) > 0 || new_sig != layout_sig {
+                layout_sig = new_sig;
+                layout_res = None;
+                layout_closed = None;
+            } else {
+                layout_closed = Some(is_closed);
+            }
             if r.saved.unwrap_or(0) > 0 {
                 candidate_passes.push(PassRecord {
                     name: "closed table field renaming".into(),
@@ -1753,12 +1994,26 @@ fn evaluate_candidate_with_verifier(
             }
         }
         if aggressive && toggles.enabled("closed-namespace-devirtualization") {
-            let r = passes::namespace_functions::devirtualize_closed_namespaces(
+            let cur_sig = ast_sig(&candidate_ast, candidate_root);
+            if cur_sig != layout_sig {
+                layout_sig = cur_sig;
+                layout_res = None;
+                layout_closed = None;
+            }
+            let r = passes::namespace_functions::devirtualize_closed_namespaces_with_cache(
                 &mut candidate_ast,
                 candidate_root,
                 toggles.enabled("scope-renaming"),
+                &mut layout_res,
+                &mut layout_closed,
             );
             candidate_root = r.root;
+            let new_sig = ast_sig(&candidate_ast, candidate_root);
+            if r.saved.unwrap_or(0) > 0 || new_sig != layout_sig {
+                layout_sig = new_sig;
+                layout_res = None;
+                layout_closed = None;
+            }
             if r.saved.unwrap_or(0) > 0 {
                 candidate_passes.push(PassRecord {
                     name: "closed namespace devirtualization".into(),
@@ -1769,12 +2024,26 @@ fn evaluate_candidate_with_verifier(
             }
         }
         if aggressive && toggles.enabled("repeated-draw-sequence-outlining") {
-            let r = passes::draw_sequences::outline_draw_sequences(
+            let cur_sig = ast_sig(&candidate_ast, candidate_root);
+            if cur_sig != layout_sig {
+                layout_sig = cur_sig;
+                layout_res = None;
+                layout_closed = None;
+            }
+            let r = passes::draw_sequences::outline_draw_sequences_with_cache(
                 &mut candidate_ast,
                 candidate_root,
                 toggles.enabled("scope-renaming"),
+                layout_res.as_ref(),
+                &mut layout_closed,
             );
             candidate_root = r.root;
+            let new_sig = ast_sig(&candidate_ast, candidate_root);
+            if r.saved.unwrap_or(0) > 0 || new_sig != layout_sig {
+                layout_sig = new_sig;
+                layout_res = None;
+                layout_closed = None;
+            }
             if r.saved.unwrap_or(0) > 0 {
                 candidate_passes.push(PassRecord {
                     name: "repeated draw sequence outlining".into(),
@@ -1806,58 +2075,72 @@ fn evaluate_candidate_with_verifier(
                 || layout == "joint-api-local-mr-smc-partial"
                 || layout == "joint-api-local-licm-mr-smc-partial");
 
-        let apply_final_pooling =
-            |ast: &mut Ast, mut root: NodeId, passes: &mut Vec<PassRecord>| -> NodeId {
-                if aggressive && toggles.enabled("exact-numeric-literal-pooling") {
-                    let r = passes::literal_pool::pool_numeric_literals(
-                        ast,
-                        root,
-                        toggles.enabled("scope-renaming"),
-                    );
-                    root = r.root;
-                    if r.saved.unwrap_or(0) > 0 {
-                        passes.push(PassRecord {
-                            name: "exact numeric literal pooling".into(),
-                            saved: r.saved.map(|saved| saved as i64),
-                            detail: r.details.map(|parts| parts.join(";")),
-                            elapsed_ms: None,
-                        });
-                    }
+        let apply_final_pooling = |ast: &mut Ast,
+                                   mut root: NodeId,
+                                   passes: &mut Vec<PassRecord>,
+                                   base_unchanged: bool|
+         -> NodeId {
+            let mut pooling_changed = false;
+            if aggressive && toggles.enabled("exact-numeric-literal-pooling") {
+                let r = passes::literal_pool::pool_numeric_literals(
+                    ast,
+                    root,
+                    toggles.enabled("scope-renaming"),
+                );
+                root = r.root;
+                if r.saved.unwrap_or(0) > 0 {
+                    pooling_changed = true;
+                    passes.push(PassRecord {
+                        name: "exact numeric literal pooling".into(),
+                        saved: r.saved.map(|saved| saved as i64),
+                        detail: r.details.map(|parts| parts.join(";")),
+                        elapsed_ms: None,
+                    });
                 }
-                if aggressive && toggles.enabled("exact-string-literal-pooling") {
-                    let r = passes::string_pool::pool_string_literals(
-                        ast,
-                        root,
-                        toggles.enabled("scope-renaming"),
-                    );
-                    root = r.root;
-                    if r.saved.unwrap_or(0) > 0 {
-                        passes.push(PassRecord {
-                            name: "exact string literal pooling".into(),
-                            saved: r.saved.map(|saved| saved as i64),
-                            detail: r.details.map(|parts| parts.join(";")),
-                            elapsed_ms: None,
-                        });
-                    }
+            }
+            if aggressive && toggles.enabled("exact-string-literal-pooling") {
+                let r = passes::string_pool::pool_string_literals(
+                    ast,
+                    root,
+                    toggles.enabled("scope-renaming"),
+                );
+                root = r.root;
+                if r.saved.unwrap_or(0) > 0 {
+                    pooling_changed = true;
+                    passes.push(PassRecord {
+                        name: "exact string literal pooling".into(),
+                        saved: r.saved.map(|saved| saved as i64),
+                        detail: r.details.map(|parts| parts.join(";")),
+                        elapsed_ms: None,
+                    });
                 }
-                if aggressive && toggles.enabled("adjacent-local-declaration-packing") {
-                    let r = passes::adjacent_locals::pack_adjacent_locals(
-                        ast,
-                        root,
-                        toggles.enabled("scope-renaming"),
-                    );
-                    root = r.root;
-                    if r.saved.unwrap_or(0) > 0 {
-                        passes.push(PassRecord {
-                            name: "adjacent local declaration packing".into(),
-                            saved: r.saved.map(|n| n as i64),
-                            detail: r.details.map(|d| d.join(";")),
-                            elapsed_ms: None,
-                        });
-                    }
+            }
+            if aggressive && toggles.enabled("adjacent-local-declaration-packing") {
+                let (cached_res, cached_closed) =
+                    if base_unchanged && !pooling_changed && ast_sig(ast, root) == layout_sig {
+                        (layout_res.as_ref(), layout_closed)
+                    } else {
+                        (None, None)
+                    };
+                let r = passes::adjacent_locals::pack_adjacent_locals_with_cache(
+                    ast,
+                    root,
+                    toggles.enabled("scope-renaming"),
+                    cached_res,
+                    cached_closed,
+                );
+                root = r.root;
+                if r.saved.unwrap_or(0) > 0 {
+                    passes.push(PassRecord {
+                        name: "adjacent local declaration packing".into(),
+                        saved: r.saved.map(|n| n as i64),
+                        detail: r.details.map(|d| d.join(";")),
+                        elapsed_ms: None,
+                    });
                 }
-                root
-            };
+            }
+            root
+        };
 
         let (candidate_ast, candidate_root, candidate_passes, printed_compact, final_size) =
             if candidate_ast.nodes.tracks_origins()
@@ -1870,11 +2153,13 @@ fn evaluate_candidate_with_verifier(
                 // the single winning variant on the provenance-tracked arena.
                 let untracked_base =
                     storm_lua_syntax::ast_utils::clone_without_origins(&candidate_ast);
-                let (tagged_variants, replay_cache) = passes::draw_records::record_variants_tagged(
-                    &untracked_base,
-                    candidate_root,
-                    toggles.enabled("scope-renaming"),
-                );
+                let (tagged_variants, replay_cache) =
+                    passes::draw_records::record_variants_tagged_with_closed_gate(
+                        &untracked_base,
+                        candidate_root,
+                        toggles.enabled("scope-renaming"),
+                        layout_closed,
+                    );
                 let mut best_choice = None;
                 let mut final_size = usize::MAX;
                 for (kind, mut trial_ast, r) in tagged_variants {
@@ -1948,7 +2233,15 @@ fn evaluate_candidate_with_verifier(
                         }
                     }
                     let mut dummy_passes = Vec::new();
-                    trial_root = apply_final_pooling(&mut trial_ast, trial_root, &mut dummy_passes);
+                    let trial_unchanged = r.saved.unwrap_or(0) == 0
+                        && globalize_saved.is_none()
+                        && inline_saved.is_none();
+                    trial_root = apply_final_pooling(
+                        &mut trial_ast,
+                        trial_root,
+                        &mut dummy_passes,
+                        trial_unchanged,
+                    );
                     let compact = Printer::new(&trial_ast, false).output(trial_root);
                     let size = target_char_size(&compact);
                     if size < final_size {
@@ -2018,8 +2311,15 @@ fn evaluate_candidate_with_verifier(
                         elapsed_ms: None,
                     });
                 }
-                candidate_root =
-                    apply_final_pooling(&mut candidate_ast, candidate_root, &mut candidate_passes);
+                let replay_unchanged = r.saved.unwrap_or(0) == 0
+                    && globalize_saved.is_none()
+                    && inline_saved.is_none();
+                candidate_root = apply_final_pooling(
+                    &mut candidate_ast,
+                    candidate_root,
+                    &mut candidate_passes,
+                    replay_unchanged,
+                );
                 debug_assert_eq!(
                     Printer::new(&candidate_ast, false).output(candidate_root),
                     compact
@@ -2034,10 +2334,11 @@ fn evaluate_candidate_with_verifier(
             } else {
                 let drawing_variants =
                     if aggressive && toggles.enabled("ordered-draw-record-packing") {
-                        passes::draw_records::record_variants(
+                        passes::draw_records::record_variants_with_closed_gate(
                             &candidate_ast,
                             candidate_root,
                             toggles.enabled("scope-renaming"),
+                            layout_closed,
                         )
                     } else {
                         vec![(
@@ -2066,6 +2367,7 @@ fn evaluate_candidate_with_verifier(
                     // those new bindings the same two existing cleanup opportunities, but
                     // retain the unpolished candidate unless its FINAL renamed text wins.
                     // No recursive compile/search and no additional optimization toggle.
+                    let passes_before_polish = candidate_passes.len();
                     let drawing_changed = candidate_passes.iter().any(|p| {
                         p.name == "ordered draw record packing"
                             || p.name == "repeated draw sequence outlining"
@@ -2180,10 +2482,13 @@ fn evaluate_candidate_with_verifier(
                             }
                         }
                     }
+                    let variant_unchanged =
+                        r.saved.unwrap_or(0) == 0 && candidate_passes.len() == passes_before_polish;
                     candidate_root = apply_final_pooling(
                         &mut candidate_ast,
                         candidate_root,
                         &mut candidate_passes,
+                        variant_unchanged,
                     );
                     let compact = Printer::new(&candidate_ast, false).output(candidate_root);
                     let size = target_char_size(&compact);
@@ -2565,6 +2870,27 @@ fn try_satisficing_from_parsed(
     parsed_root: NodeId,
     prelude: Option<SearchPrelude>,
 ) -> Result<SatisficingAttempt, String> {
+    let (attempt, _) = try_satisficing_from_parsed_internal(
+        source,
+        options,
+        max_checkpoints,
+        parsed_ast,
+        parsed_root,
+        prelude,
+        false,
+    )?;
+    Ok(attempt)
+}
+
+fn try_satisficing_from_parsed_internal(
+    source: &str,
+    options: &CompileOptions,
+    max_checkpoints: Option<usize>,
+    parsed_ast: Ast,
+    parsed_root: NodeId,
+    prelude: Option<SearchPrelude>,
+    defer_origins: bool,
+) -> Result<(SatisficingAttempt, Option<TrackedCoreState>), String> {
     let target_size = options
         .target_size
         .ok_or("try_satisficing requires target_size")?;
@@ -2578,15 +2904,18 @@ fn try_satisficing_from_parsed(
             .map(evaluate_candidate)
             .collect::<Result<Vec<_>, _>>()?;
         let result = select_best_compact(context, batches)?;
-        return Ok(SatisficingAttempt {
-            status: if result.stats.target_met {
-                SatisficingStatus::Satisfied
-            } else {
-                SatisficingStatus::Stopped
+        return Ok((
+            SatisficingAttempt {
+                status: if result.stats.target_met {
+                    SatisficingStatus::Satisfied
+                } else {
+                    SatisficingStatus::Stopped
+                },
+                result,
+                fallback: None,
             },
-            result,
-            fallback: None,
-        });
+            None,
+        ));
     }
     let (base_ast, base_root, property_reads_hardcoded) =
         passes::property_reads::transform_property_reads(
@@ -2634,11 +2963,14 @@ fn try_satisficing_from_parsed(
                     checkpoints,
                     $stage,
                 )?;
-                return Ok(SatisficingAttempt {
-                    status: SatisficingStatus::Stopped,
-                    result,
-                    fallback: None,
-                });
+                return Ok((
+                    SatisficingAttempt {
+                        status: SatisficingStatus::Stopped,
+                        result,
+                        fallback: None,
+                    },
+                    None,
+                ));
             }
         }};
     }
@@ -2703,8 +3035,14 @@ fn try_satisficing_from_parsed(
     // Prepare the canonical core and deduplicated structural jobs exactly once.
     // Do not optimize separate cheap/balanced arenas and then restart from base:
     // unmet large drawing inputs otherwise pay for the expensive chains again.
-    let (mut context, jobs) =
-        prepare_search_from_base(options, base_ast, base_root, property_reads_hardcoded, true)?;
+    let (mut context, jobs, tracked_core) = prepare_search_from_base_internal(
+        options,
+        base_ast,
+        base_root,
+        property_reads_hardcoded,
+        true,
+        defer_origins && max_checkpoints.is_none(),
+    )?;
     structural_total = context.structural_variants;
     let mut ranked = jobs
         .into_iter()
@@ -2715,19 +3053,15 @@ fn try_satisficing_from_parsed(
                 options.zero_cost_newlines,
                 job.order_base,
             )?;
-            Ok((direct, job))
+            Ok((direct.size, direct.order, direct, job))
         })
         .collect::<Result<Vec<_>, String>>()?;
     // Rank direct candidates by their actual size, retaining canonical order on
     // ties. The job itself keeps its canonical order for full-search selection.
-    ranked.sort_by(|(left, _), (right, _)| {
-        left.size
-            .cmp(&right.size)
-            .then(left.order.cmp(&right.order))
-    });
+    ranked.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
     let mut ranked = ranked.into_iter();
     for _ in 0..SATISFICING_MAX_CANDIDATE_JOBS {
-        let Some((direct, job)) = ranked.next() else {
+        let Some((_, _, direct, job)) = ranked.next() else {
             break;
         };
         structural_names.push(job.variant.name.clone());
@@ -2749,23 +3083,29 @@ fn try_satisficing_from_parsed(
         }
         checkpoint!("candidate");
     }
-    let remaining_jobs = ranked.map(|(_, job)| job).collect::<Vec<_>>();
+    let remaining_jobs = ranked.map(|(_, _, _, job)| job).collect::<Vec<_>>();
     if remaining_jobs.is_empty() {
         context.lexical_target = Some(target_size);
-        let result = finalize_satisficing_fallback(
+        let mut result = finalize_satisficing_fallback(
             select_best_compact(context, Vec::new())?,
             target_size,
             checkpoints,
         );
-        return Ok(SatisficingAttempt {
-            status: if result.stats.target_met {
-                SatisficingStatus::Satisfied
-            } else {
-                SatisficingStatus::Stopped
+        if let Some(tracked) = tracked_core {
+            attach_deferred_origins(&mut result, tracked, source, options)?;
+        }
+        return Ok((
+            SatisficingAttempt {
+                status: if result.stats.target_met {
+                    SatisficingStatus::Satisfied
+                } else {
+                    SatisficingStatus::Stopped
+                },
+                result,
+                fallback: None,
             },
-            result,
-            fallback: None,
-        });
+            None,
+        ));
     }
     let result = build_satisficing_result(
         property_reads_hardcoded,
@@ -2781,11 +3121,14 @@ fn try_satisficing_from_parsed(
         checkpoints,
         "canonical-prefix-complete",
     )?;
-    Ok(SatisficingAttempt {
-        status: SatisficingStatus::NeedsFullSearch,
-        result,
-        fallback: Some((context, remaining_jobs)),
-    })
+    Ok((
+        SatisficingAttempt {
+            status: SatisficingStatus::NeedsFullSearch,
+            result,
+            fallback: Some((context, remaining_jobs)),
+        },
+        tracked_core,
+    ))
 }
 
 pub fn take_satisficing_fallback(
@@ -2841,13 +3184,55 @@ pub fn decode_search_context(bytes: &[u8]) -> Result<SearchContext, String> {
         .map_err(|error| format!("failed to decode search context: {error}"))
 }
 
+fn prepare_search_from_parsed_deferred(
+    source: &str,
+    options: &CompileOptions,
+    deduplicate: bool,
+    parsed_ast: Ast,
+    parsed_root: NodeId,
+    prelude: Option<SearchPrelude>,
+) -> Result<(SearchContext, Vec<CandidateJob>, Option<TrackedCoreState>), String> {
+    let prelude = search_prelude(source, &parsed_ast, parsed_root, options, prelude)?;
+    if prelude.lexical {
+        let (context, jobs) = prepare_lexical(source, parsed_ast, parsed_root, options)?;
+        return Ok((context, jobs, None));
+    }
+    let (base_ast, base_root, property_reads_hardcoded) =
+        passes::property_reads::transform_property_reads(
+            &parsed_ast,
+            parsed_root,
+            options.property.as_ref(),
+        );
+    prepare_search_from_base_internal(
+        options,
+        base_ast,
+        base_root,
+        property_reads_hardcoded,
+        deduplicate,
+        true,
+    )
+}
+
 fn compile_code_obj1(source: &str, options: &CompileOptions) -> Result<CompileCodeResult, String> {
-    let (context, jobs) = prepare_search(source, options)?;
+    options.validate_pass_toggles()?;
+    let (parsed_ast, parsed_root, prelude) = parse_for_search(source, options)?;
+    let (context, jobs, tracked_core) = prepare_search_from_parsed_deferred(
+        source,
+        options,
+        true,
+        parsed_ast,
+        parsed_root,
+        prelude,
+    )?;
     let batches = jobs
         .into_iter()
         .map(evaluate_candidate)
         .collect::<Result<Vec<_>, _>>()?;
-    select_best_compact(context, batches)
+    let mut result = select_best_compact(context, batches)?;
+    if let Some(tracked) = tracked_core {
+        attach_deferred_origins(&mut result, tracked, source, options)?;
+    }
+    Ok(result)
 }
 
 /// Compile without an external semantic verifier. `target_size` activates
@@ -2862,15 +3247,30 @@ pub fn compile_code_compact(
     let Some(target_size) = options.target_size else {
         return compile_code_obj1(source, options);
     };
-    finish_target_attempt(try_satisficing_compact(source, options, None)?, target_size)
+    options.validate_pass_toggles()?;
+    let (parsed_ast, parsed_root, prelude) = parse_for_search(source, options)?;
+    let (attempt, tracked_core) = try_satisficing_from_parsed_internal(
+        source,
+        options,
+        None,
+        parsed_ast,
+        parsed_root,
+        prelude,
+        true,
+    )?;
+    finish_target_attempt(attempt, tracked_core, target_size, source, options)
 }
 
 pub fn compile_code(source: &str, options: &CompileOptions) -> Result<CompileCodeResult, String> {
     compile_code_compact(source, options).map(CompileCodeResult::materialize_lexical_origins)
 }
+
 fn finish_target_attempt(
     mut attempt: SatisficingAttempt,
+    tracked_core: Option<TrackedCoreState>,
     target_size: usize,
+    source: &str,
+    options: &CompileOptions,
 ) -> Result<CompileCodeResult, String> {
     match attempt.status {
         SatisficingStatus::Satisfied | SatisficingStatus::Stopped => Ok(attempt.result),
@@ -2884,11 +3284,11 @@ fn finish_target_attempt(
                 .map(evaluate_candidate)
                 .collect::<Result<Vec<_>, _>>()?;
             let result = select_best_compact(context, batches)?;
-            Ok(finalize_satisficing_fallback(
-                result,
-                target_size,
-                prior_checkpoints,
-            ))
+            let mut result = finalize_satisficing_fallback(result, target_size, prior_checkpoints);
+            if let Some(tracked) = tracked_core {
+                attach_deferred_origins(&mut result, tracked, source, options)?;
+            }
+            Ok(result)
         }
     }
 }
@@ -2924,18 +3324,28 @@ pub fn compile_code_with_fallible_inspection_compact(
     // indexes or lexer tokens throughout every candidate search after seeding.
     drop(positions);
     if let Some(target) = options.target_size {
-        finish_target_attempt(
-            try_satisficing_from_parsed(source, options, None, ast, root, Some(prelude))?,
-            target,
-        )
+        let (attempt, tracked_core) = try_satisficing_from_parsed_internal(
+            source,
+            options,
+            None,
+            ast,
+            root,
+            Some(prelude),
+            true,
+        )?;
+        finish_target_attempt(attempt, tracked_core, target, source, options)
     } else {
-        let (context, jobs) =
-            prepare_search_from_parsed(source, options, true, ast, root, Some(prelude))?;
+        let (context, jobs, tracked_core) =
+            prepare_search_from_parsed_deferred(source, options, true, ast, root, Some(prelude))?;
         let batches = jobs
             .into_iter()
             .map(evaluate_candidate)
             .collect::<Result<Vec<_>, _>>()?;
-        select_best_compact(context, batches)
+        let mut result = select_best_compact(context, batches)?;
+        if let Some(tracked) = tracked_core {
+            attach_deferred_origins(&mut result, tracked, source, options)?;
+        }
+        Ok(result)
     }
 }
 
@@ -2969,7 +3379,16 @@ pub fn compile_code_with_verifier(
 ) -> Result<CompileCodeResult, String> {
     // FnMut verifiers may keep state: preserve every historical invocation,
     // including identical candidates. Only the no-verifier path deduplicates.
-    let (context, jobs) = prepare_search_with_dedup(source, options, verify_candidate.is_none())?;
+    options.validate_pass_toggles()?;
+    let (parsed_ast, parsed_root, prelude) = parse_for_search(source, options)?;
+    let (context, jobs, tracked_core) = prepare_search_from_parsed_deferred(
+        source,
+        options,
+        verify_candidate.is_none(),
+        parsed_ast,
+        parsed_root,
+        prelude,
+    )?;
     let mut batches = Vec::with_capacity(jobs.len());
     for job in jobs {
         batches.push(evaluate_candidate_with_verifier(
@@ -2977,7 +3396,10 @@ pub fn compile_code_with_verifier(
             &mut verify_candidate,
         )?);
     }
-    let result = select_best_compact(context, batches)?;
+    let mut result = select_best_compact(context, batches)?;
+    if let Some(tracked) = tracked_core {
+        attach_deferred_origins(&mut result, tracked, source, options)?;
+    }
     let result = if let Some(target_size) = options.target_size {
         finalize_satisficing_fallback(result, target_size, 0)
     } else {
@@ -3971,5 +4393,60 @@ mod load_legality_gate_tests {
             compile_code(UNUSED_BARRIER, &options).is_ok(),
             "target path must accept dialect-legal sources"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod deferred_origin_parity_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_origins_match_full_tracked_search_for_smallest_and_target() {
+        let source = "\
+function onTick()
+    local a = input.getNumber(1) + input.getNumber(2)
+    local b = input.getNumber(1) * 2 + input.getNumber(2) * 3
+    for i = 1, 4 do
+        output.setNumber(i, math.floor(a + b + i))
+    end
+    output.setBool(1, a > 0)
+    output.setBool(2, b > 0)
+end";
+
+        for target_size in [None, Some(4096)] {
+            let options = CompileOptions {
+                mode: CompileMode::Smallest,
+                target_size,
+                origin_source: Some("deferred_parity.lua".into()),
+                ..CompileOptions::default()
+            };
+
+            let deferred = compile_code(source, &options).unwrap();
+            let (ctx, jobs) = prepare_search(source, &options).unwrap();
+            let batches = jobs
+                .into_iter()
+                .map(evaluate_candidate)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let mut reference = select_best(ctx, batches).unwrap();
+            if let Some(t) = target_size {
+                reference = finalize_satisficing_fallback(reference, t, deferred.stats.checkpoints);
+            }
+
+            assert_eq!(deferred.code, reference.code);
+            assert_eq!(deferred.origins, reference.origins);
+            assert_eq!(deferred.api_aliases, reference.api_aliases);
+            assert_eq!(
+                deferred.stats.winner_structural,
+                reference.stats.winner_structural
+            );
+            assert_eq!(deferred.stats.winner_layout, reference.stats.winner_layout);
+            assert_eq!(
+                deferred.stats.candidate_sizes,
+                reference.stats.candidate_sizes
+            );
+            assert_eq!(deferred.stats.target_met, reference.stats.target_met);
+        }
     }
 }

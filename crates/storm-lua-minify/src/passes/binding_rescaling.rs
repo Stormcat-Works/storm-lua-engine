@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use crate::scope_rename::measure_renamed_size;
 use storm_lua_analysis::effects::EffectAnalyzer;
@@ -32,12 +33,6 @@ struct Candidate {
     divisor: f64,
     divisor_expression: NodeId,
     estimate: usize,
-}
-
-fn clone_ast(source: &Ast) -> Ast {
-    let mut ast = storm_lua_syntax::ast_utils::inherit_ast(source);
-    ast.nodes = source.nodes.clone();
-    ast
 }
 
 fn measured(ast: &Ast, root: NodeId, measure_renamed: bool) -> usize {
@@ -369,6 +364,237 @@ fn apply_candidate(
     (target, root)
 }
 
+fn rescale_round(
+    source: &Ast,
+    current_root: NodeId,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    measure_renamed: bool,
+    considered: &mut usize,
+) -> Option<(Ast, NodeId)> {
+    // ⚡ Bolt: Cache a flat vector of AST nodes directly with a single traversal (`walk`)
+    // to avoid repeatedly running a full recursive tree traversal during write counting,
+    // initializer discovery, and per-initializer divisor scans, significantly reducing
+    // recursive calls and AST walk overhead.
+    let mut ast_nodes = Vec::new();
+    storm_lua_syntax::ast_utils::walk(source, current_root, &mut |node| {
+        ast_nodes.push(node);
+    });
+
+    let mut writes = vec![0u32; res.bindings.len()];
+    for &node in &ast_nodes {
+        if matches!(source.node(node), Node::Name(_))
+            && res.node_write.get(node as usize).copied().unwrap_or(false)
+        {
+            if let Some(bid) = res.node_bid.get(node as usize).copied().flatten() {
+                writes[bid as usize] += 1;
+            }
+        }
+    }
+    let mut initializers = Vec::new();
+    for &node in &ast_nodes {
+        let Node::Assign(targets, expressions) = source.node(node) else {
+            continue;
+        };
+        for index in 0..targets.len() {
+            let Some(target) = targets.get(index) else {
+                continue;
+            };
+            let Some(expression) = expressions.get(index) else {
+                continue;
+            };
+            if !matches!(source.node(*target), Node::Name(_)) {
+                continue;
+            }
+            let Node::Num(raw) = source.node(*expression) else {
+                continue;
+            };
+            let Some(bid) = res.node_bid.get(*target as usize).copied().flatten() else {
+                continue;
+            };
+            if let Some(iv) = storm_lua_syntax::numeric::integer_literal_value(raw) {
+                if iv.unsigned_abs() > (1u64 << 53) || (iv as f64) as i64 != iv {
+                    continue;
+                }
+            }
+            let value = num_val(raw);
+            let binding = res.binding(bid);
+            if binding.fixed
+                || !value.is_finite()
+                || value == 0.0
+                || writes.get(bid as usize).copied().unwrap_or(0) != 1
+                || !assign_dominates_all_reads(source, res, current_root, node, bid)
+            {
+                continue;
+            }
+            initializers.push(Initializer {
+                statement: node,
+                expression_index: index,
+                bid,
+                name: source.strings.get(binding.name).to_string(),
+                value,
+            });
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for initializer in initializers {
+        if exact_use(source, res, analyzer, current_root, initializer.bid, false) {
+            continue;
+        }
+        let mut divisors = HashMap::<u64, (f64, usize, NodeId)>::new();
+        for &node in &ast_nodes {
+            let Node::Bin(op, left, right) = source.node(node) else {
+                continue;
+            };
+            if op != "/"
+                || count_bid(source, res, *left, initializer.bid) != 1
+                || !((matches!(source.node(*left), Node::Name(_))
+                    && res.node_bid.get(*left as usize).copied().flatten()
+                        == Some(initializer.bid))
+                    || direct_product_factor(source, res, *left, initializer.bid))
+            {
+                continue;
+            }
+            let Node::Num(raw) = source.node(*right) else {
+                continue;
+            };
+            if let Some(dv) = storm_lua_syntax::numeric::integer_literal_value(raw) {
+                if dv.unsigned_abs() > (1u64 << 53) || (dv as f64) as i64 != dv {
+                    continue;
+                }
+            }
+            let divisor = num_val(raw);
+            if !divisor.is_finite() || divisor.fract() != 0.0 || divisor.abs() < 2.0 {
+                continue;
+            }
+            let scaled = initializer.value / divisor;
+            if !scaled.is_finite()
+                || (scaled * divisor) != initializer.value
+                || (num_val(&short_num(scaled)) * divisor) != initializer.value
+            {
+                continue;
+            }
+            if scaled.fract() != 0.0
+                && uses_floor_or_mod_on_bid(source, res, current_root, initializer.bid)
+            {
+                continue;
+            }
+            let entry = divisors
+                .entry(divisor.to_bits())
+                .or_insert((divisor, 0usize, *right));
+            entry.1 += 1;
+        }
+        for (_, (divisor, removable, divisor_expression)) in divisors {
+            candidates.push(Candidate {
+                initializer: initializer.clone(),
+                divisor,
+                divisor_expression,
+                estimate: removable * (short_num(divisor).len() + 1),
+            });
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.estimate));
+    let baseline = if measure_renamed {
+        crate::scope_rename::measure_renamed_size_with_resolution(source, res, current_root)
+    } else {
+        measure_size(source, current_root)
+    };
+    let tracking = source.nodes.tracks_origins();
+    let trial_source = tracking.then(|| storm_lua_syntax::ast_utils::clone_without_origins(source));
+    let eval_source = trial_source.as_ref().unwrap_or(source);
+    let mut best_untracked: Option<(Ast, NodeId, usize)> = None;
+    let mut best_tracked: Option<(Candidate, usize)> = None;
+    for candidate in candidates.into_iter().take(32) {
+        *considered += 1;
+        let (transformed, transformed_root) =
+            apply_candidate(eval_source, current_root, res, &candidate);
+        let size = measured(&transformed, transformed_root, measure_renamed);
+        if tracking {
+            if size < baseline && best_tracked.as_ref().is_none_or(|entry| size < entry.1) {
+                best_tracked = Some((candidate, size));
+            }
+        } else if size < baseline && best_untracked.as_ref().is_none_or(|entry| size < entry.2) {
+            best_untracked = Some((transformed, transformed_root, size));
+        }
+    }
+
+    if tracking {
+        best_tracked.map(|(winner, _)| apply_candidate(source, current_root, res, &winner))
+    } else {
+        best_untracked.map(|(transformed, transformed_root, _)| (transformed, transformed_root))
+    }
+}
+
+pub(crate) fn rescale_bindings_with_options_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+    measure_renamed: bool,
+    max_rounds: usize,
+) -> CachedPassOutcome {
+    if !aggressive || max_rounds == 0 || chunk_observes_number_subtype(cache.ast(), cache.root()) {
+        return CachedPassOutcome::unchanged();
+    }
+    let source = cache.ast();
+    let root = cache.root();
+    let mut considered = 0usize;
+    let Some((mut current_ast, mut current_root)) = rescale_round(
+        source,
+        root,
+        cache.resolution(),
+        cache.effects(),
+        measure_renamed,
+        &mut considered,
+    ) else {
+        let details = if considered == 0 {
+            None
+        } else {
+            Some(vec![
+                "rescaled=0".to_string(),
+                format!("considered={considered}"),
+            ])
+        };
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details,
+        };
+    };
+    let original = measured(source, root, measure_renamed);
+    let mut rescaled = 1usize;
+    for _ in 1..max_rounds {
+        let res = resolve(&current_ast, current_root);
+        let analyzer = EffectAnalyzer::new(&current_ast, &res, current_root, true);
+        let Some((next_ast, next_root)) = rescale_round(
+            &current_ast,
+            current_root,
+            &res,
+            &analyzer,
+            measure_renamed,
+            &mut considered,
+        ) else {
+            break;
+        };
+        current_ast = next_ast;
+        current_root = next_root;
+        rescaled += 1;
+    }
+    let after = measured(&current_ast, current_root, measure_renamed);
+    CachedPassOutcome::Replaced {
+        ast: current_ast,
+        result: PassResult {
+            root: current_root,
+            saved: Some(original.saturating_sub(after) as u64),
+            details: Some(vec![
+                format!("rescaled={rescaled}"),
+                format!("considered={considered}"),
+            ]),
+        },
+    }
+}
+
 pub fn rescale_bindings_with_options(
     ast: &mut Ast,
     root: NodeId,
@@ -376,173 +602,44 @@ pub fn rescale_bindings_with_options(
     measure_renamed: bool,
     max_rounds: usize,
 ) -> PassResult {
-    if !aggressive || chunk_observes_number_subtype(ast, root) {
+    if !aggressive || max_rounds == 0 || chunk_observes_number_subtype(ast, root) {
         return PassResult {
             root,
             saved: Some(0),
             details: None,
         };
     }
-    let original = measured(ast, root, measure_renamed);
     let mut current_root = root;
     let mut rescaled = 0usize;
     let mut considered = 0usize;
+    let mut original: Option<usize> = None;
     for _ in 0..max_rounds {
-        let source = clone_ast(ast);
-        let res = resolve(&source, current_root);
-        let analyzer = EffectAnalyzer::new(&source, &res, current_root, true);
-
-        // ⚡ Bolt: Cache a flat vector of AST nodes directly with a single traversal (`walk`)
-        // to avoid repeatedly running a full recursive tree traversal during write counting,
-        // initializer discovery, and per-initializer divisor scans, significantly reducing
-        // recursive calls and AST walk overhead.
-        let mut ast_nodes = Vec::new();
-        storm_lua_syntax::ast_utils::walk(&source, current_root, &mut |node| {
-            ast_nodes.push(node);
-        });
-
-        let mut writes = vec![0u32; res.bindings.len()];
-        for &node in &ast_nodes {
-            if matches!(source.node(node), Node::Name(_))
-                && res.node_write.get(node as usize).copied().unwrap_or(false)
-            {
-                if let Some(bid) = res.node_bid.get(node as usize).copied().flatten() {
-                    writes[bid as usize] += 1;
-                }
-            }
-        }
-        let mut initializers = Vec::new();
-        for &node in &ast_nodes {
-            let Node::Assign(targets, expressions) = source.node(node) else {
-                continue;
-            };
-            for index in 0..targets.len() {
-                let Some(target) = targets.get(index) else {
-                    continue;
-                };
-                let Some(expression) = expressions.get(index) else {
-                    continue;
-                };
-                if !matches!(source.node(*target), Node::Name(_)) {
-                    continue;
-                }
-                let Node::Num(raw) = source.node(*expression) else {
-                    continue;
-                };
-                let Some(bid) = res.node_bid.get(*target as usize).copied().flatten() else {
-                    continue;
-                };
-                if let Some(iv) = storm_lua_syntax::numeric::integer_literal_value(raw) {
-                    if iv.unsigned_abs() > (1u64 << 53) || (iv as f64) as i64 != iv {
-                        continue;
-                    }
-                }
-                let value = num_val(raw);
-                let binding = res.binding(bid);
-                if binding.fixed
-                    || !value.is_finite()
-                    || value == 0.0
-                    || writes.get(bid as usize).copied().unwrap_or(0) != 1
-                    || !assign_dominates_all_reads(&source, &res, current_root, node, bid)
-                {
-                    continue;
-                }
-                initializers.push(Initializer {
-                    statement: node,
-                    expression_index: index,
-                    bid,
-                    name: source.strings.get(binding.name).to_string(),
-                    value,
-                });
-            }
-        }
-
-        let mut candidates = Vec::new();
-        for initializer in initializers {
-            if exact_use(
-                &source,
-                &res,
-                &analyzer,
-                current_root,
-                initializer.bid,
-                false,
-            ) {
-                continue;
-            }
-            let mut divisors = HashMap::<u64, (f64, usize, NodeId)>::new();
-            for &node in &ast_nodes {
-                let Node::Bin(op, left, right) = source.node(node) else {
-                    continue;
-                };
-                if op != "/"
-                    || count_bid(&source, &res, *left, initializer.bid) != 1
-                    || !((matches!(source.node(*left), Node::Name(_))
-                        && res.node_bid.get(*left as usize).copied().flatten()
-                            == Some(initializer.bid))
-                        || direct_product_factor(&source, &res, *left, initializer.bid))
-                {
-                    continue;
-                }
-                let Node::Num(raw) = source.node(*right) else {
-                    continue;
-                };
-                if let Some(dv) = storm_lua_syntax::numeric::integer_literal_value(raw) {
-                    if dv.unsigned_abs() > (1u64 << 53) || (dv as f64) as i64 != dv {
-                        continue;
-                    }
-                }
-                let divisor = num_val(raw);
-                if !divisor.is_finite() || divisor.fract() != 0.0 || divisor.abs() < 2.0 {
-                    continue;
-                }
-                let scaled = initializer.value / divisor;
-                if !scaled.is_finite()
-                    || (scaled * divisor) != initializer.value
-                    || (num_val(&short_num(scaled)) * divisor) != initializer.value
-                {
-                    continue;
-                }
-                if scaled.fract() != 0.0
-                    && uses_floor_or_mod_on_bid(&source, &res, current_root, initializer.bid)
-                {
-                    continue;
-                }
-                let entry = divisors
-                    .entry(divisor.to_bits())
-                    .or_insert((divisor, 0usize, *right));
-                entry.1 += 1;
-            }
-            for (_, (divisor, removable, divisor_expression)) in divisors {
-                candidates.push(Candidate {
-                    initializer: initializer.clone(),
-                    divisor,
-                    divisor_expression,
-                    estimate: removable * (short_num(divisor).len() + 1),
-                });
-            }
-        }
-        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.estimate));
-        let baseline = measured(&source, current_root, measure_renamed);
-        let mut best: Option<(Ast, NodeId, usize)> = None;
-        for candidate in candidates.into_iter().take(32) {
-            considered += 1;
-            let (transformed, transformed_root) =
-                apply_candidate(&source, current_root, &res, &candidate);
-            let size = measured(&transformed, transformed_root, measure_renamed);
-            if size < baseline && best.as_ref().is_none_or(|entry| size < entry.2) {
-                best = Some((transformed, transformed_root, size));
-            }
-        }
-        let Some((transformed, transformed_root, _)) = best else {
+        let res = resolve(ast, current_root);
+        let analyzer = EffectAnalyzer::new(ast, &res, current_root, true);
+        let Some((transformed, transformed_root)) = rescale_round(
+            ast,
+            current_root,
+            &res,
+            &analyzer,
+            measure_renamed,
+            &mut considered,
+        ) else {
             break;
         };
+        if original.is_none() {
+            original = Some(measured(ast, root, measure_renamed));
+        }
         *ast = transformed;
         current_root = transformed_root;
         rescaled += 1;
     }
+    let saved = match original {
+        Some(orig) => orig.saturating_sub(measured(ast, current_root, measure_renamed)) as u64,
+        None => 0,
+    };
     PassResult {
         root: current_root,
-        saved: Some(original.saturating_sub(measured(ast, current_root, measure_renamed)) as u64),
+        saved: Some(saved),
         details: if rescaled == 0 && considered == 0 {
             None
         } else {
@@ -553,7 +650,6 @@ pub fn rescale_bindings_with_options(
         },
     }
 }
-
 pub fn rescale_bindings(ast: &mut Ast, root: NodeId) -> PassResult {
     rescale_bindings_with_options(ast, root, true, true, 4)
 }

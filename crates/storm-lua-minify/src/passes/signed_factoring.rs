@@ -6,11 +6,11 @@
 //! reused as carriers only when every read in the range belongs to the matched
 //! expression and the old value is not observed after the range.
 
+use crate::fxhash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
 
 use crate::pass::PassResult;
-use crate::scope_rename::{measure_renamed_size, measure_renamed_size_unmemoized};
+use crate::scope_rename::{measure_renamed_size_unmemoized, measure_renamed_size_with_resolution};
 use storm_lua_analysis::effects::{empty_effects, EffectAnalyzer, Effects};
 use storm_lua_analysis::resolver::{resolve, BindingId, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId, SymbolId, TableField};
@@ -19,7 +19,7 @@ use storm_lua_syntax::size::measure_size;
 use super::available_expressions::{
     contains_mutable_index_read, statement_has_field_touching_call, statement_may_store_fields,
 };
-use super::immutable_values::expression_key;
+use super::immutable_values::{expression_key, expression_key_hash};
 
 fn clone_ast(source: &Ast) -> Ast {
     let mut ast = storm_lua_syntax::ast_utils::inherit_ast(source);
@@ -157,15 +157,23 @@ fn signed_form(scratch: &mut Ast, source: &Ast, node: NodeId) -> (i8, NodeId) {
     }
 }
 
-fn signed_key(
+fn signed_matches_key(
     scratch: &mut Ast,
     source: &Ast,
     res: &Resolution,
     node: NodeId,
-) -> (i8, NodeId, String) {
+    group_key: &str,
+    group_key_hash: u64,
+) -> Option<i8> {
     let (sign, base) = signed_form(scratch, source, node);
-    let key = expression_key(scratch, res, base);
-    (sign, base, key)
+    if expression_key_hash(scratch, res, base) != group_key_hash {
+        return None;
+    }
+    if expression_key(scratch, res, base) == group_key {
+        Some(sign)
+    } else {
+        None
+    }
 }
 
 fn ordered_reads(ast: &Ast, res: &Resolution, node: NodeId) -> Vec<BindingId> {
@@ -182,6 +190,13 @@ fn ordered_reads(ast: &Ast, res: &Resolution, node: NodeId) -> Vec<BindingId> {
     out
 }
 
+struct FoundExpr {
+    key_hash: u64,
+    key: Option<String>,
+    base: NodeId,
+    statements: Vec<usize>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect_signed_expression(
     ast: &Ast,
@@ -190,25 +205,58 @@ fn inspect_signed_expression(
     scratch: &mut Ast,
     node: NodeId,
     statement: usize,
-    found: &mut Vec<(String, NodeId, Vec<usize>, Vec<BindingId>)>,
-    positions: &mut HashMap<String, usize>,
+    found: &mut Vec<FoundExpr>,
+    positions: &mut FxHashMap<u64, Vec<usize>>,
 ) {
     if matches!(ast.node(node), Node::Block(_) | Node::Function(..)) {
         return;
     }
     if safe_signed(ast, analyzer, node) {
-        let (_, base, key) = signed_key(scratch, ast, res, node);
-        if !is_atom(scratch.node(base)) && key.len() >= 3 {
-            let index = if let Some(index) = positions.get(&key).copied() {
-                index
+        let (_, base) = signed_form(scratch, ast, node);
+        if !is_atom(scratch.node(base)) {
+            let key_hash = expression_key_hash(scratch, res, base);
+            let bucket = positions.entry(key_hash).or_default();
+            let mut matched_index = None;
+            if !bucket.is_empty() {
+                let candidate_key = expression_key(scratch, res, base);
+                if candidate_key.len() < 3 {
+                    // Preserve exact `key.len() >= 3` filter.
+                } else {
+                    for &idx in bucket.iter() {
+                        let entry = &mut found[idx];
+                        let entry_key = entry
+                            .key
+                            .get_or_insert_with(|| expression_key(scratch, res, entry.base));
+                        if entry_key == &candidate_key {
+                            matched_index = Some(idx);
+                            break;
+                        }
+                    }
+                    let index = if let Some(idx) = matched_index {
+                        idx
+                    } else {
+                        let idx = found.len();
+                        bucket.push(idx);
+                        found.push(FoundExpr {
+                            key_hash,
+                            key: Some(candidate_key),
+                            base,
+                            statements: Vec::new(),
+                        });
+                        idx
+                    };
+                    found[index].statements.push(statement);
+                }
             } else {
-                let index = found.len();
-                positions.insert(key.clone(), index);
-                let reads = ordered_reads(scratch, res, base);
-                found.push((key.clone(), base, Vec::new(), reads));
-                index
-            };
-            found[index].2.push(statement);
+                let idx = found.len();
+                bucket.push(idx);
+                found.push(FoundExpr {
+                    key_hash,
+                    key: None,
+                    base,
+                    statements: vec![statement],
+                });
+            }
         }
     }
     if let Node::Bin(op, left, _) = ast.node(node) {
@@ -279,6 +327,7 @@ fn inspect_signed_expression(
 struct Group {
     block: NodeId,
     key: String,
+    key_hash: u64,
     expression: NodeId,
     statements: Vec<usize>,
     reads: Vec<BindingId>,
@@ -351,6 +400,7 @@ fn occurrence_prefix_dirty(
     scratch: &mut Ast,
     node: NodeId,
     key: &str,
+    key_hash: u64,
 ) -> Option<bool> {
     fn effect_dirty(analyzer: &EffectAnalyzer<'_>, node: NodeId) -> bool {
         // Observable effects only: a call, or an ordered host effect.
@@ -370,10 +420,13 @@ fn occurrence_prefix_dirty(
         scratch: &mut Ast,
         items: &[NodeId],
         key: &str,
+        key_hash: u64,
     ) -> Option<bool> {
         let mut acc = false;
         for &item in items {
-            if let Some(inner) = occurrence_prefix_dirty(ast, res, analyzer, scratch, item, key) {
+            if let Some(inner) =
+                occurrence_prefix_dirty(ast, res, analyzer, scratch, item, key, key_hash)
+            {
                 return Some(acc || inner);
             }
             acc |= effect_dirty(analyzer, item);
@@ -385,48 +438,49 @@ fn occurrence_prefix_dirty(
     }
     // The occurrence itself: its own evaluation is exactly what the
     // carrier definition performs, so the prefix inside it is clean.
-    if !is_atom(ast.node(node)) && safe_signed(ast, analyzer, node) {
-        let (_, _, node_key) = signed_key(scratch, ast, res, node);
-        if node_key == key {
-            return Some(false);
-        }
+    if !is_atom(ast.node(node))
+        && safe_signed(ast, analyzer, node)
+        && signed_matches_key(scratch, ast, res, node, key, key_hash).is_some()
+    {
+        return Some(false);
     }
     match ast.node(node) {
         Node::Paren(inner) | Node::Un(_, inner) => {
-            occurrence_prefix_dirty(ast, res, analyzer, scratch, *inner, key)
+            occurrence_prefix_dirty(ast, res, analyzer, scratch, *inner, key, key_hash)
         }
         Node::Methodname(base, _) => {
-            occurrence_prefix_dirty(ast, res, analyzer, scratch, *base, key)
+            occurrence_prefix_dirty(ast, res, analyzer, scratch, *base, key, key_hash)
         }
         Node::Bin(op, left, right) => {
             let (left, right) = (*left, *right);
             if matches!(op.as_str(), "and" | "or") {
                 // The occurrence scan never collects the right
                 // operand of a boolean operator.
-                occurrence_prefix_dirty(ast, res, analyzer, scratch, left, key)
+                occurrence_prefix_dirty(ast, res, analyzer, scratch, left, key, key_hash)
             } else if let Some(inner) =
-                occurrence_prefix_dirty(ast, res, analyzer, scratch, left, key)
+                occurrence_prefix_dirty(ast, res, analyzer, scratch, left, key, key_hash)
             {
                 Some(inner)
             } else {
-                occurrence_prefix_dirty(ast, res, analyzer, scratch, right, key)
+                occurrence_prefix_dirty(ast, res, analyzer, scratch, right, key, key_hash)
                     .map(|inner| effect_dirty(analyzer, left) || inner)
             }
         }
         Node::Index(base, index_key, _) => {
             let items = [*base, *index_key];
-            seq(ast, res, analyzer, scratch, &items, key)
+            seq(ast, res, analyzer, scratch, &items, key, key_hash)
         }
         Node::Call(function, arguments, _) => {
             let (function, arguments) = (*function, arguments);
-            if let Some(inner) = occurrence_prefix_dirty(ast, res, analyzer, scratch, function, key)
+            if let Some(inner) =
+                occurrence_prefix_dirty(ast, res, analyzer, scratch, function, key, key_hash)
             {
                 return Some(inner);
             }
             let mut acc = effect_dirty(analyzer, function);
             for argument in arguments {
                 if let Some(inner) =
-                    occurrence_prefix_dirty(ast, res, analyzer, scratch, *argument, key)
+                    occurrence_prefix_dirty(ast, res, analyzer, scratch, *argument, key, key_hash)
                 {
                     return Some(acc || inner);
                 }
@@ -445,19 +499,20 @@ fn occurrence_prefix_dirty(
                     }
                 }
             }
-            seq(ast, res, analyzer, scratch, &items, key)
+            seq(ast, res, analyzer, scratch, &items, key, key_hash)
         }
         Node::Local(_, expressions) | Node::Return(expressions) => {
-            seq(ast, res, analyzer, scratch, expressions, key)
+            seq(ast, res, analyzer, scratch, expressions, key, key_hash)
         }
         Node::Callstat(expression) => {
-            occurrence_prefix_dirty(ast, res, analyzer, scratch, *expression, key)
+            occurrence_prefix_dirty(ast, res, analyzer, scratch, *expression, key, key_hash)
         }
         Node::Assign(targets, expressions) => {
             // Target bases and keys evaluate interleaved with the
             // values; count any of them as prefix, conservatively.
             let target_dirty = targets.iter().any(|target| effect_dirty(analyzer, *target));
-            seq(ast, res, analyzer, scratch, expressions, key).map(|inner| target_dirty || inner)
+            seq(ast, res, analyzer, scratch, expressions, key, key_hash)
+                .map(|inner| target_dirty || inner)
         }
         Node::Funcstat(..) => None,
         _ => {
@@ -465,7 +520,7 @@ fn occurrence_prefix_dirty(
             storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
                 children.push(child)
             });
-            seq(ast, res, analyzer, scratch, &children, key)
+            seq(ast, res, analyzer, scratch, &children, key, key_hash)
         }
     }
 }
@@ -483,8 +538,8 @@ fn inspect_block(
     let Node::Block(statements) = ast.node(block) else {
         return;
     };
-    let mut found = Vec::<(String, NodeId, Vec<usize>, Vec<BindingId>)>::new();
-    let mut positions = HashMap::<String, usize>::new();
+    let mut found = Vec::<FoundExpr>::new();
+    let mut positions = FxHashMap::<u64, Vec<usize>>::default();
     for (index, statement) in statements.iter().copied().enumerate() {
         if is_control(ast.node(statement)) {
             continue;
@@ -500,7 +555,20 @@ fn inspect_block(
             &mut positions,
         );
     }
-    for (key, expression, occurrence_statements, reads) in found {
+    for entry in found {
+        if entry.statements.len() < 3 {
+            continue;
+        }
+        let expression = entry.base;
+        let key_hash = entry.key_hash;
+        let key = entry
+            .key
+            .unwrap_or_else(|| expression_key(scratch, res, expression));
+        if key.len() < 3 {
+            continue;
+        }
+        let occurrence_statements = entry.statements;
+        let reads = ordered_reads(scratch, res, expression);
         // When the factored expression reads a table field, its value
         // can change under ANY field store, not just a store through
         // the binding it reads: `u = t` aliases the same table, so a
@@ -508,9 +576,6 @@ fn inspect_block(
         // Mirror the available-expression reuse model (Q05): such a
         // group splits at any statement that may store fields.
         let reads_fields = contains_mutable_index_read(scratch, analyzer, expression);
-        if occurrence_statements.len() < 3 {
-            continue;
-        }
         let mut part = Vec::<usize>::new();
         let flush = |part: &mut Vec<usize>, groups: &mut Vec<Group>, order: &mut usize| {
             if part.len() >= 3 {
@@ -520,6 +585,7 @@ fn inspect_block(
                     groups.push(Group {
                         block,
                         key: key.clone(),
+                        key_hash,
                         expression,
                         statements: part.clone(),
                         reads: reads.clone(),
@@ -563,6 +629,7 @@ fn inspect_block(
                         scratch,
                         statements[statement],
                         &key,
+                        key_hash,
                     ) == Some(true))
             {
                 flush(&mut part, groups, order);
@@ -621,6 +688,7 @@ fn count_bid(ast: &Ast, res: &Resolution, node: NodeId, bid: BindingId) -> usize
     count
 }
 
+#[allow(clippy::too_many_arguments)]
 fn count_matched_bid(
     ast: &Ast,
     res: &Resolution,
@@ -629,12 +697,13 @@ fn count_matched_bid(
     node: NodeId,
     bid: BindingId,
     group_key: &str,
+    group_key_hash: u64,
 ) -> usize {
-    if !is_atom(ast.node(node)) && safe_signed(ast, analyzer, node) {
-        let (_, _, key) = signed_key(scratch, ast, res, node);
-        if key == group_key {
-            return count_bid(ast, res, node, bid);
-        }
+    if !is_atom(ast.node(node))
+        && safe_signed(ast, analyzer, node)
+        && signed_matches_key(scratch, ast, res, node, group_key, group_key_hash).is_some()
+    {
+        return count_bid(ast, res, node, bid);
     }
     // Assignment targets are write positions: an occurrence of the factored
     // expression there is not a carrier read (the rewrite keeps targets
@@ -645,18 +714,45 @@ fn count_matched_bid(
         return expressions
             .iter()
             .map(|expression| {
-                count_matched_bid(ast, res, analyzer, scratch, *expression, bid, group_key)
+                count_matched_bid(
+                    ast,
+                    res,
+                    analyzer,
+                    scratch,
+                    *expression,
+                    bid,
+                    group_key,
+                    group_key_hash,
+                )
             })
             .sum();
     }
     // Same for a function statement: its target is a write position and
     // must not count as matched; only the function child is inspected.
     if let Node::Funcstat(_, function) = ast.node(node) {
-        return count_matched_bid(ast, res, analyzer, scratch, *function, bid, group_key);
+        return count_matched_bid(
+            ast,
+            res,
+            analyzer,
+            scratch,
+            *function,
+            bid,
+            group_key,
+            group_key_hash,
+        );
     }
     let mut count = 0usize;
     storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
-        count += count_matched_bid(ast, res, analyzer, scratch, child, bid, group_key)
+        count += count_matched_bid(
+            ast,
+            res,
+            analyzer,
+            scratch,
+            child,
+            bid,
+            group_key,
+            group_key_hash,
+        )
     });
     count
 }
@@ -789,13 +885,15 @@ fn rewrite_signed(
     scratch: &mut Ast,
     node: NodeId,
     group_key: &str,
+    group_key_hash: u64,
     carrier: SymbolId,
     definition: NodeId,
     mut undo: Option<&mut Vec<(NodeId, Node)>>,
 ) -> NodeId {
     if !is_atom(source.node(node)) && safe_signed(source, analyzer, node) {
-        let (sign, _, key) = signed_key(scratch, source, res, node);
-        if key == group_key {
+        if let Some(sign) =
+            signed_matches_key(scratch, source, res, node, group_key, group_key_hash)
+        {
             let name = target.push(Node::Name(carrier));
             target
                 .nodes
@@ -821,29 +919,36 @@ fn rewrite_signed(
     // only inspects assignment values: rewrite the values and keep the
     // targets exactly as they are.
     if let Node::Assign(targets, expressions) = source.node(node) {
-        let targets = targets.clone();
         let mut rewritten = Vec::with_capacity(expressions.len());
-        for expression in expressions {
-            rewritten.push(rewrite_signed(
+        let mut changed = false;
+        for &expression in expressions {
+            let next = rewrite_signed(
                 target,
                 source,
                 res,
                 analyzer,
                 scratch,
-                *expression,
+                expression,
                 group_key,
+                group_key_hash,
                 carrier,
                 definition,
                 undo.as_deref_mut(),
-            ));
+            );
+            if next != expression {
+                changed = true;
+            }
+            rewritten.push(next);
         }
-        rewrite_slot(
-            target,
-            undo,
-            node,
-            Node::Assign(targets, rewritten),
-            "signed-expression-factoring",
-        );
+        if changed {
+            rewrite_slot(
+                target,
+                undo,
+                node,
+                Node::Assign(targets.clone(), rewritten),
+                "signed-expression-factoring",
+            );
+        }
         return node;
     }
     // A function statement's target is a write position for the same
@@ -852,43 +957,50 @@ fn rewrite_signed(
     // exactly as it is and rewrite only inside the function child.
     if let Node::Funcstat(statement_target, function) = source.node(node) {
         let kept_target = *statement_target;
+        let orig_fn = *function;
         let rewritten_function = rewrite_signed(
             target,
             source,
             res,
             analyzer,
             scratch,
-            *function,
+            orig_fn,
             group_key,
+            group_key_hash,
             carrier,
             definition,
             undo.as_deref_mut(),
         );
-        rewrite_slot(
-            target,
-            undo,
-            node,
-            Node::Funcstat(kept_target, rewritten_function),
-            "signed-expression-factoring",
-        );
+        if rewritten_function != orig_fn {
+            rewrite_slot(
+                target,
+                undo,
+                node,
+                Node::Funcstat(kept_target, rewritten_function),
+                "signed-expression-factoring",
+            );
+        }
         return node;
     }
-    let original = source.node(node).clone();
-    let (mapped, _) = storm_lua_syntax::ast_utils::map_children(&original, &mut |child| {
-        rewrite_signed(
-            target,
-            source,
-            res,
-            analyzer,
-            scratch,
-            child,
-            group_key,
-            carrier,
-            definition,
-            undo.as_deref_mut(),
-        )
-    });
-    rewrite_slot(target, undo, node, mapped, "signed-expression-factoring");
+    let (mapped, changed) =
+        storm_lua_syntax::ast_utils::map_children(source.node(node), &mut |child| {
+            rewrite_signed(
+                target,
+                source,
+                res,
+                analyzer,
+                scratch,
+                child,
+                group_key,
+                group_key_hash,
+                carrier,
+                definition,
+                undo.as_deref_mut(),
+            )
+        });
+    if changed {
+        rewrite_slot(target, undo, node, mapped, "signed-expression-factoring");
+    }
     node
 }
 
@@ -919,19 +1031,25 @@ fn build_signed_candidate(
     let Some(&last) = group.statements.last() else {
         return;
     };
-    let Node::Block(original_statements) = source.node(group.block).clone() else {
+    let Node::Block(original_statements) = source.node(group.block) else {
         return;
     };
     let mut rewritten = original_statements.clone();
-    for index in first..=last {
+    for (index, &stmt) in original_statements
+        .iter()
+        .enumerate()
+        .take(last + 1)
+        .skip(first)
+    {
         rewritten[index] = rewrite_signed(
             trial,
             source,
             res,
             analyzer,
             key_scratch,
-            original_statements[index],
+            stmt,
             &group.key,
+            group.key_hash,
             carrier,
             group.expression,
             undo.as_deref_mut(),
@@ -1091,10 +1209,6 @@ fn measure_signed_candidate(
     size
 }
 
-fn measured(ast: &Ast, root: NodeId) -> usize {
-    measure_renamed_size(ast, root)
-}
-
 /// Measure a recycled trial arena. Trials go through the unmemoized
 /// route: the renamed-size memo retains an `Arc` clone of every buffer
 /// it measures, so after a memoized measurement the recycled trial
@@ -1111,14 +1225,14 @@ fn measured_trial(ast: &Ast, root: NodeId) -> usize {
 /// every block in the chunk, keyed by block node. The chunk itself is
 /// the outermost function (zero parameters); method definitions add
 /// their implicit `self` parameter.
-fn block_local_budgets(source: &Ast, root: NodeId) -> HashMap<NodeId, usize> {
+fn block_local_budgets(source: &Ast, root: NodeId) -> FxHashMap<NodeId, usize> {
     fn walk(
         source: &Ast,
         node: NodeId,
         fn_body: NodeId,
         fn_params: usize,
-        memo: &mut HashMap<NodeId, usize>,
-        budgets: &mut HashMap<NodeId, usize>,
+        memo: &mut FxHashMap<NodeId, usize>,
+        budgets: &mut FxHashMap<NodeId, usize>,
     ) {
         if matches!(source.node(node), Node::Block(_)) {
             let max = *memo.entry(fn_body).or_insert_with(|| {
@@ -1126,34 +1240,256 @@ fn block_local_budgets(source: &Ast, root: NodeId) -> HashMap<NodeId, usize> {
             });
             budgets.insert(node, max);
         }
-        match source.node(node).clone() {
+        match source.node(node) {
             Node::Funcstat(target, function) => {
+                let (target, function) = (*target, *function);
                 walk(source, target, fn_body, fn_params, memo, budgets);
-                if let Node::Function(params, _, body) = source.node(function).clone() {
+                if let Node::Function(params, _, body) = source.node(function) {
                     let extra = usize::from(matches!(source.node(target), Node::Methodname(..)));
-                    walk(source, body, body, params.len() + extra, memo, budgets);
+                    walk(source, *body, *body, params.len() + extra, memo, budgets);
                 } else {
                     walk(source, function, fn_body, fn_params, memo, budgets);
                 }
             }
             Node::Function(params, _, body) => {
-                walk(source, body, body, params.len(), memo, budgets);
+                walk(source, *body, *body, params.len(), memo, budgets);
             }
             _ => {
-                let mut children = Vec::new();
                 storm_lua_syntax::ast_utils::for_each_child(source, node, &mut |child| {
-                    children.push(child);
-                });
-                for child in children {
                     walk(source, child, fn_body, fn_params, memo, budgets);
-                }
+                });
             }
         }
     }
-    let mut memo = HashMap::new();
-    let mut budgets = HashMap::new();
+    let mut memo = FxHashMap::default();
+    let mut budgets = FxHashMap::default();
     walk(source, root, root, 0, &mut memo, &mut budgets);
     budgets
+}
+
+fn factor_signed_round(
+    source: &Ast,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
+) -> Option<Ast> {
+    let mut scratch = clone_ast(source);
+    let mut groups = Vec::<Group>::new();
+    let mut order = 0usize;
+    inspect_block(
+        source,
+        res,
+        analyzer,
+        &mut scratch,
+        root,
+        &mut groups,
+        &mut order,
+    );
+    if groups.is_empty() {
+        return None;
+    }
+    // Stable sort by estimate descending. Explicit order retains TS stable-sort tie behavior.
+    groups.sort_by_key(|group| (Reverse(group.estimate), group.order));
+    groups.truncate(16);
+    let budgets = block_local_budgets(source, root);
+    let baseline = measure_renamed_size_with_resolution(source, res, root);
+    let mut used_names = FxHashSet::<&str>::default();
+    storm_lua_syntax::ast_utils::walk(source, root, &mut |id| {
+        if let Node::Name(symbol) = source.node(id) {
+            used_names.insert(source.strings.get(*symbol));
+        }
+    });
+
+    let mut best: Option<(Group, String, bool, usize)> = None;
+    let mut trial_recycle: Option<Ast> = None;
+    let mut key_recycle: Option<Ast> = None;
+    let mut trial_undo: Vec<(NodeId, Node)> = Vec::new();
+    let mut trial_stamp: Option<(usize, u64, usize)> = None;
+    let mut block_nodes_cache: FxHashMap<NodeId, FxHashSet<NodeId>> = FxHashMap::default();
+    let scratch_base_len = scratch.nodes.len();
+    for group in groups {
+        let mut serial = 0usize;
+        let mut synthetic_name = format!("__stormmin_signed_{serial}");
+        while used_names.contains(synthetic_name.as_str()) {
+            serial += 1;
+            synthetic_name = format!("__stormmin_signed_{serial}");
+        }
+        let first = group.statements[0];
+        #[expect(
+            clippy::unwrap_used,
+            reason = "A candidate group has already been filtered to multiple matching statements"
+        )]
+        let last = *group.statements.last().unwrap();
+        let Node::Block(statements) = source.node(group.block) else {
+            continue;
+        };
+
+        let mut reusable = Vec::<BindingId>::new();
+        let has_local_read = group.reads.iter().any(|&bid| {
+            let binding = &res.bindings[bid as usize];
+            !binding.fixed
+                && binding.function_node.is_none()
+                && binding.scope != 0
+                && binding.decl_node.is_some()
+        });
+        if has_local_read {
+            // Node set of the group block, cached per block across groups.
+            let block_nodes = block_nodes_cache.entry(group.block).or_insert_with(|| {
+                let mut set = FxHashSet::default();
+                storm_lua_syntax::ast_utils::walk(source, group.block, &mut |id| {
+                    set.insert(id);
+                });
+                set
+            });
+            for bid in group.reads.iter().copied() {
+                let binding = &res.bindings[bid as usize];
+                // Globals persist across callback invocations; overwriting one
+                // as a temporary carrier changes the next onTick even when the
+                // value is not read again in this lexical block.  Restrict
+                // carrier reuse to lexical locals.
+                if binding.fixed || binding.function_node.is_some() || binding.scope == 0 {
+                    continue;
+                }
+                let decl_inside = binding
+                    .decl_node
+                    .is_some_and(|decl| block_nodes.contains(&decl));
+                if !decl_inside {
+                    continue;
+                }
+                let mut total = 0usize;
+                let mut matched = 0usize;
+                let count_scratch = key_recycle.get_or_insert_with(|| {
+                    storm_lua_syntax::ast_utils::clone_without_origins(&scratch)
+                });
+                debug_assert_eq!(count_scratch.nodes.len(), scratch_base_len);
+                for statement in statements.iter().take(last + 1).skip(first).copied() {
+                    total += count_bid(source, res, statement, bid);
+                    matched += count_matched_bid(
+                        source,
+                        res,
+                        analyzer,
+                        count_scratch,
+                        statement,
+                        bid,
+                        &group.key,
+                        group.key_hash,
+                    );
+                }
+                count_scratch.nodes.truncate(scratch_base_len);
+                if total == matched
+                    && total > 0
+                    && scan_old_value(source, res, analyzer, group.block, last + 1, bid)
+                        != ScanState::Unsafe
+                {
+                    reusable.push(bid);
+                }
+            }
+        }
+
+        let mut carriers = Vec::<(String, bool)>::new();
+        carriers.push((synthetic_name, true));
+        for bid in reusable {
+            carriers.push((
+                source
+                    .strings
+                    .get(res.bindings[bid as usize].name)
+                    .to_string(),
+                false,
+            ));
+        }
+
+        for (carrier_name, local) in carriers {
+            // Local budget: the synthetic carrier is a new local
+            // in the enclosing function. Skip it when the function
+            // is already at the VM's 200 simultaneous-local limit
+            // (a reused existing local adds nothing). Carriers
+            // applied in earlier rounds are ordinary locals in
+            // this round's input, so the shared whole-function
+            // maximum accounts for them.
+            if local
+                && budgets.get(&group.block).copied().unwrap_or(0) + 1
+                    > super::single_member_cache::MAX_LOCALS
+            {
+                continue;
+            }
+            let size = measure_signed_candidate(
+                source,
+                res,
+                analyzer,
+                &scratch,
+                &group,
+                &carrier_name,
+                local,
+                root,
+                &mut trial_recycle,
+                &mut key_recycle,
+                &mut trial_undo,
+                &mut trial_stamp,
+            );
+            if size < baseline
+                && best
+                    .as_ref()
+                    .is_none_or(|(_, _, _, best_size)| size < *best_size)
+            {
+                best = Some((group.clone(), carrier_name, local, size));
+            }
+        }
+    }
+    let (group, carrier_name, local, _) = best?;
+    // Replay the winning candidate on a tracked clone: the origin-less
+    // trial above must never be committed (see `apply_signed_candidate`).
+    let winner = apply_signed_candidate(
+        source,
+        res,
+        analyzer,
+        &scratch,
+        &group,
+        &carrier_name,
+        local,
+    );
+    Some(winner)
+}
+
+pub(crate) fn factor_signed_expressions_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+    aggressive: bool,
+    max_rounds: usize,
+) -> crate::analysis_cache::CachedPassOutcome {
+    if !aggressive {
+        return crate::analysis_cache::CachedPassOutcome::Unchanged {
+            saved: None,
+            details: None,
+        };
+    }
+    if max_rounds == 0 {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    let source = cache.ast();
+    let root = cache.root();
+    let Some(mut current) = factor_signed_round(source, cache.resolution(), cache.effects(), root)
+    else {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    };
+    let original = measure_size(source, root);
+    let mut factored = 1usize;
+    for _ in 1..max_rounds {
+        let res = resolve(&current, root);
+        let analyzer = EffectAnalyzer::new(&current, &res, root, true);
+        let Some(winner) = factor_signed_round(&current, &res, &analyzer, root) else {
+            break;
+        };
+        current = winner;
+        factored += 1;
+    }
+    let after = measure_size(&current, root);
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: current,
+        result: PassResult {
+            root,
+            saved: Some(original.saturating_sub(after) as u64),
+            details: Some(vec![format!("factored={factored}")]),
+        },
+    }
 }
 
 pub fn factor_signed_expressions(
@@ -1169,202 +1505,39 @@ pub fn factor_signed_expressions(
             details: None,
         };
     }
-    let original = measure_size(ast, root);
-    let mut factored = 0usize;
-    for _ in 0..max_rounds {
-        let source = &*ast;
-        let res = resolve(source, root);
-        let analyzer = EffectAnalyzer::new(source, &res, root, true);
-        let budgets = block_local_budgets(source, root);
-        let baseline = measured(source, root);
-        let mut used_names = HashSet::<SymbolId>::new();
-        storm_lua_syntax::ast_utils::walk(source, root, &mut |id| {
-            if let Node::Name(symbol) = source.node(id) {
-                used_names.insert(*symbol);
-            }
-        });
-        let mut scratch = clone_ast(source);
-        let mut groups = Vec::<Group>::new();
-        let mut order = 0usize;
-        inspect_block(
-            source,
-            &res,
-            &analyzer,
-            &mut scratch,
+    if max_rounds == 0 {
+        return PassResult {
             root,
-            &mut groups,
-            &mut order,
-        );
-        // Stable sort by estimate descending. Explicit order retains TS stable-sort tie behavior.
-        groups.sort_by_key(|group| (Reverse(group.estimate), group.order));
-        groups.truncate(16);
-
-        let mut best: Option<(Group, String, bool, usize)> = None;
-        let mut trial_recycle: Option<Ast> = None;
-        let mut key_recycle: Option<Ast> = None;
-        let mut trial_undo: Vec<(NodeId, Node)> = Vec::new();
-        let mut trial_stamp: Option<(usize, u64, usize)> = None;
-        for group in groups {
-            let mut serial = 0usize;
-            let mut synthetic_name = format!("__stormmin_signed_{serial}");
-            while used_names
-                .iter()
-                .any(|id| source.strings.get(*id) == synthetic_name.as_str())
-            {
-                serial += 1;
-                synthetic_name = format!("__stormmin_signed_{serial}");
-            }
-            let first = group.statements[0];
-            #[expect(
-                clippy::unwrap_used,
-                reason = "A candidate group has already been filtered to multiple matching statements"
-            )]
-            let last = *group.statements.last().unwrap();
-            let Node::Block(statements) = source.node(group.block) else {
-                continue;
-            };
-
-            // Node set of the group block, collected once per group: the
-            // declaration-inside test below is a pure membership question,
-            // so re-walking the block for every read binding is wasted work.
-            let mut block_nodes = HashSet::<NodeId>::new();
-            storm_lua_syntax::ast_utils::walk(source, group.block, &mut |id| {
-                block_nodes.insert(id);
-            });
-            let mut reusable = Vec::<BindingId>::new();
-            for bid in group.reads.iter().copied() {
-                let binding = &res.bindings[bid as usize];
-                // Globals persist across callback invocations; overwriting one
-                // as a temporary carrier changes the next onTick even when the
-                // value is not read again in this lexical block.  Restrict
-                // carrier reuse to lexical locals.
-                if binding.fixed || binding.function_node.is_some() || binding.scope == 0 {
-                    continue;
-                }
-                // Reuse candidates are exactly the bindings the matched
-                // expression reads, so the definition expression reads the
-                // carrier itself. That is only sound when the defining block
-                // executes once with a fresh carrier. When the carrier is
-                // declared outside the group block, the definition overwrites
-                // a binding whose old value may still be observed after the
-                // group block: `scan_old_value` only scans the group block
-                // itself, never the ancestor blocks after the statement that
-                // contains it, so a read after a nested once-only block (a
-                // Do/If body at top level, where no loop or function makes
-                // the block "repeated") would see the factored value instead
-                // of the old value. The same argument covers the repeated
-                // case (a loop body or function body re-executes with the
-                // carrier still holding the previous execution value, for
-                // example an outer for variable overwritten inside an inner
-                // loop body, turning the next definition into an index by a
-                // table and faulting). Require the declaration to be inside
-                // the group block in all cases and fall back to the synthetic
-                // local carrier otherwise; same-block reuse (the profitable
-                // case) is unaffected.
-                let decl_inside = binding
-                    .decl_node
-                    .is_some_and(|decl| block_nodes.contains(&decl));
-                if !decl_inside {
-                    continue;
-                }
-                let mut total = 0usize;
-                let mut matched = 0usize;
-                let mut count_scratch = clone_ast(&scratch);
-                for statement in statements.iter().take(last + 1).skip(first).copied() {
-                    total += count_bid(source, &res, statement, bid);
-                    matched += count_matched_bid(
-                        source,
-                        &res,
-                        &analyzer,
-                        &mut count_scratch,
-                        statement,
-                        bid,
-                        &group.key,
-                    );
-                }
-                if total == matched
-                    && total > 0
-                    && scan_old_value(source, &res, &analyzer, group.block, last + 1, bid)
-                        != ScanState::Unsafe
-                {
-                    reusable.push(bid);
-                }
-            }
-
-            let mut carriers = Vec::<(String, bool)>::new();
-            carriers.push((synthetic_name, true));
-            for bid in reusable {
-                carriers.push((
-                    source
-                        .strings
-                        .get(res.bindings[bid as usize].name)
-                        .to_string(),
-                    false,
-                ));
-            }
-
-            for (carrier_name, local) in carriers {
-                // Local budget: the synthetic carrier is a new local
-                // in the enclosing function. Skip it when the function
-                // is already at the VM's 200 simultaneous-local limit
-                // (a reused existing local adds nothing). Carriers
-                // applied in earlier rounds are ordinary locals in
-                // this round's input, so the shared whole-function
-                // maximum accounts for them.
-                if local
-                    && budgets.get(&group.block).copied().unwrap_or(0) + 1
-                        > super::single_member_cache::MAX_LOCALS
-                {
-                    continue;
-                }
-                let size = measure_signed_candidate(
-                    source,
-                    &res,
-                    &analyzer,
-                    &scratch,
-                    &group,
-                    &carrier_name,
-                    local,
-                    root,
-                    &mut trial_recycle,
-                    &mut key_recycle,
-                    &mut trial_undo,
-                    &mut trial_stamp,
-                );
-                if size < baseline
-                    && best
-                        .as_ref()
-                        .is_none_or(|(_, _, _, best_size)| size < *best_size)
-                {
-                    best = Some((group.clone(), carrier_name, local, size));
-                }
-            }
-        }
-        let Some((group, carrier_name, local, _)) = best else {
+            saved: Some(0),
+            details: None,
+        };
+    }
+    let res = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &res, root, true);
+    let Some(mut current) = factor_signed_round(ast, &res, &analyzer, root) else {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    };
+    let original = measure_size(ast, root);
+    let mut factored = 1usize;
+    for _ in 1..max_rounds {
+        let res = resolve(&current, root);
+        let analyzer = EffectAnalyzer::new(&current, &res, root, true);
+        let Some(winner) = factor_signed_round(&current, &res, &analyzer, root) else {
             break;
         };
-        // Replay the winning candidate on a tracked clone: the origin-less
-        // trial above must never be committed (see `apply_signed_candidate`).
-        let winner = apply_signed_candidate(
-            source,
-            &res,
-            &analyzer,
-            &scratch,
-            &group,
-            &carrier_name,
-            local,
-        );
-        *ast = winner;
+        current = winner;
         factored += 1;
     }
+    let after = measure_size(&current, root);
+    *ast = current;
     PassResult {
         root,
-        saved: Some(original.saturating_sub(measure_size(ast, root)) as u64),
-        details: if factored == 0 {
-            None
-        } else {
-            Some(vec![format!("factored={factored}")])
-        },
+        saved: Some(original.saturating_sub(after) as u64),
+        details: Some(vec![format!("factored={factored}")]),
     }
 }
 

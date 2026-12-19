@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::EffectAnalyzer;
 use storm_lua_analysis::resolver::{resolve, BindingId, Resolution};
@@ -825,37 +826,19 @@ fn remove_definition_and_initializers(
     }
 }
 
-pub fn sparse_boolean_decode_scalarization(
-    ast: &mut Ast,
+fn sparse_boolean_with_analysis(
+    source: &Ast,
+    res: &Resolution,
+    effects: &EffectAnalyzer<'_>,
     root: NodeId,
-    aggressive: bool,
-) -> PassResult {
-    if !aggressive {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
-    }
-    let original = measure_size(ast, root);
-    let source = clone_ast(ast);
-    let res = resolve(&source, root);
-    let effects = EffectAnalyzer::new(&source, &res, root, true);
-    let helpers = discover_helpers(&source, &res, &effects);
-    let Some(p) = find_pipeline(&source, root, &res, &helpers) else {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
+) -> CachedPassOutcome {
+    let helpers = discover_helpers(source, res, effects);
+    let Some(p) = find_pipeline(source, root, res, &helpers) else {
+        return CachedPassOutcome::unchanged();
     };
     let h = &helpers[&p.helper_bid];
-    let Some((needed, pulse_static)) = scan_static_uses(&source, root, &res, &p, h) else {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
+    let Some((needed, pulse_static)) = scan_static_uses(source, root, res, &p, h) else {
+        return CachedPassOutcome::unchanged();
     };
     let Node::Function(_, _, body) = source.node(h.function) else {
         unreachable!()
@@ -867,14 +850,10 @@ pub fn sparse_boolean_decode_scalarization(
         unreachable!()
     };
     if call_args.len() != h.parameters.len() {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
+        return CachedPassOutcome::unchanged();
     }
-    let mut target = clone_ast(&source);
-    let alpha = collect_alpha_symbols(&mut target, &source, &res, h.function);
+    let mut target = clone_ast(source);
+    let alpha = collect_alpha_symbols(&mut target, source, res, h.function);
     let param_symbols = h
         .parameter_bids
         .iter()
@@ -932,7 +911,7 @@ pub fn sparse_boolean_decode_scalarization(
             let new_values = keep
                 .iter()
                 .filter_map(|index| expressions.get(*index).copied())
-                .map(|value| alpha_clone_node(&mut target, &source, &res, value, &alpha, None))
+                .map(|value| alpha_clone_node(&mut target, source, res, value, &alpha, None))
                 .collect();
             let local = target.push(Node::Local(new_names, new_values));
             target.nodes.derive_from(
@@ -954,8 +933,8 @@ pub fn sparse_boolean_decode_scalarization(
         } else {
             pre.push(alpha_clone_node(
                 &mut target,
-                &source,
-                &res,
+                source,
+                res,
                 statement,
                 &alpha,
                 None,
@@ -976,8 +955,8 @@ pub fn sparse_boolean_decode_scalarization(
     for k in &needed {
         let v = alpha_clone_node(
             &mut target,
-            &source,
-            &res,
+            source,
+            res,
             h.value,
             &alpha,
             Some((h.loop_bid, *k)),
@@ -1054,13 +1033,13 @@ pub fn sparse_boolean_decode_scalarization(
             .derive_from(result, &source.nodes, node, "sparse-pulse-copy");
         result
     }
-    let pulse_loop_bid = bid(&res, p.pulse_loop).unwrap_or(0);
+    let pulse_loop_bid = bid(res, p.pulse_loop).unwrap_or(0);
     let mut rhs_pulse = Vec::new();
     for k in &pulse_static {
         rhs_pulse.push(pulse_rewrite(
             &mut target,
-            &source,
-            &res,
+            source,
+            res,
             p.pulse_expr,
             &p,
             pulse_loop_bid,
@@ -1094,7 +1073,7 @@ pub fn sparse_boolean_decode_scalarization(
         .mark_synthetic(assignment, "sparse-state-update");
     pre.push(assignment);
     // Rewrite the matched block, replacing exactly snapshot/decode/pulse by pre.
-    for block in walk(&source, root)
+    for block in walk(source, root)
         .into_iter()
         .filter(|n| matches!(source.node(*n), Node::Block(_)))
     {
@@ -1124,8 +1103,8 @@ pub fn sparse_boolean_decode_scalarization(
         }
         let replacement = rewrite_static_arrays(
             &mut target,
-            &source,
-            &res,
+            source,
+            res,
             node,
             &p,
             &current_names,
@@ -1138,28 +1117,69 @@ pub fn sparse_boolean_decode_scalarization(
             .nodes
             .finish_rewrite(node, origin, "sparse-array-rewrite");
     }
-    remove_definition_and_initializers(&mut target, &source, &res, root, h, &p);
+    remove_definition_and_initializers(&mut target, source, res, root, h, &p);
     super::locals::eliminate_dead_locals(&mut target, root);
+
+    let original = measure_size(source, root);
     let new_len = measure_size(&target, root);
     if new_len < original {
-        *ast = target;
-        PassResult {
-            root,
-            saved: Some((original - new_len) as u64),
-            details: Some(vec![format!(
-                "indices={:?};pulse={:?}",
-                needed, pulse_static
-            )]),
+        CachedPassOutcome::Replaced {
+            ast: target,
+            result: PassResult {
+                root,
+                saved: Some((original - new_len) as u64),
+                details: Some(vec![format!(
+                    "indices={:?};pulse={:?}",
+                    needed, pulse_static
+                )]),
+            },
         }
     } else {
-        PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        }
+        CachedPassOutcome::unchanged()
     }
 }
 
+pub(crate) fn sparse_boolean_decode_scalarization_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+) -> CachedPassOutcome {
+    if !aggressive {
+        return CachedPassOutcome::unchanged();
+    }
+    sparse_boolean_with_analysis(
+        cache.ast(),
+        cache.resolution(),
+        cache.effects(),
+        cache.root(),
+    )
+}
+
+pub fn sparse_boolean_decode_scalarization(
+    ast: &mut Ast,
+    root: NodeId,
+    aggressive: bool,
+) -> PassResult {
+    if !aggressive {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    }
+    let res = resolve(ast, root);
+    let effects = EffectAnalyzer::new(ast, &res, root, true);
+    match sparse_boolean_with_analysis(ast, &res, &effects, root) {
+        CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
+        }
+        CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
+        },
+    }
+}
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

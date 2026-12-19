@@ -14,6 +14,7 @@ use crate::numeric::{
 };
 
 /// 演算子の結合優先度 [lhs_assoc_prec, rhs_assoc_prec]（lexer.ts の BIN_PREC 相当）。
+#[inline]
 pub(crate) fn bin_prec(op: &str) -> (u8, u8) {
     match op {
         "or" => (1, 2),
@@ -36,6 +37,7 @@ pub(crate) fn bin_prec(op: &str) -> (u8, u8) {
 /// only of literal `nil` expressions. Missing RHS values are initialized to nil,
 /// but making a call/vararg the final expression can expose additional results.
 /// Keep one trailing nil in that case when there are still unfilled targets.
+#[inline]
 pub(crate) fn trimmed_nil_rhs_len(
     ast: &Ast,
     target_count: usize,
@@ -101,44 +103,62 @@ fn is_effect_free_condition(ast: &Ast, cond: NodeId) -> bool {
 /// One `local` statement inside a print-time merge group: its statement
 /// node, its binding names, and the initializer prefix the printer keeps
 /// (trailing literal nils are already dropped by `trimmed_nil_rhs_len`).
-pub(crate) struct LocalMember {
+#[derive(Clone, Copy)]
+pub(crate) struct LocalMember<'a> {
     pub(crate) stmt: NodeId,
-    pub(crate) names: Vec<crate::ast::SymbolId>,
-    pub(crate) kept: Vec<NodeId>,
+    pub(crate) names: &'a [crate::ast::SymbolId],
+    pub(crate) kept: &'a [NodeId],
 }
 
 /// One item of a block after grouping: a lone statement, or a run of
 /// consecutive `local` statements printed as one merged statement.
-pub(crate) enum BlockItem {
+pub(crate) enum BlockItem<'b, 'a> {
     Single(NodeId),
-    Merged(Vec<LocalMember>),
+    Merged(&'b [LocalMember<'a>]),
 }
 
 /// Whether any initializer expression in `exprs` mentions (anywhere in its
-/// subtree, including nested function bodies) a name from `names`. Such a
-/// reference resolves to the new binding in the separate form but to the
-/// outer binding in the merged form, so it blocks merging.
-fn rhs_mentions(ast: &Ast, exprs: &[NodeId], names: &[crate::ast::SymbolId]) -> bool {
-    let mut stack: Vec<NodeId> = exprs.to_vec();
-    while let Some(id) = stack.pop() {
-        if let Node::Name(sym) = ast.node(id) {
-            if names.contains(sym) {
+/// subtree, including nested function bodies) a name bound by `members`.
+fn rhs_mentions_members(ast: &Ast, exprs: &[NodeId], members: &[LocalMember<'_>]) -> bool {
+    const INLINE_CAP: usize = 32;
+    let mut inline_buf = [0u32; INLINE_CAP];
+    let mut inline_len = 0usize;
+    let mut heap_stack: Vec<NodeId> = Vec::new();
+    for &expr in exprs {
+        if heap_stack.is_empty() && inline_len < INLINE_CAP {
+            inline_buf[inline_len] = expr;
+            inline_len += 1;
+        } else {
+            heap_stack.push(expr);
+        }
+    }
+    loop {
+        let id = if let Some(id) = heap_stack.pop() {
+            id
+        } else if inline_len > 0 {
+            inline_len -= 1;
+            inline_buf[inline_len]
+        } else {
+            return false;
+        };
+        if let Node::Name(sym) = ast.nodes[id as usize] {
+            if members.iter().any(|m| m.names.contains(&sym)) {
                 return true;
             }
         }
-        crate::ast_utils::for_each_child_key(ast, id, &mut |_, child| stack.push(child));
+        crate::ast_utils::for_each_child(ast, id, &mut |child| {
+            if heap_stack.is_empty() && inline_len < INLINE_CAP {
+                inline_buf[inline_len] = child;
+                inline_len += 1;
+            } else {
+                heap_stack.push(child);
+            }
+        });
     }
-    false
 }
 
 /// Mapping-aware variant of `rhs_mentions`: compare post-substitution
-/// spellings instead of stored spellings, so merge decisions on an
-/// unrenamed tree agree with the stock printer's decisions on the
-/// renamed tree (where the same occurrences print with substituted
-/// spellings). `names` are post-substitution member spellings.
-/// Every `Name` node in the walked subtree is a reference: binding
-/// names live in their declaration nodes (`Local`/`Forin`/`Function`),
-/// never as `Name` children.
+/// spellings instead of stored spellings.
 fn rhs_mentions_mapped(
     ast: &Ast,
     exprs: &[NodeId],
@@ -147,139 +167,142 @@ fn rhs_mentions_mapped(
 ) -> bool {
     let mut stack: Vec<NodeId> = exprs.to_vec();
     while let Some(id) = stack.pop() {
-        if let Node::Name(sym) = ast.node(id) {
+        if let Node::Name(sym) = ast.nodes[id as usize] {
             let spelling = resolver
                 .replacement(id, crate::parser::NameSite::Reference)
-                .unwrap_or_else(|| ast.strings.get(*sym));
+                .unwrap_or_else(|| ast.strings.get(sym));
             if names.contains(&spelling) {
                 return true;
             }
         }
-        crate::ast_utils::for_each_child_key(ast, id, &mut |_, child| stack.push(child));
+        crate::ast_utils::for_each_child(ast, id, &mut |child| stack.push(child));
     }
     false
 }
 
-/// Group a block's statements exactly as printing shapes them:
-/// dead `if` statements print as nothing and are filtered out, so
-/// the remaining statements join with exactly one separator each
-/// (filtering after printing would leave a doubled one).
-/// Consecutive `local` statements are merged into one when the
-/// merge preserves Lua's value-adjustment semantics:
-///  * every non-final member keeps exactly one initializer per
-///    name (otherwise later values would shift into its names);
-///  * a member's initializers never mention a name bound by an
-///    earlier member of the group (in the separate form that
-///    name already means the new binding, including inside
-///    nested function bodies captured by the initializer);
-///  * no name repeats across members;
-///  * a member with no kept initializers may only close a group
-///    whose last kept initializer is not a call/vararg (which
-///    would otherwise expand into the new names).
-///
-/// A member whose kept prefix differs in length from its names
-/// (trailing nils, or extra values) closes the group, since its
-/// trailing values are only positionally safe at the very end.
-///
-/// Shared by `Printer::block` and size measurement (`crate::size`),
-/// so the measured size of a block always matches its printed shape.
-pub(crate) fn block_items(
+fn can_append_local(
     ast: &Ast,
-    statements: &[NodeId],
+    members: &[LocalMember<'_>],
+    member: LocalMember<'_>,
     name_resolver: Option<&dyn crate::size::SizeNameResolver>,
-) -> Vec<BlockItem> {
-    let live: Vec<NodeId> = statements
-        .iter()
-        .copied()
-        .filter(|statement| !is_dead_if_statement(ast, *statement))
-        .collect();
-    let mut items: Vec<BlockItem> = Vec::new();
-    for stmt in live {
-        let (names, es) = match ast.node(stmt) {
-            Node::Local(names, es) => (names.clone(), es.clone()),
-            _ => {
-                items.push(BlockItem::Single(stmt));
-                continue;
-            }
+) -> bool {
+    let open = members.iter().all(|m| m.kept.len() == m.names.len());
+    let expands = member.kept.is_empty()
+        && match members.last().and_then(|m| m.kept.last()) {
+            Some(last) => matches!(ast.node(*last), Node::Call(..) | Node::Vararg),
+            None => false,
         };
-        let keep = trimmed_nil_rhs_len(ast, names.len(), &es, true);
-        let member = LocalMember {
-            stmt,
-            names,
-            kept: es[..keep].to_vec(),
-        };
-        let can_append = match items.last() {
-            Some(BlockItem::Merged(members)) => {
-                let open = members.iter().all(|m| m.kept.len() == m.names.len());
-                // With a spelling substitution, merge decisions must
-                // compare post-substitution spellings: on the renamed
-                // tree the stock printer sees exactly those spellings,
-                // and shadowed same-spelling members (which the stock
-                // printer blocks on the unrenamed tree) become
-                // distinct names there. Without a substitution the
-                // stock path below is unchanged.
-                let (overlap, mentions, defines_env) = match name_resolver {
-                    Some(resolver) => {
-                        let group_spellings: Vec<&str> = members
-                            .iter()
-                            .flat_map(|m| {
-                                m.names.iter().enumerate().map(|(i, n)| {
-                                    mapped_spelling_of(
-                                        ast,
-                                        name_resolver,
-                                        m.stmt,
-                                        crate::parser::NameSite::Binding(i as u32),
-                                        *n,
-                                    )
-                                })
-                            })
-                            .collect();
-                        let overlap = member.names.iter().enumerate().any(|(i, n)| {
-                            let spelling = mapped_spelling_of(
-                                ast,
-                                name_resolver,
-                                member.stmt,
-                                crate::parser::NameSite::Binding(i as u32),
-                                *n,
-                            );
-                            group_spellings.contains(&spelling)
-                        });
-                        let mentions =
-                            rhs_mentions_mapped(ast, &member.kept, &group_spellings, resolver);
-                        let defines_env = group_spellings.contains(&"_ENV");
-                        (overlap, mentions, defines_env)
-                    }
-                    None => {
-                        let group_names: Vec<crate::ast::SymbolId> = members
-                            .iter()
-                            .flat_map(|m| m.names.iter().copied())
-                            .collect();
-                        let overlap = member.names.iter().any(|n| group_names.contains(n));
-                        let mentions = rhs_mentions(ast, &member.kept, &group_names);
-                        let defines_env = group_names.iter().any(|&n| ast.strings.get(n) == "_ENV");
-                        (overlap, mentions, defines_env)
-                    }
-                };
-                let expands = member.kept.is_empty()
-                    && match members.last().and_then(|m| m.kept.last()) {
-                        Some(last) => {
-                            matches!(ast.node(*last), Node::Call(..) | Node::Vararg)
-                        }
-                        None => false,
-                    };
-                open && !overlap && !mentions && !defines_env && !expands
+    match name_resolver {
+        Some(resolver) => {
+            let group_spellings: Vec<&str> = members
+                .iter()
+                .flat_map(|m| {
+                    m.names.iter().enumerate().map(|(i, n)| {
+                        mapped_spelling_of(
+                            ast,
+                            name_resolver,
+                            m.stmt,
+                            crate::parser::NameSite::Binding(i as u32),
+                            *n,
+                        )
+                    })
+                })
+                .collect();
+            let overlap = member.names.iter().enumerate().any(|(i, n)| {
+                let spelling = mapped_spelling_of(
+                    ast,
+                    name_resolver,
+                    member.stmt,
+                    crate::parser::NameSite::Binding(i as u32),
+                    *n,
+                );
+                group_spellings.contains(&spelling)
+            });
+            let mentions = rhs_mentions_mapped(ast, member.kept, &group_spellings, resolver);
+            let defines_env = group_spellings.contains(&"_ENV");
+            open && !overlap && !mentions && !defines_env && !expands
+        }
+        None => {
+            if !open || expands {
+                return false;
             }
-            _ => false,
-        };
-        if can_append {
-            if let Some(BlockItem::Merged(members)) = items.last_mut() {
-                members.push(member);
+            if members
+                .iter()
+                .any(|m| m.names.iter().any(|&n| ast.strings.get(n) == "_ENV"))
+            {
+                return false;
             }
-        } else {
-            items.push(BlockItem::Merged(vec![member]));
+            if member
+                .names
+                .iter()
+                .any(|n| members.iter().any(|m| m.names.contains(n)))
+            {
+                return false;
+            }
+            !rhs_mentions_members(ast, member.kept, members)
         }
     }
-    items
+}
+
+/// Stream a block's grouped items without heap allocations for the common case
+/// (no consecutive mergeable `local` statements). Shared by `Printer::block`
+/// and `crate::size::SizeCtx::block_seg` so measured sizes always match printing.
+#[inline]
+pub(crate) fn for_each_block_item<'a>(
+    ast: &'a Ast,
+    statements: &'a [NodeId],
+    name_resolver: Option<&dyn crate::size::SizeNameResolver>,
+    mut emit: impl for<'b> FnMut(BlockItem<'b, 'a>),
+) {
+    let mut first_local: Option<LocalMember<'a>> = None;
+    let mut merged: Vec<LocalMember<'a>> = Vec::new();
+    for &stmt in statements {
+        if is_dead_if_statement(ast, stmt) {
+            continue;
+        }
+        let Node::Local(names, es) = &ast.nodes[stmt as usize] else {
+            if !merged.is_empty() {
+                emit(BlockItem::Merged(&merged));
+                merged.clear();
+            } else if let Some(first) = first_local.take() {
+                emit(BlockItem::Single(first.stmt));
+            }
+            emit(BlockItem::Single(stmt));
+            continue;
+        };
+        let keep = trimmed_nil_rhs_len(ast, names.len(), es, true);
+        let member = LocalMember {
+            stmt,
+            names: names.as_slice(),
+            kept: &es[..keep],
+        };
+        let can_append = if !merged.is_empty() {
+            can_append_local(ast, &merged, member, name_resolver)
+        } else if let Some(ref first) = first_local {
+            can_append_local(ast, std::slice::from_ref(first), member, name_resolver)
+        } else {
+            false
+        };
+        if can_append {
+            if let Some(first) = first_local.take() {
+                merged.push(first);
+            }
+            merged.push(member);
+        } else {
+            if !merged.is_empty() {
+                emit(BlockItem::Merged(&merged));
+                merged.clear();
+            } else if let Some(first) = first_local.take() {
+                emit(BlockItem::Single(first.stmt));
+            }
+            first_local = Some(member);
+        }
+    }
+    if !merged.is_empty() {
+        emit(BlockItem::Merged(&merged));
+    } else if let Some(first) = first_local {
+        emit(BlockItem::Single(first.stmt));
+    }
 }
 
 /// Post-substitution spelling for one identifier occurrence: the
@@ -332,6 +355,7 @@ fn is_dead_if_statement(ast: &Ast, statement: NodeId) -> bool {
 /// unwrapped: parentheses add no value. The printer's render_num
 /// preserves the integer/float subtype, so an integer spelling here is
 /// an integer step in the printed code too.
+#[inline]
 pub(crate) fn is_int_one_step(ast: &Ast, step: NodeId) -> bool {
     let step = match ast.node(step) {
         Node::Paren(inner) => return is_int_one_step(ast, *inner),
@@ -1471,7 +1495,7 @@ impl<'a> Printer<'a> {
     /// name keeps its own statement node and binding index, so its segment
     /// attribution is unchanged; only the repeated `local` keywords and
     /// the between-statement separators disappear.
-    fn merged_local(&mut self, members: &[LocalMember]) -> Fragment<'a> {
+    fn merged_local(&mut self, members: &[LocalMember<'_>]) -> Fragment<'a> {
         let mut name_parts = Vec::new();
         for m in members {
             for (i, n) in m.names.iter().enumerate() {
@@ -1501,21 +1525,45 @@ impl<'a> Printer<'a> {
     fn block(&mut self, id: NodeId) -> Fragment<'a> {
         if let Node::Block(statements) = &self.ast.nodes[id as usize] {
             // Dead-`if` removal and `local` merging are shared with
-            // size measurement via `block_items`.
-            let items = block_items(self.ast, statements, self.name_resolver);
-            let parts = items
-                .into_iter()
-                .map(|item| match item {
-                    BlockItem::Single(stmt) => self.stat(stmt),
-                    BlockItem::Merged(members) => {
-                        if members.len() == 1 {
-                            self.stat(members[0].stmt)
-                        } else {
-                            self.merged_local(&members)
-                        }
+            // size measurement via `for_each_block_item`.
+            let ast = self.ast;
+            let name_resolver = self.name_resolver;
+            let mut parts = Vec::with_capacity(statements.len());
+            if name_resolver.is_some() {
+                enum Grouped<'a> {
+                    Single(NodeId),
+                    Merged(Vec<LocalMember<'a>>),
+                }
+                let mut items: Vec<Grouped<'a>> = Vec::with_capacity(statements.len());
+                for_each_block_item(ast, statements, name_resolver, |item| match item {
+                    BlockItem::Single(stmt) => items.push(Grouped::Single(stmt)),
+                    BlockItem::Merged(members) if members.len() == 1 => {
+                        items.push(Grouped::Single(members[0].stmt));
                     }
-                })
-                .collect::<Vec<_>>();
+                    BlockItem::Merged(members) => items.push(Grouped::Merged(members.to_vec())),
+                });
+                for item in items {
+                    let part = match item {
+                        Grouped::Single(stmt) => self.stat(stmt),
+                        Grouped::Merged(members) => self.merged_local(&members),
+                    };
+                    parts.push(part);
+                }
+            } else {
+                for_each_block_item(ast, statements, None, |item| {
+                    let part = match item {
+                        BlockItem::Single(stmt) => self.stat(stmt),
+                        BlockItem::Merged(members) => {
+                            if members.len() == 1 {
+                                self.stat(members[0].stmt)
+                            } else {
+                                self.merged_local(members)
+                            }
+                        }
+                    };
+                    parts.push(part);
+                });
+            }
             let mut out = Fragment {
                 text: Cow::Owned(String::with_capacity(
                     parts.iter().map(|p| p.text.len()).sum::<usize>() + parts.len(),
@@ -1651,6 +1699,7 @@ fn is_plain_name(s: &str) -> bool {
         && !is_keyword(s)
 }
 
+#[inline]
 pub(crate) fn plain_name_from_string_literal(raw: &str) -> Option<Cow<'_, str>> {
     let bytes = raw.as_bytes();
     if bytes.len() >= 2 && matches!(bytes[0], b'\'' | b'"') && bytes[bytes.len() - 1] == bytes[0] {

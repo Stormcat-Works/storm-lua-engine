@@ -261,12 +261,12 @@ function onCreate() assert(g_savedata.n==7) end"
     Ok(())
 }
 #[test]
-fn matrix_multiply_order_matches_game_binary() -> Result<(), Box<dyn Error>> {
+fn matrix_multiply_order_matches_game() -> Result<(), Box<dyn Error>> {
     let mut addon = Addon::new(AddonConfig {
         environment: storm_lua_spec::environment::EnvironmentProfile::Extended,
         ..Default::default()
     })?;
-    addon.load(&assertion_support::with_assertions(r##"-- 実ゲーム matrix_multiply の挙動で確認した合成式（out[r][i] = Σ b[r][k]・a[k][i]）
+    addon.load(&assertion_support::with_assertions(r##"-- 実ゲーム matrix.multiply の挙動で確認した合成式（out[r][i] = Σ b[r][k]・a[k][i]）
 local function game_mul(a, b)
   local out = {}
   for r = 1, 4 do

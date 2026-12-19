@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::resolver::{
     api_roots, resolve, BindingId, BindingKind, Resolution, ScopeId,
@@ -226,9 +227,7 @@ fn scan_owner(
             }
         }
     }
-    let mut children = Vec::new();
-    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| children.push(child));
-    for child in children {
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
         scan_owner(
             ast,
             res,
@@ -238,7 +237,7 @@ fn scan_owner(
             calls,
             unknown_call_owners,
         );
-    }
+    });
 }
 
 fn read_expression(
@@ -259,11 +258,9 @@ fn read_expression(
             }
         }
     }
-    let mut children = Vec::new();
-    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| children.push(child));
-    for child in children {
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
         read_expression(ast, res, child, assigned, confined, unsafe_bids);
-    }
+    });
 }
 
 fn intersection(sets: &[FastSet<BindingId>]) -> FastSet<BindingId> {
@@ -444,17 +441,16 @@ fn scan_loop_involved(
             out.insert(bid);
         }
     }
-    let mut children = Vec::new();
-    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| children.push(child));
-    for child in children {
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
         scan_loop_involved(ast, res, child, inside_loop, out);
-    }
+    });
 }
 
-pub fn pack_temporary_globals(ast: &mut Ast, root: NodeId) -> PassResult {
-    let source = clone_ast(ast);
-    let res = resolve(&source, root);
-
+fn pack_temporary_globals_with_resolution(
+    source: &Ast,
+    root: NodeId,
+    res: &Resolution,
+) -> Option<(Ast, usize, usize)> {
     let mut function_bodies = FastMap::<ScopeId, NodeId>::default();
     for node in 0..source.nodes.len() as NodeId {
         if let Node::Function(_, _, body) = source.node(node) {
@@ -467,7 +463,7 @@ pub fn pack_temporary_globals(ast: &mut Ast, root: NodeId) -> PassResult {
     let mut loop_involved = FastMap::<ScopeId, FastSet<BindingId>>::default();
     for (scope, body) in &function_bodies {
         let mut bids = FastSet::default();
-        scan_loop_involved(&source, &res, *body, false, &mut bids);
+        scan_loop_involved(source, res, *body, false, &mut bids);
         loop_involved.insert(*scope, bids);
     }
 
@@ -475,8 +471,8 @@ pub fn pack_temporary_globals(ast: &mut Ast, root: NodeId) -> PassResult {
     let mut calls = FastMap::<ScopeId, FastSet<ScopeId>>::default();
     let mut unknown_call_owners = FastSet::<ScopeId>::default();
     scan_owner(
-        &source,
-        &res,
+        source,
+        res,
         root,
         0,
         &mut references,
@@ -508,11 +504,7 @@ pub fn pack_temporary_globals(ast: &mut Ast, root: NodeId) -> PassResult {
         }
     }
     if confined.is_empty() {
-        return PassResult {
-            root,
-            saved: None,
-            details: Some(vec!["packed=0;slots=0".to_string()]),
-        };
+        return None;
     }
 
     let mut unsafe_bids = FastSet::default();
@@ -520,8 +512,8 @@ pub fn pack_temporary_globals(ast: &mut Ast, root: NodeId) -> PassResult {
     for owner in relevant_owners {
         if let Some(body) = function_bodies.get(&owner) {
             let _ = analyze_block(
-                &source,
-                &res,
+                source,
+                res,
                 *body,
                 &FastSet::default(),
                 &confined,
@@ -535,11 +527,7 @@ pub fn pack_temporary_globals(ast: &mut Ast, root: NodeId) -> PassResult {
         .filter(|bid| !unsafe_bids.contains(bid))
         .collect::<FastSet<_>>();
     if temporaries.is_empty() {
-        return PassResult {
-            root,
-            saved: None,
-            details: Some(vec!["packed=0;slots=0".to_string()]),
-        };
+        return None;
     }
 
     // TS iterates resolver.bindings (in BindingId insertion order), then the
@@ -637,7 +625,7 @@ pub fn pack_temporary_globals(ast: &mut Ast, root: NodeId) -> PassResult {
     // assigned by the same Assign statement.
     {
         let mut assign_targets: Vec<Vec<BindingId>> = Vec::new();
-        storm_lua_syntax::ast_utils::walk(&source, root, &mut |id| {
+        storm_lua_syntax::ast_utils::walk(source, root, &mut |id| {
             if let Node::Assign(targets, _) = source.node(id) {
                 let mut bids = Vec::new();
                 for target in targets {
@@ -668,49 +656,101 @@ pub fn pack_temporary_globals(ast: &mut Ast, root: NodeId) -> PassResult {
         }
     }
 
-    let mut colors = FastMap::<BindingId, usize>::default();
-    let mut uncolored = nodes.iter().copied().collect::<FastSet<_>>();
-    while !uncolored.is_empty() {
-        let saturation = |bid: BindingId, colors: &FastMap<BindingId, usize>| {
-            adjacency[&bid]
-                .iter()
-                .filter_map(|neighbor| colors.get(neighbor).copied())
-                .collect::<FastSet<_>>()
-                .len()
-        };
-        let mut options = uncolored.iter().copied().collect::<Vec<_>>();
-        // JS stable sort preserves insertion order on exact ties. `nodes` order is
-        // scratch insertion then temporaries Set insertion; reproduce with position.
-        let position = nodes
-            .iter()
-            .enumerate()
-            .map(|(index, bid)| (*bid, index))
-            .collect::<FastMap<_, _>>();
-        options.sort_by(|a, b| {
-            saturation(*b, &colors)
-                .cmp(&saturation(*a, &colors))
-                .then_with(|| adjacency[b].len().cmp(&adjacency[a].len()))
-                .then_with(|| {
-                    res.bindings[*b as usize]
-                        .freq
-                        .cmp(&res.bindings[*a as usize].freq)
-                })
-                .then_with(|| position[a].cmp(&position[b]))
-        });
-        let bid = options[0];
-        let blocked = adjacency[&bid]
-            .iter()
-            .filter_map(|neighbor| colors.get(neighbor).copied())
-            .collect::<FastSet<_>>();
-        let mut color = 0usize;
-        while blocked.contains(&color) {
-            color += 1;
+    let node_count = nodes.len();
+    let mut bid_to_idx =
+        FastMap::<BindingId, usize>::with_capacity_and_hasher(node_count, Default::default());
+    for (idx, &bid) in nodes.iter().enumerate() {
+        bid_to_idx.insert(bid, idx);
+    }
+    let mut dense_adj: Vec<Vec<usize>> = Vec::with_capacity(node_count);
+    let mut degrees: Vec<usize> = Vec::with_capacity(node_count);
+    let mut freqs: Vec<u32> = Vec::with_capacity(node_count);
+    for &bid in &nodes {
+        let mut neighbors = Vec::with_capacity(adjacency[&bid].len());
+        for &nb in &adjacency[&bid] {
+            if let Some(&nb_idx) = bid_to_idx.get(&nb) {
+                neighbors.push(nb_idx);
+            }
         }
-        colors.insert(bid, color);
-        uncolored.remove(&bid);
+        degrees.push(adjacency[&bid].len());
+        dense_adj.push(neighbors);
+        freqs.push(res.bindings[bid as usize].freq);
     }
 
-    let mut target = clone_ast(&source);
+    let mut colors =
+        FastMap::<BindingId, usize>::with_capacity_and_hasher(node_count, Default::default());
+    let mut colored = vec![false; node_count];
+    let mut saturations = vec![0usize; node_count];
+    // Fast-path bitmask for colors 0..64 plus lazy overflow words for color >= 64.
+    let mut mask_lo = vec![0u64; node_count];
+    let mut mask_hi: Vec<Vec<u64>> = vec![Vec::new(); node_count];
+
+    for _ in 0..node_count {
+        let mut best_idx = usize::MAX;
+        let mut best_sat = 0usize;
+        let mut best_deg = 0usize;
+        let mut best_freq = 0u32;
+        for idx in 0..node_count {
+            if colored[idx] {
+                continue;
+            }
+            let sat = saturations[idx];
+            let deg = degrees[idx];
+            let freq = freqs[idx];
+            let better = best_idx == usize::MAX
+                || sat > best_sat
+                || (sat == best_sat && (deg > best_deg || (deg == best_deg && freq > best_freq)));
+            // Ties on (sat, deg, freq) preserve lower `idx` (original insertion order).
+            if better {
+                best_idx = idx;
+                best_sat = sat;
+                best_deg = deg;
+                best_freq = freq;
+            }
+        }
+        let color = if mask_lo[best_idx] != u64::MAX {
+            mask_lo[best_idx].trailing_ones() as usize
+        } else {
+            let hi = &mask_hi[best_idx];
+            let mut found = 64 + hi.len() * 64;
+            for (word_idx, &word) in hi.iter().enumerate() {
+                if word != u64::MAX {
+                    found = 64 + word_idx * 64 + word.trailing_ones() as usize;
+                    break;
+                }
+            }
+            found
+        };
+        colored[best_idx] = true;
+        colors.insert(nodes[best_idx], color);
+        for &nb in &dense_adj[best_idx] {
+            if colored[nb] {
+                continue;
+            }
+            let added = if color < 64 {
+                let bit = 1u64 << color;
+                let was_set = (mask_lo[nb] & bit) != 0;
+                mask_lo[nb] |= bit;
+                !was_set
+            } else {
+                let hi_bit = color - 64;
+                let word_idx = hi_bit / 64;
+                let bit = 1u64 << (hi_bit % 64);
+                let hi = &mut mask_hi[nb];
+                if hi.len() <= word_idx {
+                    hi.resize(word_idx + 1, 0);
+                }
+                let was_set = (hi[word_idx] & bit) != 0;
+                hi[word_idx] |= bit;
+                !was_set
+            };
+            if added {
+                saturations[nb] += 1;
+            }
+        }
+    }
+
+    let mut target = clone_ast(source);
     // One transformation code string for every rewritten name in this pass.
     // The plain rewrite API would otherwise allocate a fresh code string
     // per node; the recorded origins are identical either way.
@@ -748,11 +788,49 @@ pub fn pack_temporary_globals(ast: &mut Ast, root: NodeId) -> PassResult {
         }
     }
     let slots = colors.values().copied().collect::<FastSet<_>>().len();
-    *ast = target;
-    PassResult {
-        root,
-        saved: None,
-        details: Some(vec![format!("packed={};slots={slots}", temporaries.len())]),
+    Some((target, temporaries.len(), slots))
+}
+
+pub fn pack_temporary_globals(ast: &mut Ast, root: NodeId) -> PassResult {
+    let source = clone_ast(ast);
+    let res = resolve(&source, root);
+    if let Some((target, packed, slots)) =
+        pack_temporary_globals_with_resolution(&source, root, &res)
+    {
+        *ast = target;
+        PassResult {
+            root,
+            saved: None,
+            details: Some(vec![format!("packed={packed};slots={slots}")]),
+        }
+    } else {
+        PassResult {
+            root,
+            saved: None,
+            details: Some(vec!["packed=0;slots=0".to_string()]),
+        }
+    }
+}
+
+pub(crate) fn pack_temporary_globals_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if let Some((target, packed, slots)) =
+        pack_temporary_globals_with_resolution(source, root, cache.resolution())
+    {
+        CachedPassOutcome::Replaced {
+            ast: target,
+            result: PassResult {
+                root,
+                saved: None,
+                details: Some(vec![format!("packed={packed};slots={slots}")]),
+            },
+        }
+    } else {
+        CachedPassOutcome::Unchanged {
+            saved: None,
+            details: Some(vec!["packed=0;slots=0".to_string()]),
+        }
     }
 }
 

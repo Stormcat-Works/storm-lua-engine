@@ -1582,13 +1582,18 @@ impl SharedInput {
         root: NodeId,
         facts: InputFacts,
         capture_call_ids: bool,
+        known_closed_key_space: Option<bool>,
     ) -> Self {
+        let closed_key_space = std::cell::OnceCell::new();
+        if let Some(known) = known_closed_key_space {
+            let _ = closed_key_space.set(known);
+        }
         Self {
             input,
             root,
             facts,
             capture_call_ids,
-            closed_key_space: std::cell::OnceCell::new(),
+            closed_key_space,
             chunk_locals: std::cell::OnceCell::new(),
             analysis: std::cell::OnceCell::new(),
         }
@@ -1601,7 +1606,7 @@ impl SharedInput {
 
     fn from_input_with_capture(input: Ast, root: NodeId, capture_call_ids: bool) -> Self {
         let facts = InputFacts::compute(&input, root);
-        Self::new_with_capture(input, root, facts, capture_call_ids)
+        Self::new_with_capture(input, root, facts, capture_call_ids, None)
     }
 
     fn facts(&self) -> &InputFacts {
@@ -1686,19 +1691,38 @@ pub(crate) fn has_eligible_draws(ast: &Ast, root: NodeId) -> bool {
 }
 
 pub(crate) fn record_variants(ast: &Ast, root: NodeId, rename: bool) -> Vec<(Ast, PassResult)> {
-    record_variants_tagged_impl(ast, root, rename, false)
+    record_variants_with_closed_gate(ast, root, rename, None)
+}
+
+pub(crate) fn record_variants_with_closed_gate(
+    ast: &Ast,
+    root: NodeId,
+    rename: bool,
+    known_closed_key_space: Option<bool>,
+) -> Vec<(Ast, PassResult)> {
+    record_variants_tagged_impl(ast, root, rename, false, known_closed_key_space)
         .0
         .into_iter()
         .map(|(_, variant_ast, res)| (variant_ast, res))
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn record_variants_tagged(
     ast: &Ast,
     root: NodeId,
     rename: bool,
 ) -> (Vec<(DrawVariantKind, Ast, PassResult)>, DrawReplayCache) {
-    record_variants_tagged_impl(ast, root, rename, true)
+    record_variants_tagged_with_closed_gate(ast, root, rename, None)
+}
+
+pub(crate) fn record_variants_tagged_with_closed_gate(
+    ast: &Ast,
+    root: NodeId,
+    rename: bool,
+    known_closed_key_space: Option<bool>,
+) -> (Vec<(DrawVariantKind, Ast, PassResult)>, DrawReplayCache) {
+    record_variants_tagged_impl(ast, root, rename, true, known_closed_key_space)
 }
 
 fn record_variants_tagged_impl(
@@ -1706,6 +1730,7 @@ fn record_variants_tagged_impl(
     root: NodeId,
     rename: bool,
     for_replay: bool,
+    known_closed_key_space: Option<bool>,
 ) -> (Vec<(DrawVariantKind, Ast, PassResult)>, DrawReplayCache) {
     // Most onTick programs contain no eligible drawing input. Do not pay
     // for several resolvers, planners and final cleanups on that path.
@@ -1725,7 +1750,8 @@ fn record_variants_tagged_impl(
         );
     }
     let mut shared_costs = BTreeMap::<Shape, usize>::new();
-    let input = SharedInput::new_with_capture(ast.clone(), root, facts, for_replay);
+    let input =
+        SharedInput::new_with_capture(ast.clone(), root, facts, for_replay, known_closed_key_space);
     let mut cache = DrawReplayCache::default();
 
     let mut legacy = ast.clone();

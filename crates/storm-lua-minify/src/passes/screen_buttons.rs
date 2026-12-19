@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use crate::scope_rename::measure_renamed_size;
 use storm_lua_analysis::effects::EffectAnalyzer;
@@ -325,22 +326,17 @@ fn safe_helper_site(
     true
 }
 
-pub fn outline_screen_buttons(ast: &mut Ast, root: NodeId, aggressive: bool) -> PassResult {
-    if !aggressive || !matches!(ast.node(root), Node::Block(_)) {
-        return PassResult {
-            root,
-            saved: None,
-            details: Some(vec!["outlined=0;considered=0".into()]),
-        };
-    }
-    let source = clone_ast(ast);
-    let res = resolve(&source, root);
-    let analyzer = EffectAnalyzer::new(&source, &res, root, true);
-    let sites = collect_sites(&source, root, &res, &analyzer);
+fn outline_screen_buttons_with_analysis(
+    source: &Ast,
+    root: NodeId,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+) -> (Option<(Ast, usize)>, usize) {
+    let sites = collect_sites(source, root, res, analyzer);
     let mut groups: HashMap<String, Vec<Site>> = HashMap::new();
     let mut order = Vec::new();
     for site in sites {
-        if !safe_helper_site(&source, &res, &analyzer, &site) {
+        if !safe_helper_site(source, res, analyzer, &site) {
             continue;
         }
         if !groups.contains_key(&site.key) {
@@ -348,7 +344,10 @@ pub fn outline_screen_buttons(ast: &mut Ast, root: NodeId, aggressive: bool) -> 
         }
         groups.entry(site.key.clone()).or_default().push(site);
     }
-    let baseline = renamed_size(&source, root);
+    if !groups.values().any(|g| g.len() >= 3) {
+        return (None, 0);
+    }
+    let baseline = renamed_size(source, root);
     let mut best: Option<(Ast, usize, usize)> = None;
     let mut considered = 0;
     for key in order {
@@ -366,19 +365,19 @@ pub fn outline_screen_buttons(ast: &mut Ast, root: NodeId, aggressive: bool) -> 
                     Node::Num(_) | Node::Str(_) | Node::Bool(_) | Node::Nil
                 )
             });
-            let mut candidate = clone_ast(&source);
+            let mut candidate = clone_ast(source);
             let helper = candidate.strings.fresh("__stormmin_screen_button");
             let xs = candidate.strings.fresh("__stormmin_button_x");
             let ys = candidate.strings.fresh("__stormmin_button_y");
             let label = candidate.strings.fresh("__stormmin_button_label");
             let value = candidate.strings.fresh("__stormmin_button_value");
             let active_name = candidate.strings.fresh("__stormmin_button_active");
-            let x_key = expr_key(&source, &res, first.x);
-            let y_key = expr_key(&source, &res, first.y);
+            let x_key = expr_key(source, res, first.x);
+            let y_key = expr_key(source, res, first.y);
             let hit = replace_xy(
                 &mut candidate,
-                &source,
-                &res,
+                source,
+                res,
                 first.hit,
                 &x_key,
                 &y_key,
@@ -478,7 +477,7 @@ pub fn outline_screen_buttons(ast: &mut Ast, root: NodeId, aggressive: bool) -> 
                     super::origins::derive(
                         &mut candidate,
                         id,
-                        &source,
+                        source,
                         inputs,
                         "screen-button-outlining",
                     );
@@ -521,7 +520,7 @@ pub fn outline_screen_buttons(ast: &mut Ast, root: NodeId, aggressive: bool) -> 
                         super::origins::derive(
                             &mut candidate,
                             call,
-                            &source,
+                            source,
                             &[statements[i], statements[i + 1]],
                             "screen-button-invocation",
                         );
@@ -529,7 +528,7 @@ pub fn outline_screen_buttons(ast: &mut Ast, root: NodeId, aggressive: bool) -> 
                         super::origins::derive(
                             &mut candidate,
                             stmt,
-                            &source,
+                            source,
                             &[statements[i], statements[i + 1]],
                             "screen-button-invocation",
                         );
@@ -557,7 +556,25 @@ pub fn outline_screen_buttons(ast: &mut Ast, root: NodeId, aggressive: bool) -> 
             }
         }
     }
-    if let Some((candidate, _, count)) = best {
+    (
+        best.map(|(candidate, _, count)| (candidate, count)),
+        considered,
+    )
+}
+
+pub fn outline_screen_buttons(ast: &mut Ast, root: NodeId, aggressive: bool) -> PassResult {
+    if !aggressive || !matches!(ast.node(root), Node::Block(_)) {
+        return PassResult {
+            root,
+            saved: None,
+            details: Some(vec!["outlined=0;considered=0".into()]),
+        };
+    }
+    let source = clone_ast(ast);
+    let res = resolve(&source, root);
+    let analyzer = EffectAnalyzer::new(&source, &res, root, true);
+    let (best, considered) = outline_screen_buttons_with_analysis(&source, root, &res, &analyzer);
+    if let Some((candidate, count)) = best {
         *ast = candidate;
         PassResult {
             root,
@@ -567,6 +584,37 @@ pub fn outline_screen_buttons(ast: &mut Ast, root: NodeId, aggressive: bool) -> 
     } else {
         PassResult {
             root,
+            saved: None,
+            details: Some(vec![format!("outlined=0;considered={considered}")]),
+        }
+    }
+}
+
+pub(crate) fn outline_screen_buttons_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !aggressive || !matches!(source.node(root), Node::Block(_)) {
+        return CachedPassOutcome::Unchanged {
+            saved: None,
+            details: Some(vec!["outlined=0;considered=0".into()]),
+        };
+    }
+    let (best, considered) =
+        outline_screen_buttons_with_analysis(source, root, cache.resolution(), cache.effects());
+    if let Some((candidate, count)) = best {
+        CachedPassOutcome::Replaced {
+            ast: candidate,
+            result: PassResult {
+                root,
+                saved: None,
+                details: Some(vec![format!("outlined={count};considered={considered}")]),
+            },
+        }
+    } else {
+        CachedPassOutcome::Unchanged {
             saved: None,
             details: Some(vec![format!("outlined=0;considered={considered}")]),
         }

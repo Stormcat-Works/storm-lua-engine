@@ -2,10 +2,11 @@
 
 use std::collections::HashSet;
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use crate::scope_rename::measure_renamed_size;
 use storm_lua_analysis::effects::{empty_effects, EffectAnalyzer};
-use storm_lua_analysis::resolver::resolve;
+use storm_lua_analysis::resolver::{resolve, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId};
 
 #[derive(Clone, Copy)]
@@ -196,6 +197,33 @@ fn apply_site(ast: &mut Ast, site: Site) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn hoist_else_defaults_round(
+    source: &Ast,
+    root: NodeId,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    considered: &mut usize,
+) -> Option<Ast> {
+    let sites = find_sites(source, res, analyzer, root);
+    if sites.is_empty() {
+        return None;
+    }
+    let baseline = measured(source, root);
+    let mut best: Option<(Ast, usize)> = None;
+    for site in sites {
+        *considered += 1;
+        let mut candidate = clone_ast(source);
+        if apply_site(&mut candidate, site).is_err() {
+            continue;
+        }
+        let size = measured(&candidate, root);
+        if size < baseline && best.as_ref().is_none_or(|entry| size < entry.1) {
+            best = Some((candidate, size));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
 pub fn hoist_else_defaults_with_options(
     ast: &mut Ast,
     root: NodeId,
@@ -216,21 +244,9 @@ pub fn hoist_else_defaults_with_options(
         let source = clone_ast(ast);
         let res = resolve(&source, root);
         let analyzer = EffectAnalyzer::new(&source, &res, root, true);
-        let sites = find_sites(&source, &res, &analyzer, root);
-        let baseline = measured(&source, root);
-        let mut best: Option<(Ast, usize)> = None;
-        for site in sites {
-            considered += 1;
-            let mut candidate = clone_ast(&source);
-            if apply_site(&mut candidate, site).is_err() {
-                continue;
-            }
-            let size = measured(&candidate, root);
-            if size < baseline && best.as_ref().is_none_or(|entry| size < entry.1) {
-                best = Some((candidate, size));
-            }
-        }
-        let Some((candidate, _)) = best else {
+        let Some(candidate) =
+            hoist_else_defaults_round(&source, root, &res, &analyzer, &mut considered)
+        else {
             break;
         };
         *ast = candidate;
@@ -246,6 +262,63 @@ pub fn hoist_else_defaults_with_options(
                 format!("hoisted={hoisted}"),
                 format!("considered={considered}"),
             ])
+        },
+    }
+}
+
+pub(crate) fn hoist_else_defaults_with_options_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+    max_rounds: usize,
+) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !aggressive || max_rounds == 0 {
+        return CachedPassOutcome::unchanged();
+    }
+    let mut considered = 0usize;
+    let Some(mut work) = hoist_else_defaults_round(
+        source,
+        root,
+        cache.resolution(),
+        cache.effects(),
+        &mut considered,
+    ) else {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: if considered == 0 {
+                None
+            } else {
+                Some(vec![
+                    "hoisted=0".to_string(),
+                    format!("considered={considered}"),
+                ])
+            },
+        };
+    };
+    let original = measured(source, root);
+    let mut hoisted = 1usize;
+    for _ in 1..max_rounds {
+        let res = resolve(&work, root);
+        let analyzer = EffectAnalyzer::new(&work, &res, root, true);
+        let Some(candidate) =
+            hoist_else_defaults_round(&work, root, &res, &analyzer, &mut considered)
+        else {
+            break;
+        };
+        work = candidate;
+        hoisted += 1;
+    }
+    let after = measured(&work, root);
+    CachedPassOutcome::Replaced {
+        ast: work,
+        result: PassResult {
+            root,
+            saved: Some(original.saturating_sub(after) as u64),
+            details: Some(vec![
+                format!("hoisted={hoisted}"),
+                format!("considered={considered}"),
+            ]),
         },
     }
 }

@@ -4,6 +4,7 @@
 //! folding and equivalent trailing-argument omission both depend on the exact
 //! same folding semantics.
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use std::collections::HashSet;
 use storm_lua_analysis::effects::EffectAnalyzer;
@@ -780,6 +781,43 @@ fn original_child_movable(
     }
 }
 
+fn static_un_op(op: &str) -> std::borrow::Cow<'static, str> {
+    match op {
+        "-" => std::borrow::Cow::Borrowed("-"),
+        "not" => std::borrow::Cow::Borrowed("not"),
+        "#" => std::borrow::Cow::Borrowed("#"),
+        "~" => std::borrow::Cow::Borrowed("~"),
+        other => std::borrow::Cow::Owned(other.to_string()),
+    }
+}
+
+fn static_bin_op(op: &str) -> std::borrow::Cow<'static, str> {
+    match op {
+        "+" => std::borrow::Cow::Borrowed("+"),
+        "-" => std::borrow::Cow::Borrowed("-"),
+        "*" => std::borrow::Cow::Borrowed("*"),
+        "/" => std::borrow::Cow::Borrowed("/"),
+        "//" => std::borrow::Cow::Borrowed("//"),
+        "^" => std::borrow::Cow::Borrowed("^"),
+        "%" => std::borrow::Cow::Borrowed("%"),
+        "&" => std::borrow::Cow::Borrowed("&"),
+        "~" => std::borrow::Cow::Borrowed("~"),
+        "|" => std::borrow::Cow::Borrowed("|"),
+        ">>" => std::borrow::Cow::Borrowed(">>"),
+        "<<" => std::borrow::Cow::Borrowed("<<"),
+        ".." => std::borrow::Cow::Borrowed(".."),
+        "<" => std::borrow::Cow::Borrowed("<"),
+        "<=" => std::borrow::Cow::Borrowed("<="),
+        ">" => std::borrow::Cow::Borrowed(">"),
+        ">=" => std::borrow::Cow::Borrowed(">="),
+        "==" => std::borrow::Cow::Borrowed("=="),
+        "~=" => std::borrow::Cow::Borrowed("~="),
+        "and" => std::borrow::Cow::Borrowed("and"),
+        "or" => std::borrow::Cow::Borrowed("or"),
+        other => std::borrow::Cow::Owned(other.to_string()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fold_node(
     source: &Ast,
@@ -792,9 +830,11 @@ fn fold_node(
     tolerance: NumericTolerance,
     fold_nonportable_math: bool,
     shared: &FoldSharedFacts,
+    mutated_nodes: &mut [bool],
 ) {
     let mut evidence = None;
-    fold_node_inner(
+    let was_mutated = mutated_nodes[node as usize];
+    let did_mutate = fold_node_inner(
         source,
         target,
         resolution,
@@ -805,8 +845,23 @@ fn fold_node(
         tolerance,
         fold_nonportable_math,
         shared,
+        mutated_nodes,
         &mut evidence,
     );
+    if !was_mutated && !did_mutate {
+        if !statement_calls.is_empty()
+            && !matches!(target.node(node), Node::Call(..))
+            && statement_calls.contains(&node)
+        {
+            target.nodes[node as usize] = source.node(node).clone();
+            mutated_nodes[node as usize] = true;
+            target
+                .nodes
+                .derive_from_with_code(node, &source.nodes, node, &fold_code());
+        }
+        return;
+    }
+    mutated_nodes[node as usize] = true;
     // A statement call folded into a non-call would print as a bare
     // expression statement and fail to reparse, whatever inner step
     // produced it (builtin math folding, string.format folding, or any
@@ -857,10 +912,10 @@ fn fold_node_inner(
     tolerance: NumericTolerance,
     fold_nonportable_math: bool,
     shared: &FoldSharedFacts,
+    mutated_nodes: &mut [bool],
     evidence: &mut Option<storm_lua_syntax::explanation::OptimizationReason>,
-) {
-    let original = source.node(node).clone();
-    let (mapped, _) = storm_lua_syntax::ast_utils::map_children(&original, &mut |child| {
+) -> bool {
+    storm_lua_syntax::ast_utils::for_each_child(source, node, &mut |child| {
         fold_node(
             source,
             target,
@@ -872,24 +927,31 @@ fn fold_node_inner(
             tolerance,
             fold_nonportable_math,
             shared,
+            mutated_nodes,
         );
-        child
     });
-    target
-        .nodes
-        .rewrite(node, mapped, "literal-folding-traversal");
+    if mutated_nodes[node as usize] {
+        target
+            .nodes
+            .rewrite(node, source.node(node).clone(), "literal-folding-traversal");
+    }
 
-    if let Node::Num(v) = target.node(node).clone() {
+    let original = source.node(node);
+
+    if let Node::Num(v) = target.node(node) {
         // render_num borrows the input for already-canonical literals; writing
         // the same text back would needlessly clear this node's origin slot
         // (and allocate a duplicate string) before finish_rewrite restores it.
-        let rendered = storm_lua_syntax::print::render_num(&v);
-        if *rendered != *v {
-            target.nodes[node as usize] = Node::Num(rendered.into_owned().into());
+        let rendered = storm_lua_syntax::print::render_num(v);
+        if *rendered != **v {
+            let owned: std::sync::Arc<str> = rendered.into_owned().into();
+            target.nodes[node as usize] = Node::Num(owned);
+            return true;
         }
+        return false;
     }
 
-    if let Node::Paren(inner) = target.node(node).clone() {
+    if let Node::Paren(inner) = *target.node(node) {
         if matches!(
             target.node(inner),
             Node::Name(_)
@@ -903,63 +965,113 @@ fn fold_node_inner(
                 | Node::Table(_)
         ) {
             target.nodes[node as usize] = target.node(inner).clone();
-            return;
+            return true;
         }
+        return false;
     }
 
-    // string.format("%0Nd", integer)
-    if let Node::Call(function, args, None) = target.node(node).clone() {
-        let original_function = match original {
+    if let Node::Call(function, _, None) = target.node(node) {
+        let function = *function;
+        let original_function = match *original {
             Node::Call(f, _, None) => f,
             _ => function,
         };
-        if analyzer
-            .resolve_builtin_reference(original_function)
-            .as_deref()
-            == Some("string.format")
-            && args.len() == 2
-        {
-            if let (Node::Str(format), Node::Num(value)) =
-                (target.node(args[0]).clone(), target.node(args[1]).clone())
-            {
-                let Some(decoded) = decode_lua_string(&format) else {
-                    return;
+        if let Some(builtin) = analyzer.resolve_builtin_reference(original_function) {
+            if builtin == "string.format" {
+                let pair = match target.node(node) {
+                    Node::Call(_, args, None) if args.len() == 2 => Some((args[0], args[1])),
+                    _ => None,
                 };
-                if decoded.starts_with("%0") && decoded.ends_with('d') {
-                    let width_text = &decoded[2..decoded.len() - 1];
-                    if !width_text.is_empty()
-                        // Lua 5.3 permits at most two width digits.
-                        && width_text.len() <= 2
-                        && !width_text.starts_with('0')
-                        && width_text.chars().all(|c| c.is_ascii_digit())
+                if let Some((arg0, arg1)) = pair {
+                    if let (Node::Str(format), Node::Num(value)) =
+                        (target.node(arg0), target.node(arg1))
                     {
-                        if let Ok(width) = width_text.parse::<usize>() {
-                            let number = num_val(&value);
-                            if number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_991.0 {
-                                let integer = number as i64;
-                                let sign = if integer < 0 { "-" } else { "" };
-                                let abs = integer.unsigned_abs().to_string();
-                                let zeros = width.saturating_sub(sign.len() + abs.len());
-                                if sign.len() + abs.len() + zeros + 2 >= measure_expr(target, node)
-                                {
-                                    return;
+                        let Some(decoded) = decode_lua_string(format) else {
+                            return false;
+                        };
+                        if decoded.starts_with("%0") && decoded.ends_with('d') {
+                            let width_text = &decoded[2..decoded.len() - 1];
+                            if !width_text.is_empty()
+                                // Lua 5.3 permits at most two width digits.
+                                && width_text.len() <= 2
+                                && !width_text.starts_with('0')
+                                && width_text.chars().all(|c| c.is_ascii_digit())
+                            {
+                                if let Ok(width) = width_text.parse::<usize>() {
+                                    let number = num_val(value);
+                                    if number.fract() == 0.0
+                                        && number.abs() <= 9_007_199_254_740_991.0
+                                    {
+                                        let integer = number as i64;
+                                        let sign = if integer < 0 { "-" } else { "" };
+                                        let abs = integer.unsigned_abs().to_string();
+                                        let zeros = width.saturating_sub(sign.len() + abs.len());
+                                        if sign.len() + abs.len() + zeros + 2
+                                            >= measure_expr(target, node)
+                                        {
+                                            return false;
+                                        }
+                                        let formatted = format!("{sign}{}{abs}", "0".repeat(zeros));
+                                        let candidate =
+                                            target.push(Node::Str(quote_lua(&formatted).into()));
+                                        if measure_expr(target, candidate)
+                                            < measure_expr(target, node)
+                                        {
+                                            target.nodes[node as usize] =
+                                                target.node(candidate).clone();
+                                            return true;
+                                        }
+                                    }
                                 }
-                                let formatted = format!("{sign}{}{abs}", "0".repeat(zeros));
-                                let candidate =
-                                    target.push(Node::Str(quote_lua(&formatted).into()));
-                                if measure_expr(target, candidate) < measure_expr(target, node) {
-                                    target.nodes[node as usize] = target.node(candidate).clone();
-                                    return;
-                                }
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+            let nonportable_math = matches!(
+                builtin.as_str(),
+                "math.sqrt" | "math.sin" | "math.cos" | "math.tan" | "math.atan"
+            );
+            if builtin.starts_with("math.") && (fold_nonportable_math || !nonportable_math) {
+                let values: Option<Vec<Literal>> = match target.node(node) {
+                    Node::Call(_, args, None) => {
+                        if args.iter().all(|a| literal_value(target, *a).is_some()) {
+                            #[expect(
+                                clippy::unwrap_used,
+                                reason = "The preceding all-arguments literal check applies to the same immutable target arena"
+                            )]
+                            Some(
+                                args.iter()
+                                    .map(|a| literal_value(target, *a).unwrap())
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(values) = values {
+                    if let Some(value) = eval_math(&builtin, &values) {
+                        if let Some(candidate) =
+                            aggressive_literal_node(target, value, aggressive, tolerance)
+                        {
+                            if measure_expr(target, candidate) <= measure_expr(target, node) {
+                                target.nodes[node as usize] = target.node(candidate).clone();
+                                return true;
                             }
                         }
                     }
                 }
             }
         }
+        return false;
     }
 
-    if let Node::Un(op, expression) = target.node(node).clone() {
+    if let Node::Un(op, expression) = target.node(node) {
+        let op = static_un_op(op);
+        let expression = *expression;
         if let Some(operand_value) = literal_value(target, expression) {
             let operand_fact = target
                 .nodes
@@ -984,7 +1096,7 @@ fn fold_node_inner(
                                     (
                                         "operator",
                                         storm_lua_syntax::explanation::DecisionFactValue::Borrowed(
-                                            op.as_str(),
+                                            op.as_ref(),
                                         ),
                                     ),
                                     (
@@ -1030,28 +1142,32 @@ fn fold_node_inner(
                         );
                     }
                     target.nodes[node as usize] = target.node(candidate).clone();
-                    return;
+                    return true;
                 }
             }
         }
         if op == "-" {
-            if let Node::Un(inner, value) = target.node(expression).clone() {
+            if let Node::Un(inner, value) = target.node(expression) {
+                let value = *value;
                 if inner == "-" && is_guaranteed_single_number(target, value) {
                     target.nodes[node as usize] = target.node(value).clone();
-                    return;
+                    return true;
                 }
             }
         }
         // `not not x` is a boolean conversion, not an identity operation.
         // Literal operands were already folded above; dynamic values must
         // retain both operators.
+        return false;
     }
 
-    if let Node::Bin(op, left, right) = target.node(node).clone() {
+    if let Node::Bin(op, left, right) = target.node(node) {
+        let op = static_bin_op(op);
+        let (left, right) = (*left, *right);
         if let Some(candidate) = boolean_coercion(target, node) {
             if measure_expr(target, candidate) < measure_expr(target, node) {
                 target.nodes[node as usize] = target.node(candidate).clone();
-                return;
+                return true;
             }
         }
         let a = literal_value(target, left);
@@ -1078,7 +1194,7 @@ fn fold_node_inner(
                                             (
                                                 "operator",
                                                 storm_lua_syntax::explanation::DecisionFactValue::Borrowed(
-                                                    op.as_str(),
+                                                    op.as_ref(),
                                                 ),
                                             ),
                                             (
@@ -1144,7 +1260,7 @@ fn fold_node_inner(
                                 );
                             }
                             target.nodes[node as usize] = target.node(candidate).clone();
-                            return;
+                            return true;
                         }
                     }
                 }
@@ -1166,7 +1282,7 @@ fn fold_node_inner(
                 } else {
                     target.nodes[node as usize] = target.node(selected).clone();
                 }
-                return;
+                return true;
             }
         }
         if op == "or" {
@@ -1179,24 +1295,24 @@ fn fold_node_inner(
                 } else {
                     target.nodes[node as usize] = target.node(selected).clone();
                 }
-                return;
+                return true;
             }
         }
         if aggressive {
             if let Some(candidate) = modulo_bit_test(target, node) {
                 if measure_expr(target, candidate) < measure_expr(target, node) {
                     target.nodes[node as usize] = target.node(candidate).clone();
-                    return;
+                    return true;
                 }
             }
         }
         if aggressive
-            && matches!(op.as_str(), "+" | "-")
+            && matches!(op.as_ref(), "+" | "-")
             && matches!(a, Some(Literal::Int(_) | Literal::Num(_)))
             && is_zero(target, right)
         {
             target.nodes[node as usize] = target.node(left).clone();
-            return;
+            return true;
         }
         if aggressive
             && op == "+"
@@ -1204,19 +1320,19 @@ fn fold_node_inner(
             && is_zero(target, left)
         {
             target.nodes[node as usize] = target.node(right).clone();
-            return;
+            return true;
         }
         if aggressive && op == "-" && matches!(a, Some(Literal::Int(0))) {
             let r = without_parens(target, right);
             if let Node::Un(inner, value) = target.node(r).clone() {
                 if inner == "-" && is_guaranteed_single_integer(target, value) {
                     target.nodes[node as usize] = target.node(value).clone();
-                    return;
+                    return true;
                 }
             }
             if is_guaranteed_single_integer(target, right) {
                 target.nodes[node as usize] = Node::Un("-".into(), right);
-                return;
+                return true;
             }
         }
         if aggressive
@@ -1225,7 +1341,7 @@ fn fold_node_inner(
             && is_one(target, right)
         {
             target.nodes[node as usize] = target.node(left).clone();
-            return;
+            return true;
         }
         if aggressive
             && op == "*"
@@ -1233,7 +1349,7 @@ fn fold_node_inner(
             && is_one(target, left)
         {
             target.nodes[node as usize] = target.node(right).clone();
-            return;
+            return true;
         }
         if aggressive
             && op == "/"
@@ -1241,7 +1357,7 @@ fn fold_node_inner(
             && is_one(target, right)
         {
             target.nodes[node as usize] = target.node(left).clone();
-            return;
+            return true;
         }
         if aggressive && op == "*" {
             let l = without_parens(target, left);
@@ -1274,7 +1390,7 @@ fn fold_node_inner(
                         let candidate = target.push(Node::Bin("/".into(), value, d));
                         if measure_expr(target, candidate) < measure_expr(target, node) {
                             target.nodes[node as usize] = target.node(candidate).clone();
-                            return;
+                            return true;
                         }
                     }
                 }
@@ -1283,7 +1399,7 @@ fn fold_node_inner(
                 (
                     l,
                     right,
-                    match &original {
+                    match original {
                         Node::Bin(_, _, r) => *r,
                         _ => right,
                     },
@@ -1291,7 +1407,7 @@ fn fold_node_inner(
                 (
                     r,
                     left,
-                    match &original {
+                    match original {
                         Node::Bin(_, l, _) => *l,
                         _ => left,
                     },
@@ -1311,7 +1427,8 @@ fn fold_node_inner(
                 if shared.has_metatable && !is_guaranteed_single_number(target, value) {
                     continue;
                 }
-                if let Node::Bin(frac_op, numerator, divisor) = target.node(fraction).clone() {
+                if let Node::Bin(frac_op, numerator, divisor) = target.node(fraction) {
+                    let (numerator, divisor) = (*numerator, *divisor);
                     if frac_op == "/"
                         && is_one(target, numerator)
                         && original_child_movable(analyzer, source, target, original_value, value)
@@ -1319,14 +1436,14 @@ fn fold_node_inner(
                         if let Some(candidate) = divide_by_literal(target, value, divisor) {
                             if measure_expr(target, candidate) < measure_expr(target, node) {
                                 target.nodes[node as usize] = target.node(candidate).clone();
-                                return;
+                                return true;
                             }
                         }
                     }
                 }
             }
         }
-        let (orig_left, orig_right) = match &original {
+        let (orig_left, orig_right) = match original {
             Node::Bin(_, l, r) => (*l, *r),
             _ => (left, right),
         };
@@ -1337,7 +1454,7 @@ fn fold_node_inner(
             && original_child_movable(analyzer, source, target, orig_left, left)
         {
             target.nodes[node as usize] = target.node(right).clone();
-            return;
+            return true;
         }
         if aggressive
             && op == "*"
@@ -1346,7 +1463,7 @@ fn fold_node_inner(
             && original_child_movable(analyzer, source, target, orig_right, right)
         {
             target.nodes[node as usize] = target.node(left).clone();
-            return;
+            return true;
         }
         if aggressive
             && op == "-"
@@ -1355,7 +1472,7 @@ fn fold_node_inner(
             && original_child_movable(analyzer, source, target, orig_left, left)
         {
             target.nodes[node as usize] = Node::Num("0".into());
-            return;
+            return true;
         }
         if aggressive && op == "+" {
             if let Node::Bin(mul_op, neg, term) = target.node(right).clone() {
@@ -1374,7 +1491,7 @@ fn fold_node_inner(
                             let candidate = target.push(Node::Bin("*".into(), left, sub));
                             if measure_expr(target, candidate) < measure_expr(target, node) {
                                 target.nodes[node as usize] = target.node(candidate).clone();
-                                return;
+                                return true;
                             }
                         }
                     }
@@ -1399,7 +1516,7 @@ fn fold_node_inner(
                                     {
                                         target.nodes[node as usize] =
                                             target.node(candidate).clone();
-                                        return;
+                                        return true;
                                     }
                                 }
                             }
@@ -1417,7 +1534,7 @@ fn fold_node_inner(
                             let candidate = target.push(Node::Bin("or".into(), left, yes));
                             if measure_expr(target, candidate) < measure_expr(target, node) {
                                 target.nodes[node as usize] = target.node(candidate).clone();
-                                return;
+                                return true;
                             }
                         }
                     }
@@ -1441,7 +1558,7 @@ fn fold_node_inner(
                     let candidate = target.push(Node::Bin("and".into(), ac, alternatives));
                     if measure_expr(target, candidate) < measure_expr(target, node) {
                         target.nodes[node as usize] = target.node(candidate).clone();
-                        return;
+                        return true;
                     }
                 }
             }
@@ -1449,45 +1566,12 @@ fn fold_node_inner(
         if op == "+" && !shared.has_metatable {
             if let Some(positive) = positive_term(target, right) {
                 target.nodes[node as usize] = Node::Bin("-".into(), left, positive);
-                return;
+                return true;
             }
         }
     }
 
-    if let Node::Call(function, args, None) = target.node(node).clone() {
-        let original_function = match original {
-            Node::Call(f, _, None) => f,
-            _ => function,
-        };
-        if args.iter().all(|a| literal_value(target, *a).is_some()) {
-            if let Some(builtin) = analyzer.resolve_builtin_reference(original_function) {
-                let nonportable_math = matches!(
-                    builtin.as_str(),
-                    "math.sqrt" | "math.sin" | "math.cos" | "math.tan" | "math.atan"
-                );
-                if builtin.starts_with("math.") && (fold_nonportable_math || !nonportable_math) {
-                    #[expect(
-                        clippy::unwrap_used,
-                        reason = "The preceding all-arguments literal check applies to the same immutable target arena"
-                    )]
-                    let values: Vec<Literal> = args
-                        .iter()
-                        .map(|a| literal_value(target, *a).unwrap())
-                        .collect();
-                    let value = eval_math(&builtin, &values);
-                    if let Some(value) = value {
-                        if let Some(candidate) =
-                            aggressive_literal_node(target, value, aggressive, tolerance)
-                        {
-                            if measure_expr(target, candidate) <= measure_expr(target, node) {
-                                target.nodes[node as usize] = target.node(candidate).clone();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    false
 }
 
 pub fn fold_expressions_with_options(
@@ -1514,6 +1598,76 @@ pub fn fold_expressions_with_options(
 /// (aggressive, tolerance, literal value, expression size), so reusing them
 /// across folds with identical parameters records identical fact strings
 /// and only shares the allocations.
+#[allow(clippy::too_many_arguments)]
+fn fold_expressions_with_analysis(
+    ast: &Ast,
+    root: NodeId,
+    resolution: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    aggressive: bool,
+    tolerance: NumericTolerance,
+    fold_nonportable_math: bool,
+    shared: &FoldSharedFacts,
+) -> (Ast, NodeId) {
+    let statement_calls = statement_call_nodes(ast, root);
+    let mut target = clone_ast(ast);
+    let mut mutated_nodes = vec![false; ast.nodes.len()];
+    fold_node(
+        ast,
+        &mut target,
+        resolution,
+        &statement_calls,
+        analyzer,
+        root,
+        aggressive,
+        tolerance,
+        fold_nonportable_math,
+        shared,
+        &mut mutated_nodes,
+    );
+    (target, root)
+}
+
+pub(crate) fn fold_expressions_and_simplify_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+    tolerance: NumericTolerance,
+) -> CachedPassOutcome {
+    let ast = cache.ast();
+    let root = cache.root();
+    let shared =
+        FoldSharedFacts::new(aggressive, tolerance).with_metatable(ast_uses_metatables(ast, root));
+    let (folded, folded_root) = fold_expressions_with_analysis(
+        ast,
+        root,
+        cache.resolution(),
+        cache.effects(),
+        aggressive,
+        tolerance,
+        aggressive,
+        &shared,
+    );
+    let (simplified, simplified_root) = simplify_control_flow(&folded, folded_root, aggressive);
+    if !ast.nodes.tracks_origins()
+        && simplified_root == root
+        && simplified.nodes.generation() == ast.nodes.generation()
+        && simplified == *ast
+    {
+        return CachedPassOutcome::Unchanged {
+            saved: None,
+            details: None,
+        };
+    }
+    CachedPassOutcome::Replaced {
+        ast: simplified,
+        result: PassResult {
+            root: simplified_root,
+            saved: None,
+            details: None,
+        },
+    }
+}
+
 pub(crate) fn fold_expressions_with_shared(
     ast: &Ast,
     root: NodeId,
@@ -1524,21 +1678,16 @@ pub(crate) fn fold_expressions_with_shared(
 ) -> (Ast, NodeId) {
     let resolution = resolve(ast, root);
     let analyzer = EffectAnalyzer::new(ast, &resolution, root, true);
-    let statement_calls = statement_call_nodes(ast, root);
-    let mut target = clone_ast(ast);
-    fold_node(
+    fold_expressions_with_analysis(
         ast,
-        &mut target,
-        &resolution,
-        &statement_calls,
-        &analyzer,
         root,
+        &resolution,
+        &analyzer,
         aggressive,
         tolerance,
         fold_nonportable_math,
         shared,
-    );
-    (target, root)
+    )
 }
 
 pub fn fold_expressions(
@@ -1637,10 +1786,22 @@ fn conditional_evidence_from_snapshot(
         ],
     )
 }
-fn simplify_node(source: &Ast, target: &mut Ast, node: NodeId) {
+fn simplify_node(source: &Ast, target: &mut Ast, node: NodeId, mutated_nodes: &mut [bool]) {
     let mut evidence = None;
     let mut deferred = None;
-    simplify_node_inner(source, target, node, &mut evidence, &mut deferred);
+    let was_mutated = mutated_nodes[node as usize];
+    let did_mutate = simplify_node_inner(
+        source,
+        target,
+        node,
+        mutated_nodes,
+        &mut evidence,
+        &mut deferred,
+    );
+    if !was_mutated && !did_mutate {
+        return;
+    }
+    mutated_nodes[node as usize] = true;
     // Same split-arena argument as `fold_node`: the inner traversal already
     // rewrites this node, so deriving from the immutable source avoids
     // cloning the node value for unchanged nodes while changed nodes keep
@@ -1704,19 +1865,30 @@ fn simplify_node_inner(
     source: &Ast,
     target: &mut Ast,
     node: NodeId,
+    mutated_nodes: &mut [bool],
     evidence: &mut Option<storm_lua_syntax::explanation::OptimizationReason>,
     deferred: &mut Option<DeferredConditionalEvidence>,
-) {
-    let original = source.node(node).clone();
-    let (mapped, _) = storm_lua_syntax::ast_utils::map_children(&original, &mut |child| {
-        simplify_node(source, target, child);
-        child
+) -> bool {
+    storm_lua_syntax::ast_utils::for_each_child(source, node, &mut |child| {
+        simplify_node(source, target, child, mutated_nodes);
     });
-    target
-        .nodes
-        .rewrite(node, mapped, "literal-folding-traversal");
+    if mutated_nodes[node as usize] {
+        target
+            .nodes
+            .rewrite(node, source.node(node).clone(), "literal-folding-traversal");
+    }
 
-    if let Node::If(arms, else_block) = target.node(node).clone() {
+    if let Node::If(arms, else_block) = target.node(node) {
+        let else_block = *else_block;
+        let arm_count = arms.len();
+        // Fast check: if arms is non-empty and every arm condition is unresolved, nothing can be pruned.
+        let any_known = arms
+            .iter()
+            .any(|arm| literal_value(target, arm.cond).is_some());
+        if !arms.is_empty() && !any_known {
+            return false;
+        }
+        let arms = arms.clone();
         // Snapshot the pre-pruning evidence instead of building the reason:
         // it is only materialized when this node turns out to have changed.
         // Overflowing arm counts (or untracked input) fall back to the
@@ -1726,7 +1898,6 @@ fn simplify_node_inner(
         } else {
             *evidence = conditional_evidence(target, node);
         }
-        let arm_count = arms.len();
         let mut kept = Vec::new();
         let mut unresolved = false;
         for arm in arms {
@@ -1737,7 +1908,7 @@ fn simplify_node_inner(
                 }
                 Some(_) if !unresolved => {
                     target.nodes[node as usize] = selected_body(target, arm.body);
-                    return;
+                    return true;
                 }
                 Some(_) => {
                     // The first unresolved arm may fall through to this true
@@ -1757,20 +1928,33 @@ fn simplify_node_inner(
             } else {
                 target.nodes[node as usize] = Node::Block(Vec::new());
             }
-            return;
+            return true;
         }
         // Arms are pushed unchanged and in order, so an unchanged arm count
         // means nothing was dropped: skip the write so the origin slot stays shared.
         if kept.len() != arm_count {
             target.nodes[node as usize] = Node::If(kept, else_block);
+            return true;
         }
+        return false;
     }
 
-    if let Node::Block(statements) = target.node(node).clone() {
-        let mut output = Vec::new();
+    if let Node::Block(statements) = target.node(node) {
+        let has_actionable = statements.iter().any(|&statement| {
+            matches!(target.node(statement), Node::Block(_))
+                || matches!(
+                    target.node(statement),
+                    Node::Do(body) if matches!(target.node(*body), Node::Block(ss) if ss.is_empty())
+                )
+        });
+        if !has_actionable {
+            return false;
+        }
+        let statements = statements.clone();
+        let mut output = Vec::with_capacity(statements.len());
         let last_index = statements.len().saturating_sub(1);
         for (index, &statement) in statements.iter().enumerate() {
-            match target.node(statement).clone() {
+            match target.node(statement) {
                 Node::Block(children) => {
                     // Splicing a block whose top level contains `return`
                     // into a non-final position would leave statements
@@ -1806,10 +1990,10 @@ fn simplify_node_inner(
                         let wrapped = target.push(Node::Do(statement));
                         output.push(wrapped);
                     } else {
-                        output.extend(children);
+                        output.extend(children.iter().copied());
                     }
                 }
-                Node::Do(body) if matches!(target.node(body), Node::Block(ss) if ss.is_empty()) => {
+                Node::Do(body) if matches!(target.node(*body), Node::Block(ss) if ss.is_empty()) => {
                 }
                 _ => output.push(statement),
             }
@@ -1818,13 +2002,18 @@ fn simplify_node_inner(
         // output is the input list; skip the write so the origin slot stays shared.
         if output != statements {
             target.nodes[node as usize] = Node::Block(output);
+            return true;
         }
+        return false;
     }
+
+    false
 }
 
 pub fn simplify_control_flow(ast: &Ast, root: NodeId, _aggressive: bool) -> (Ast, NodeId) {
     let mut target = clone_ast(ast);
-    simplify_node(ast, &mut target, root);
+    let mut mutated_nodes = vec![false; ast.nodes.len()];
+    simplify_node(ast, &mut target, root, &mut mutated_nodes);
     (target, root)
 }
 

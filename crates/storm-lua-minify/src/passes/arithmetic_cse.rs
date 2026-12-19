@@ -101,6 +101,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::{mutated_builtin_roots, EffectAnalyzer};
 use storm_lua_analysis::resolver::{resolve, BindingId, BindingKind, Resolution};
@@ -1069,6 +1070,44 @@ pub fn cse_straightline_arithmetic(ast: &mut Ast, root: NodeId) -> PassResult {
         root,
         saved: Some(before.saturating_sub(after) as u64),
         details: Some(vec![format!("cse={replaced}")]),
+    }
+}
+
+pub(crate) fn cse_straightline_arithmetic_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !matches!(source.node(root), Node::Block(_)) {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["cse=0".to_string()]),
+        };
+    }
+    let resolution = cache.resolution();
+    let mut transformer = Transformer::new(source, root, resolution);
+    transformer.transform_block(root);
+    let replaced = transformer.replaced;
+    if replaced == 0 {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["cse=0".to_string()]),
+        };
+    }
+    let before = measure_size(source, root);
+    let output = transformer.output;
+    let after = measure_size(&output, root);
+    if after > before {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["cse=0".to_string()]),
+        };
+    }
+    CachedPassOutcome::Replaced {
+        ast: output,
+        result: PassResult {
+            root,
+            saved: Some(before.saturating_sub(after) as u64),
+            details: Some(vec![format!("cse={replaced}")]),
+        },
     }
 }
 

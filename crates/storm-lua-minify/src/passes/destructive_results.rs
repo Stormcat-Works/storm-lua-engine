@@ -5,6 +5,7 @@
 //! that same global. Candidates are measured after scope renaming and the
 //! smallest one is committed in each round.
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use crate::scope_rename::measure_renamed_size;
 use storm_lua_analysis::resolver::{resolve, BindingId, BindingKind, Resolution};
@@ -495,6 +496,29 @@ fn apply_candidate(source: &Ast, root: NodeId, res: &Resolution, candidate: &Can
     transformed
 }
 
+fn globalize_destructive_results_round(
+    source: &Ast,
+    root: NodeId,
+    res: &Resolution,
+    considered: &mut usize,
+) -> Option<Ast> {
+    let candidates = find_candidates(source, root, res);
+    if candidates.is_empty() {
+        return None;
+    }
+    let baseline = measured(source, root);
+    let mut best: Option<(Ast, usize)> = None;
+    for candidate in candidates.into_iter().take(24) {
+        *considered += 1;
+        let transformed = apply_candidate(source, root, res, &candidate);
+        let size = measured(&transformed, root);
+        if size < baseline && best.as_ref().is_none_or(|entry| size < entry.1) {
+            best = Some((transformed, size));
+        }
+    }
+    best.map(|(transformed, _)| transformed)
+}
+
 pub fn globalize_destructive_results_with_options(
     ast: &mut Ast,
     root: NodeId,
@@ -514,18 +538,9 @@ pub fn globalize_destructive_results_with_options(
     for _ in 0..max_rounds {
         let source = clone_ast(ast);
         let res = resolve(&source, root);
-        let candidates = find_candidates(&source, root, &res);
-        let baseline = measured(&source, root);
-        let mut best: Option<(Ast, usize)> = None;
-        for candidate in candidates.into_iter().take(24) {
-            considered += 1;
-            let transformed = apply_candidate(&source, root, &res, &candidate);
-            let size = measured(&transformed, root);
-            if size < baseline && best.as_ref().is_none_or(|entry| size < entry.1) {
-                best = Some((transformed, size));
-            }
-        }
-        let Some((transformed, _)) = best else {
+        let Some(transformed) =
+            globalize_destructive_results_round(&source, root, &res, &mut considered)
+        else {
             break;
         };
         *ast = transformed;
@@ -541,6 +556,58 @@ pub fn globalize_destructive_results_with_options(
                 format!("globalized={globalized}"),
                 format!("considered={considered}"),
             ])
+        },
+    }
+}
+
+pub(crate) fn globalize_destructive_results_with_options_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+    max_rounds: usize,
+) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !aggressive || max_rounds == 0 {
+        return CachedPassOutcome::unchanged();
+    }
+    let mut considered = 0usize;
+    let Some(mut work) =
+        globalize_destructive_results_round(source, root, cache.resolution(), &mut considered)
+    else {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: if considered == 0 {
+                None
+            } else {
+                Some(vec![
+                    "globalized=0".to_string(),
+                    format!("considered={considered}"),
+                ])
+            },
+        };
+    };
+    let original = measured(source, root);
+    let mut globalized = 1usize;
+    for _ in 1..max_rounds {
+        let res = resolve(&work, root);
+        let Some(transformed) =
+            globalize_destructive_results_round(&work, root, &res, &mut considered)
+        else {
+            break;
+        };
+        work = transformed;
+        globalized += 1;
+    }
+    let final_size = measured(&work, root);
+    CachedPassOutcome::Replaced {
+        ast: work,
+        result: PassResult {
+            root,
+            saved: Some(original.saturating_sub(final_size) as u64),
+            details: Some(vec![
+                format!("globalized={globalized}"),
+                format!("considered={considered}"),
+            ]),
         },
     }
 }

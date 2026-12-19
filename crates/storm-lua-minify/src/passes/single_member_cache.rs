@@ -162,8 +162,9 @@
 //! instead; that cost is what kept S1 layouts from fitting budgets
 //! they should have fit.)
 
+use crate::fxhash::{FxHashMap, FxHashSet};
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::pass::PassResult;
@@ -319,7 +320,7 @@ struct BarrierCtx<'a> {
     /// closure-body scans (whose loop position is the call's own
     /// statement, which the dominance forms are evaluated
     /// against).
-    parents: &'a HashMap<NodeId, NodeId>,
+    parents: &'a FxHashMap<NodeId, NodeId>,
     /// Chunk-level dynamic-global gate (cycle 89: the global-alias
     /// chase trusts the static write set only when this is false).
     dynamic: bool,
@@ -537,7 +538,7 @@ fn resolve_builtin_through_locals(
 /// loop in different functions never share a block.
 fn enclosing_block_top(
     source: &Ast,
-    parents: &HashMap<NodeId, NodeId>,
+    parents: &FxHashMap<NodeId, NodeId>,
     chunk_root: NodeId,
     node: NodeId,
 ) -> Option<(NodeId, NodeId)> {
@@ -583,7 +584,7 @@ fn enclosing_block_top(
 /// non-function subtree.
 fn dominates_block_form(
     source: &Ast,
-    parents: &HashMap<NodeId, NodeId>,
+    parents: &FxHashMap<NodeId, NodeId>,
     chunk_root: NodeId,
     def_stmt: NodeId,
     loop_stmt: NodeId,
@@ -612,7 +613,7 @@ fn dominates_block_form(
 
 /// Top-level chunk statement containing `node`, if any.
 fn loop_top_stmt(
-    parents: &HashMap<NodeId, NodeId>,
+    parents: &FxHashMap<NodeId, NodeId>,
     chunk_root: NodeId,
     node: NodeId,
 ) -> Option<NodeId> {
@@ -631,7 +632,7 @@ fn loop_top_stmt(
 /// and the chunk block has no goto/label.
 fn dom_chunk_strict(
     source: &Ast,
-    parents: &HashMap<NodeId, NodeId>,
+    parents: &FxHashMap<NodeId, NodeId>,
     chunk_root: NodeId,
     chunk_goto: bool,
     def_stmt: NodeId,
@@ -661,7 +662,7 @@ fn dom_chunk_strict(
 /// and the enclosing function has no goto/label.
 fn c65_form(
     ctx: &BarrierCtx<'_>,
-    parents: &HashMap<NodeId, NodeId>,
+    parents: &FxHashMap<NodeId, NodeId>,
     loop_stmt: NodeId,
     def_stmt: NodeId,
 ) -> bool {
@@ -983,7 +984,7 @@ fn write_base_harmless(ctx: &BarrierCtx<'_>, base: NodeId) -> bool {
 fn write_base_harmless_memo(
     ctx: &BarrierCtx<'_>,
     base: NodeId,
-    memo: &mut HashMap<BindingId, bool>,
+    memo: &mut FxHashMap<BindingId, bool>,
 ) -> bool {
     if matches!(ctx.source.node(base), Node::Name(_)) {
         if let Some(bid) = ctx.resolution.node_bid[base as usize] {
@@ -1076,7 +1077,7 @@ fn write_base_harmless_memo(
 #[derive(Default)]
 struct B3Cells {
     chunk: OnceCell<B3Chunk>,
-    bodies: RefCell<HashMap<BindingId, Rc<B3BodyFacts>>>,
+    bodies: RefCell<FxHashMap<BindingId, Rc<B3BodyFacts>>>,
 }
 
 struct B3Chunk {
@@ -1085,7 +1086,7 @@ struct B3Chunk {
     /// Any goto/label in the chunk block outside nested functions.
     chunk_goto: bool,
     /// Parent of every node in the chunk (ancestry queries only).
-    parents: HashMap<NodeId, NodeId>,
+    parents: FxHashMap<NodeId, NodeId>,
     /// Direct statements of the chunk root block, in order.
     stmts: Vec<NodeId>,
 }
@@ -1109,7 +1110,7 @@ impl B3Chunk {
     fn build(source: &Ast, root: NodeId) -> B3Chunk {
         let dynamic = b3_dynamic_globals(source, root);
         let chunk_goto = block_has_goto_label(source, root);
-        let mut parents = HashMap::new();
+        let mut parents = FxHashMap::default();
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             let mut children = Vec::new();
@@ -1337,7 +1338,7 @@ struct B3BodyFacts {
 /// definition position and is scanned separately if it is called.
 struct B3Scan<'a> {
     ctx: &'a BarrierCtx<'a>,
-    parents: HashMap<NodeId, NodeId>,
+    parents: FxHashMap<NodeId, NodeId>,
     body_block: NodeId,
     fn_goto: bool,
     dirty: bool,
@@ -1490,7 +1491,7 @@ fn b3_scan_body(ctx: &BarrierCtx<'_>, fn_node: NodeId) -> B3BodyFacts {
     };
     let body_block = *body_block;
     let fn_goto = block_has_goto_label(source, body_block);
-    let mut parents = HashMap::new();
+    let mut parents = FxHashMap::default();
     let mut stack = vec![fn_node];
     while let Some(node) = stack.pop() {
         let mut children = Vec::new();
@@ -1558,7 +1559,7 @@ fn b3_rescue_loop(ctx: &BarrierCtx<'_>, cells: &B3Cells, body: NodeId, headers: 
     let source = ctx.source;
     let mut bids: Vec<BindingId> = Vec::new();
     let mut bad = false;
-    let mut harmless_memo: HashMap<BindingId, bool> = HashMap::new();
+    let mut harmless_memo: FxHashMap<BindingId, bool> = FxHashMap::default();
     walk_full(source, body, &mut |node| {
         if bad {
             return;
@@ -1618,7 +1619,7 @@ fn b3_rescue_loop(ctx: &BarrierCtx<'_>, cells: &B3Cells, body: NodeId, headers: 
     let Some(anc) = chunk.top_index(ctx.loop_ctx.stmt) else {
         return false;
     };
-    let mut seen: HashSet<BindingId> = HashSet::new();
+    let mut seen: FxHashSet<BindingId> = FxHashSet::default();
     let mut worklist = bids;
     let mut bodies: Vec<Rc<B3BodyFacts>> = Vec::new();
     while let Some(bid) = worklist.pop() {
@@ -1661,7 +1662,7 @@ fn b3_rescue_loop(ctx: &BarrierCtx<'_>, cells: &B3Cells, body: NodeId, headers: 
 fn loop_disqualified(ctx: &BarrierCtx<'_>, body: NodeId, headers: &[NodeId]) -> bool {
     let source = ctx.source;
     let mut disqualified = false;
-    let mut harmless_memo: HashMap<BindingId, bool> = HashMap::new();
+    let mut harmless_memo: FxHashMap<BindingId, bool> = FxHashMap::default();
     walk_full(source, body, &mut |node| {
         if disqualified {
             return;
@@ -2288,8 +2289,8 @@ fn candidate_key(
 /// `local function`s, loop variables, and assignment targets. An
 /// alias defined inside the loop body must not be cached to a
 /// preheader before the loop, where it is not in scope.
-fn body_defined_bids(source: &Ast, resolution: &Resolution, body: NodeId) -> HashSet<BindingId> {
-    let mut defined = HashSet::new();
+fn body_defined_bids(source: &Ast, resolution: &Resolution, body: NodeId) -> FxHashSet<BindingId> {
+    let mut defined = FxHashSet::default();
     walk_full(source, body, &mut |node| {
         if matches!(
             source.node(node),
@@ -2329,7 +2330,7 @@ fn collect_candidates(
     node: NodeId,
     is_root: bool,
     order: &mut Vec<String>,
-    groups: &mut HashMap<String, Vec<Occurrence>>,
+    groups: &mut FxHashMap<String, Vec<Occurrence>>,
 ) {
     if !is_root && matches!(ctx.source.node(node), Node::Function(..)) {
         return;
@@ -2387,7 +2388,7 @@ fn analyze_loop(
     } = ctx;
     let defined = body_defined_bids(source, resolution, body);
     let mut order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, Vec<Occurrence>> = HashMap::new();
+    let mut groups: FxHashMap<String, Vec<Occurrence>> = FxHashMap::default();
     let ctx = CollectCtx {
         source,
         analyzer,
@@ -2545,11 +2546,11 @@ struct Transformer<'a> {
     resolution: &'a Resolution,
     root: NodeId,
     post_alias: bool,
-    output: Ast,
+    output: Option<Ast>,
     cached_groups: usize,
     replaced: usize,
     /// Call nodes already cached by an outer loop (top-down claiming).
-    claimed: HashSet<NodeId>,
+    claimed: FxHashSet<NodeId>,
     /// Maximum groups to cache in total (`None` = all groups). Used by
     /// the partial variant; groups beyond the limit keep their
     /// original spelling, which is always sound.
@@ -2568,9 +2569,9 @@ struct Transformer<'a> {
     fn_param_stack: Vec<usize>,
     /// Cache locals already inserted per enclosing function body
     /// (chunk root for the chunk level), for the local budget.
-    cache_locals_by_fn: HashMap<NodeId, usize>,
+    cache_locals_by_fn: FxHashMap<NodeId, usize>,
     /// Memoized `max_active_locals` per enclosing function body.
-    fn_max_locals: HashMap<NodeId, usize>,
+    fn_max_locals: FxHashMap<NodeId, usize>,
 }
 
 impl<'a> Transformer<'a> {
@@ -2582,22 +2583,22 @@ impl<'a> Transformer<'a> {
             resolution: analysis.resolution,
             root,
             post_alias,
-            output: clone_source(source),
+            output: None,
             group_limit: None,
             b3: B3Cells::default(),
             cached_groups: 0,
             replaced: 0,
-            claimed: HashSet::new(),
+            claimed: FxHashSet::default(),
             block_stack: Vec::new(),
             fn_stack: Vec::new(),
             fn_param_stack: Vec::new(),
-            cache_locals_by_fn: HashMap::new(),
-            fn_max_locals: HashMap::new(),
+            cache_locals_by_fn: FxHashMap::default(),
+            fn_max_locals: FxHashMap::default(),
         }
     }
 
     fn goto_crosses_index(&self, statements: &[NodeId], idx: usize, is_repeat_body: bool) -> bool {
-        let mut future_labels = HashSet::new();
+        let mut future_labels = FxHashSet::default();
         for (j, stmt) in statements.iter().enumerate().skip(idx + 1) {
             if let Node::Label(sym) = self.source.node(*stmt) {
                 let has_following_stmt = is_repeat_body
@@ -2630,6 +2631,11 @@ impl<'a> Transformer<'a> {
         crosses
     }
 
+    fn out(&mut self) -> &mut Ast {
+        let source = self.source;
+        self.output.get_or_insert_with(|| clone_source(source))
+    }
+
     fn transform_block(&mut self, block: NodeId) {
         self.transform_block_inner(block, false);
     }
@@ -2646,7 +2652,7 @@ impl<'a> Transformer<'a> {
         }
         self.block_stack.pop();
         if rewritten != statements {
-            self.output
+            self.out()
                 .nodes
                 .rewrite(block, Node::Block(rewritten), REASON);
         }
@@ -2815,23 +2821,27 @@ impl<'a> Transformer<'a> {
                     continue;
                 }
                 *self.cache_locals_by_fn.entry(fn_body).or_insert(0) += 1;
-                let symbol = fresh_cache_symbol(&mut self.output);
-                let cloned = clone_subtree(&mut self.output, self.source, group.template);
+                let symbol = fresh_cache_symbol(self.out());
+                let source = self.source;
+                let out = self.output.get_or_insert_with(|| clone_source(source));
+                let cloned = clone_subtree(out, source, group.template);
                 let mut cloned_nodes = Vec::new();
-                ast_utils::walk(&self.output, cloned, &mut |id| cloned_nodes.push(id));
+                ast_utils::walk(self.out(), cloned, &mut |id| cloned_nodes.push(id));
                 for id in cloned_nodes {
-                    self.output.nodes.mark_synthetic(id, REASON);
+                    self.out().nodes.mark_synthetic(id, REASON);
                 }
-                let local = self.output.push(Node::Local(vec![symbol], vec![cloned]));
-                self.output.nodes.mark_synthetic(local, REASON);
+                let local = self.out().push(Node::Local(vec![symbol], vec![cloned]));
+                self.out().nodes.mark_synthetic(local, REASON);
                 for occurrence in &occurrences {
-                    self.output
+                    self.out()
                         .nodes
                         .rewrite(occurrence.function, Node::Name(symbol), REASON);
+                    let source = self.source;
+                    let out = self.output.get_or_insert_with(|| clone_source(source));
                     super::origins::derive(
-                        &mut self.output,
+                        out,
                         occurrence.function,
-                        self.source,
+                        source,
                         &[occurrence.function],
                         REASON,
                     );
@@ -2878,21 +2888,24 @@ impl<'a> Transformer<'a> {
 /// `cached=N` (groups) and `replaced=M` (call sites) in `details`
 /// (0 when nothing changed, in which case `ast` is left untouched).
 /// `group_limit` caps the total groups cached (`None` = all groups).
-fn run_cached(
-    ast: &mut Ast,
+fn run_cached_readonly(
+    source: &Ast,
     root: NodeId,
     post_alias: bool,
     group_limit: Option<usize>,
     shared: Option<&SpeedAnalysis<'_>>,
-) -> PassResult {
-    if !matches!(ast.node(root), Node::Block(_)) {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: Some(vec!["cached=0".to_string()]),
-        };
+) -> (Option<Ast>, usize, PassResult) {
+    if !matches!(source.node(root), Node::Block(_)) {
+        return (
+            None,
+            0,
+            PassResult {
+                root,
+                saved: Some(0),
+                details: Some(vec!["cached=0".to_string()]),
+            },
+        );
     }
-    let source = clone_source(ast);
     let resolution;
     let effects;
     let mutated;
@@ -2900,9 +2913,9 @@ fn run_cached(
     let analysis = match shared {
         Some(shared) => shared,
         None => {
-            resolution = resolve(&source, root);
-            effects = EffectAnalyzer::new(&source, &resolution, root, true);
-            mutated = mutated_builtin_roots(&source, &resolution, root);
+            resolution = resolve(source, root);
+            effects = EffectAnalyzer::new(source, &resolution, root, true);
+            mutated = mutated_builtin_roots(source, &resolution, root);
             local = SpeedAnalysis {
                 resolution: &resolution,
                 effects: &effects,
@@ -2911,27 +2924,65 @@ fn run_cached(
             &local
         }
     };
-    let mut transformer = Transformer::new(&source, root, analysis, post_alias);
+    let mut transformer = Transformer::new(source, root, analysis, post_alias);
     transformer.group_limit = group_limit;
     transformer.transform_block(root);
     let cached_groups = transformer.cached_groups;
     let replaced = transformer.replaced;
     if cached_groups == 0 {
-        return PassResult {
+        return (
+            None,
+            0,
+            PassResult {
+                root,
+                saved: Some(0),
+                details: Some(vec!["cached=0".to_string()]),
+            },
+        );
+    }
+    let out = transformer.output.unwrap_or_else(|| clone_source(source));
+    (
+        Some(out),
+        cached_groups,
+        PassResult {
             root,
-            saved: Some(0),
-            details: Some(vec!["cached=0".to_string()]),
-        };
+            saved: None,
+            details: Some(vec![
+                format!("cached={cached_groups}"),
+                format!("replaced={replaced}"),
+            ]),
+        },
+    )
+}
+
+fn run_cached(
+    ast: &mut Ast,
+    root: NodeId,
+    post_alias: bool,
+    group_limit: Option<usize>,
+    shared: Option<&SpeedAnalysis<'_>>,
+) -> PassResult {
+    let (out, _, result) = run_cached_readonly(ast, root, post_alias, group_limit, shared);
+    if let Some(out) = out {
+        *ast = out;
     }
-    *ast = transformer.output;
-    PassResult {
-        root,
-        saved: None,
-        details: Some(vec![
-            format!("cached={cached_groups}"),
-            format!("replaced={replaced}"),
-        ]),
-    }
+    result
+}
+
+pub(crate) fn try_cache_single_member_calls_post_alias_with_analysis(
+    source: &Ast,
+    root: NodeId,
+    analysis: &SpeedAnalysis<'_>,
+) -> (Option<Ast>, usize, PassResult) {
+    run_cached_readonly(source, root, true, None, Some(analysis))
+}
+
+pub(crate) fn try_cache_single_member_calls_post_alias_partial_with_analysis(
+    source: &Ast,
+    root: NodeId,
+    analysis: &SpeedAnalysis<'_>,
+) -> (Option<Ast>, usize, PassResult) {
+    run_cached_readonly(source, root, true, Some(1), Some(analysis))
 }
 
 /// Cache single member calls in loops, post-alias form: runs on the

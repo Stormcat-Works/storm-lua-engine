@@ -4,15 +4,13 @@
 //! （0-based で 12〜14）。意味論は実ゲームの挙動で確認した内容に従う:
 //!
 //! - `multiply(a, b)` の合成順序と `multiplyXYZW` のベクトル変換は、実ゲームの
-//!   `matrix_multiply` / `matrix_multiply_xyzw` を読み、現行実装（旧
-//!   storm-lua-addon の matrix）と一致することを乱数行列200ケースの数値比較で
-//!   確認した。教科書的な row-major 積 `a * b` ではない（裁定 E10 の当初方向は
-//!   バイナリ実測と食い違うため採用していない。経緯は v0.5.0 の matrix
-//!   レーン記録を参照）。
+//!   実行結果と現行実装（旧 storm-lua-addon の matrix）が一致することを
+//!   乱数行列200ケースの数値比較で確認した。教科書的な row-major 積 `a * b`
+//!   ではない（実測と一致する合成順序を採用している）。
 //! - rotation 系コンストラクタが返す table も実ゲームと一致する。
 //! - `multiplyXYZW` のベクトル成分は実ゲームで f32 へ丸めてから f64 で計算する。
-//! - `rotationToFaceXZ` は実ゲームの `matrix_rotation_to_face_xz` から確定した
-//!   式（f32 正規化 + 符号付き角度）を実装する。
+//! - `rotationToFaceXZ` は実ゲームの挙動に合わせて確定した式
+//!   （f32 正規化 + 符号付き角度）を実装する。
 //!
 //! 引数の検証とエラー文字列も実ゲームに合わせる:
 //!
@@ -219,7 +217,7 @@ fn rotation(axis: usize, angle: f64) -> [f64; 16] {
     m
 }
 
-/// 実ゲーム `matrix_rotation_to_face_xz` の挙動で確認した式。
+/// 実ゲームの `matrix.rotationToFaceXZ` 挙動で確認した式。
 /// 引数を f32 化して長さで正規化し（長さが正でない場合は (1, 0)）、
 /// (0, 1) との符号付き角度 θ = ±acos(nz)（符号は nx の向き）で Y 回転を作る。
 fn rotation_to_face_xz(x: f64, z: f64) -> [f64; 16] {

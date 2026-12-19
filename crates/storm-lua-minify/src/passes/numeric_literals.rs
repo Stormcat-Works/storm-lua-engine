@@ -1176,6 +1176,94 @@ fn rewrite(target: &mut Ast, context: &mut RewriteContext<'_>, id: NodeId, exact
     id
 }
 
+fn shorten_numeric_literals_with_analysis(
+    source: &Ast,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
+    aggressive: bool,
+    tolerance: NumericTolerance,
+) -> crate::analysis_cache::CachedPassOutcome {
+    if !aggressive || (tolerance.abs <= 0.0 && tolerance.rel <= 0.0) {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    let definitions = collect_definitions(source, res, root);
+    let written_members = collect_written_members(source, res, &definitions, root);
+    let mut exact_bids = HashSet::new();
+    let mut exact_functions = HashSet::new();
+    visit_exact_uses(
+        source,
+        res,
+        &definitions,
+        analyzer,
+        &written_members,
+        root,
+        false,
+        &mut exact_bids,
+        &mut exact_functions,
+    );
+    propagate_exact_definitions(
+        source,
+        res,
+        analyzer,
+        &definitions,
+        &written_members,
+        &mut exact_bids,
+        &mut exact_functions,
+    );
+
+    let mut target = storm_lua_syntax::ast_utils::inherit_ast(source);
+    target.nodes = source.nodes.clone();
+    let mut context = RewriteContext {
+        source,
+        res,
+        definitions: &definitions,
+        analyzer,
+        written_members: &written_members,
+        exact_bids: &exact_bids,
+        exact_function_nodes: exact_functions
+            .iter()
+            .filter_map(|bid| res.binding(*bid).function_node)
+            .collect(),
+        tolerance,
+        shortened: 0,
+    };
+    let out = rewrite(&mut target, &mut context, root, false);
+    if context.shortened == 0
+        && out == root
+        && target.nodes.len() == source.nodes.len()
+        && target.nodes.generation() == source.nodes.generation()
+    {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: target,
+        result: PassResult {
+            root: out,
+            saved: Some(context.shortened as u64),
+            details: None,
+        },
+    }
+}
+
+pub(crate) fn shorten_numeric_literals_with_options_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+    aggressive: bool,
+    tolerance: NumericTolerance,
+) -> crate::analysis_cache::CachedPassOutcome {
+    if !aggressive || (tolerance.abs <= 0.0 && tolerance.rel <= 0.0) {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    shorten_numeric_literals_with_analysis(
+        cache.ast(),
+        cache.resolution(),
+        cache.effects(),
+        cache.root(),
+        aggressive,
+        tolerance,
+    )
+}
+
 pub fn shorten_numeric_literals_with_options(
     ast: &mut Ast,
     root: NodeId,
@@ -1191,55 +1279,17 @@ pub fn shorten_numeric_literals_with_options(
     }
     let res = resolve(ast, root);
     let analyzer = EffectAnalyzer::new(ast, &res, root, true);
-    let definitions = collect_definitions(ast, &res, root);
-    let written_members = collect_written_members(ast, &res, &definitions, root);
-    let mut exact_bids = HashSet::new();
-    let mut exact_functions = HashSet::new();
-    visit_exact_uses(
-        ast,
-        &res,
-        &definitions,
-        &analyzer,
-        &written_members,
-        root,
-        false,
-        &mut exact_bids,
-        &mut exact_functions,
-    );
-    propagate_exact_definitions(
-        ast,
-        &res,
-        &analyzer,
-        &definitions,
-        &written_members,
-        &mut exact_bids,
-        &mut exact_functions,
-    );
-
-    let source_nodes = ast.nodes.clone();
-    let mut source = storm_lua_syntax::ast_utils::inherit_ast(ast);
-    source.nodes = source_nodes;
-    let source_res = resolve(&source, root);
-    let source_analyzer = EffectAnalyzer::new(&source, &source_res, root, true);
-    let mut context = RewriteContext {
-        source: &source,
-        res: &source_res,
-        definitions: &definitions,
-        analyzer: &source_analyzer,
-        written_members: &written_members,
-        exact_bids: &exact_bids,
-        exact_function_nodes: exact_functions
-            .iter()
-            .filter_map(|bid| res.binding(*bid).function_node)
-            .collect(),
-        tolerance,
-        shortened: 0,
-    };
-    let out = rewrite(ast, &mut context, root, false);
-    PassResult {
-        root: out,
-        saved: Some(context.shortened as u64),
-        details: None,
+    match shorten_numeric_literals_with_analysis(ast, &res, &analyzer, root, aggressive, tolerance)
+    {
+        crate::analysis_cache::CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
+        }
+        crate::analysis_cache::CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
+        },
     }
 }
 

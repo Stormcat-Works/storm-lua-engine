@@ -1,8 +1,12 @@
 # Current status
 
-## v0.6.0 公開準備（2026-12-18）
+## v0.6.1 公開準備（2026-12-19）
 
-v0.5.1 の全面監査および反復敵対的レビューで見つかったコンパイラ・解析器・最適化器・構文・VM・WASM・TypeScript SDK・Playground の不具合85件超を包括修正したマイナーリリース候補。車両／Addon／Component 環境カタログの実ゲームバイナリ整合（`utf8` / `_VERSION` / `setfenv` / `getfenv` / `bit32` およびクロス環境利用不可グローバルの追加）、単一ファイル／複数モジュールでのフェーズ違反厳格化、Addon スライダーの非有限・`-0.0` ビット保存、`CompilerWorkerClient.buildComponent` 追加および失敗時リトライ改善を含む。
+コンパイラ基盤4クレート（`storm-lua-syntax` / `storm-lua-analysis` / `storm-lua-build` / `storm-lua-minify`）の性能最適化パッチリリース候補。外部契約・公開 API・生成 Lua・診断・Source Map を `v0.6.0` とバイト完全一致で維持したまま、実コーパス 4,469 件 × 6 モードの `--release` 処理時間を 2.42× 高速化（-58.7%、`smallest-nomap` / `target8192-nomap` は 2.67×）。全ワークスペース 2,253 テスト・`clippy -D warnings`・`cargo xtask check`・`wasm32-unknown-unknown` ビルド検証済み。
+
+## v0.6.0 公開済み（2026-12-18）
+
+v0.5.1 の全面監査および反復敵対的レビューで見つかったコンパイラ・解析器・最適化器・構文・VM・WASM・TypeScript SDK・Playground の不具合85件超を包括修正したマイナーリリース候補。車両／Addon／Component 環境カタログの実ゲーム挙動整合（`utf8` / `_VERSION` / `setfenv` / `getfenv` / `bit32` およびクロス環境利用不可グローバルの追加）、単一ファイル／複数モジュールでのフェーズ違反厳格化、Addon スライダーの非有限・`-0.0` ビット保存、`CompilerWorkerClient.buildComponent` 追加および失敗時リトライ改善を含む。
 
 ## v0.5.1 公開済み（2026-12-01）
 

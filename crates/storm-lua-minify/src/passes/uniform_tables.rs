@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::EffectAnalyzer;
 use storm_lua_analysis::resolver::{resolve, BindingId, Resolution};
@@ -523,14 +524,16 @@ fn rewrite_node(
     Some(node)
 }
 
-pub fn scalarize_uniform_fill_tables(ast: &mut Ast, root: NodeId) -> PassResult {
-    let source = clone_ast(ast);
-    let res = resolve(&source, root);
-    let analyzer = EffectAnalyzer::new(&source, &res, root, true);
-    let ranges = loop_ranges(&source, &res, root);
+fn scalarize_uniform_fill_tables_with_analysis(
+    source: &Ast,
+    root: NodeId,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+) -> Option<(Ast, usize)> {
+    let ranges = loop_ranges(source, res, root);
     let mut initializers = HashMap::<BindingId, NodeId>::new();
     let mut fills = HashMap::<BindingId, Vec<Fill>>::new();
-    for node in walk(&source, root) {
+    for node in walk(source, root) {
         match source.node(node) {
             Node::Local(names, expressions) if names.len() == 1 => {
                 let bids = res
@@ -556,7 +559,7 @@ pub fn scalarize_uniform_fill_tables(ast: &mut Ast, root: NodeId) -> PassResult 
             }
             _ => {}
         }
-        if let Some(fill) = uniform_fill(&source, &res, node, &analyzer) {
+        if let Some(fill) = uniform_fill(source, res, node, analyzer) {
             fills.entry(fill.table_bid).or_default().push(fill);
         }
     }
@@ -568,16 +571,12 @@ pub fn scalarize_uniform_fill_tables(ast: &mut Ast, root: NodeId) -> PassResult 
         })
         .collect::<HashMap<_, _>>();
     if candidates.is_empty() {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: Some(vec!["scalarized=0".to_string()]),
-        };
+        return None;
     }
     let mut invalid = HashSet::new();
     scan_invalid(
-        &source,
-        &res,
+        source,
+        res,
         root,
         None,
         ChildRole::Other,
@@ -588,28 +587,66 @@ pub fn scalarize_uniform_fill_tables(ast: &mut Ast, root: NodeId) -> PassResult 
     );
     candidates.retain(|bid, _| !invalid.contains(bid));
     if candidates.is_empty() {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: Some(vec!["scalarized=0".to_string()]),
-        };
+        return None;
     }
     let count = candidates.len();
-    let mut target = clone_ast(&source);
+    let mut target = clone_ast(source);
     let _ = rewrite_node(
         &mut target,
-        &source,
-        &res,
+        source,
+        res,
         root,
         &candidates,
         &initializers,
         &ranges,
     );
-    *ast = target;
-    PassResult {
+    Some((target, count))
+}
+
+pub fn scalarize_uniform_fill_tables(ast: &mut Ast, root: NodeId) -> PassResult {
+    let source = clone_ast(ast);
+    let res = resolve(&source, root);
+    let analyzer = EffectAnalyzer::new(&source, &res, root, true);
+    if let Some((target, count)) =
+        scalarize_uniform_fill_tables_with_analysis(&source, root, &res, &analyzer)
+    {
+        *ast = target;
+        PassResult {
+            root,
+            saved: None,
+            details: Some(vec![format!("scalarized={count}")]),
+        }
+    } else {
+        PassResult {
+            root,
+            saved: Some(0),
+            details: Some(vec!["scalarized=0".to_string()]),
+        }
+    }
+}
+
+pub(crate) fn scalarize_uniform_fill_tables_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if let Some((target, count)) = scalarize_uniform_fill_tables_with_analysis(
+        source,
         root,
-        saved: None,
-        details: Some(vec![format!("scalarized={count}")]),
+        cache.resolution(),
+        cache.effects(),
+    ) {
+        CachedPassOutcome::Replaced {
+            ast: target,
+            result: PassResult {
+                root,
+                saved: None,
+                details: Some(vec![format!("scalarized={count}")]),
+            },
+        }
+    } else {
+        CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["scalarized=0".to_string()]),
+        }
     }
 }
 

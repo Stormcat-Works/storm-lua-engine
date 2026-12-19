@@ -12,6 +12,7 @@
 
 use std::collections::HashSet;
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::{empty_effects, EffectAnalyzer, Effects};
 use storm_lua_analysis::resolver::{resolve, BindingKind, Resolution, ScopeId};
@@ -447,6 +448,77 @@ fn rewrite_functions(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn eliminate_overwritten_with_analysis(
+    source: &Ast,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
+    aggressive: bool,
+) -> Option<(Ast, NodeId, usize, usize)> {
+    let mut persistent_globals = LiveSet::new(res.bindings.len());
+    for (bid, binding) in res.bindings.iter().enumerate() {
+        if matches!(binding.kind, BindingKind::Global) && !binding.fixed {
+            persistent_globals.insert(bid as u32);
+        }
+    }
+    persistent_globals.union_from(&captured_across_functions(source, res));
+    let mut target = storm_lua_syntax::ast_utils::inherit_ast(source);
+    target.nodes = source.nodes.clone();
+    let mut removed = 0usize;
+    let out = rewrite_functions(
+        &mut target,
+        source,
+        res,
+        analyzer,
+        &persistent_globals,
+        root,
+        aggressive,
+        &mut removed,
+    );
+    if removed == 0
+        && out == root
+        && target.nodes.len() == source.nodes.len()
+        && target.nodes.generation() == source.nodes.generation()
+    {
+        return None;
+    }
+    let before = measure_size(source, root);
+    let after = measure_size(&target, out);
+    if after <= before {
+        Some((target, out, before - after, removed))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn eliminate_overwritten_assignments_with_options_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if super::has_unstructured_flow(source, root) {
+        return CachedPassOutcome::unchanged();
+    }
+    let res = cache.resolution();
+    let analyzer = cache.effects_with_stable_reads(aggressive);
+    match eliminate_overwritten_with_analysis(source, res, analyzer, root, aggressive) {
+        Some((target, out, saved, removed)) => CachedPassOutcome::Replaced {
+            ast: target,
+            result: PassResult {
+                root: out,
+                saved: Some(saved as u64),
+                details: if removed == 0 {
+                    None
+                } else {
+                    Some(vec![format!("removed={removed}")])
+                },
+            },
+        },
+        None => CachedPassOutcome::unchanged(),
+    }
+}
+
 pub fn eliminate_overwritten_assignments_with_options(
     ast: &mut Ast,
     root: NodeId,
@@ -459,49 +531,26 @@ pub fn eliminate_overwritten_assignments_with_options(
             details: None,
         };
     }
-
-    let before = measure_size(ast, root);
-    let original_nodes = ast.nodes.clone();
-    let mut source = storm_lua_syntax::ast_utils::inherit_ast(ast);
-    source.nodes = original_nodes.clone();
-    let res = resolve(&source, root);
-    let analyzer = EffectAnalyzer::new(&source, &res, root, aggressive);
-    let mut persistent_globals = LiveSet::new(res.bindings.len());
-    for (bid, binding) in res.bindings.iter().enumerate() {
-        if matches!(binding.kind, BindingKind::Global) && !binding.fixed {
-            persistent_globals.insert(bid as u32);
+    let res = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &res, root, aggressive);
+    match eliminate_overwritten_with_analysis(ast, &res, &analyzer, root, aggressive) {
+        Some((target, out, saved, removed)) => {
+            *ast = target;
+            PassResult {
+                root: out,
+                saved: Some(saved as u64),
+                details: if removed == 0 {
+                    None
+                } else {
+                    Some(vec![format!("removed={removed}")])
+                },
+            }
         }
-    }
-    persistent_globals.union_from(&captured_across_functions(&source, &res));
-    let mut removed = 0usize;
-    let out = rewrite_functions(
-        ast,
-        &source,
-        &res,
-        &analyzer,
-        &persistent_globals,
-        root,
-        aggressive,
-        &mut removed,
-    );
-    let after = measure_size(ast, out);
-    if after <= before {
-        PassResult {
-            root: out,
-            saved: Some(before.saturating_sub(after) as u64),
-            details: if removed == 0 {
-                None
-            } else {
-                Some(vec![format!("removed={removed}")])
-            },
-        }
-    } else {
-        ast.nodes = original_nodes;
-        PassResult {
+        None => PassResult {
             root,
             saved: Some(0),
             details: None,
-        }
+        },
     }
 }
 

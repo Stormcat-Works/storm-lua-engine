@@ -19,22 +19,27 @@ struct Env {
 }
 
 impl Env {
-    fn new(symbols: usize) -> Self {
+    fn new(symbols: usize, undo_cap: usize) -> Self {
         Self {
             bindings: vec![None; symbols],
-            undo: Vec::new(),
+            undo: Vec::with_capacity(undo_cap),
         }
     }
+    #[inline(always)]
     fn bind(&mut self, name: SymbolId, bid: BindingId) {
         let previous = self.bindings[name.0 as usize].replace(bid);
         self.undo.push((name, previous));
     }
+    #[inline(always)]
     fn checkpoint(&self) -> usize {
         self.undo.len()
     }
+    #[inline]
     fn restore(&mut self, checkpoint: usize) {
-        for (name, previous) in self.undo.drain(checkpoint..).rev() {
-            self.bindings[name.0 as usize] = previous;
+        while self.undo.len() > checkpoint {
+            if let Some((name, previous)) = self.undo.pop() {
+                self.bindings[name.0 as usize] = previous;
+            }
         }
     }
 }
@@ -157,7 +162,9 @@ pub use storm_lua_syntax::ast_utils::for_each_child;
 
 struct Ctx<'a> {
     ast: &'a Ast,
+    nodes: &'a [Node],
     bindings: Vec<Binding>,
+    binding_write_counts: Vec<u32>,
     scopes: Vec<Scope>,
     globals: Vec<(SymbolId, BindingId)>,
     global_lookup: Vec<Option<BindingId>>,
@@ -174,28 +181,39 @@ struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     fn new(ast: &'a Ast) -> Self {
         let n = ast.nodes.len();
+        let binding_cap = n / 8 + 16;
+        let mut bindings = Vec::with_capacity(binding_cap);
+        bindings.push(Binding {
+            name: storm_lua_syntax::ast::SymbolId(0),
+            kind: BindingKind::Global,
+            scope: 0,
+            fixed: false,
+            decl: 0,
+            last: 0,
+            freq: 0,
+            group: 0,
+            function_node: None,
+            decl_node: None,
+        });
+        let mut scopes = Vec::with_capacity(n / 16 + 8);
+        scopes.push(Scope {
+            id: 0,
+            parent: None,
+            bindings: Vec::new(),
+            children: Vec::new(),
+            refs: Vec::with_capacity(n / 8 + 16),
+        });
         Self {
             ast,
-            bindings: vec![Binding {
-                name: storm_lua_syntax::ast::SymbolId(0),
-                kind: BindingKind::Global,
-                scope: 0,
-                fixed: false,
-                decl: 0,
-                last: 0,
-                freq: 0,
-                group: 0,
-                function_node: None,
-                decl_node: None,
-            }],
-            scopes: vec![Scope {
-                id: 0,
-                parent: None,
-                bindings: Vec::new(),
-                children: Vec::new(),
-                refs: Vec::new(),
-            }],
-            globals: Vec::new(),
+            nodes: &ast.nodes,
+            bindings,
+            binding_write_counts: {
+                let mut counts = Vec::with_capacity(binding_cap);
+                counts.push(0);
+                counts
+            },
+            scopes,
+            globals: Vec::with_capacity(32),
             global_lookup: vec![None; ast.strings.symbol_count()],
             node_scope_id: vec![None; n],
             node_bid: vec![None; n],
@@ -208,6 +226,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    #[inline]
     fn new_scope(&mut self, parent: ScopeId) -> ScopeId {
         let id = self.next_sid;
         self.next_sid += 1;
@@ -222,12 +241,14 @@ impl<'a> Ctx<'a> {
         id
     }
 
+    #[inline(always)]
     fn group(&mut self) -> u32 {
         let g = self.next_group;
         self.next_group += 1;
         g
     }
 
+    #[inline]
     fn bind(
         &mut self,
         name: SymbolId,
@@ -252,14 +273,14 @@ impl<'a> Ctx<'a> {
             function_node: None,
             decl_node,
         });
+        self.binding_write_counts.push(0);
         self.scopes[scope as usize].bindings.push(id);
         id
     }
 
-    fn global_bid(&mut self, name: SymbolId) -> BindingId {
-        if let Some(id) = self.global_lookup[name.0 as usize] {
-            return id;
-        }
+    #[cold]
+    #[inline(never)]
+    fn insert_global_bid(&mut self, name: SymbolId) -> BindingId {
         let s = self.ast.strings.get(name);
         let g = self.group();
         let id = self.bind(
@@ -275,66 +296,168 @@ impl<'a> Ctx<'a> {
         id
     }
 
+    #[inline(always)]
     fn lookup(&mut self, name: SymbolId, env: &Env) -> BindingId {
-        if let Some(bid) = env.bindings[name.0 as usize] {
+        let idx = name.0 as usize;
+        if let Some(bid) = env.bindings[idx] {
             return bid;
         }
-        self.global_bid(name)
+        if let Some(bid) = self.global_lookup[idx] {
+            return bid;
+        }
+        self.insert_global_bid(name)
     }
 
-    fn mark_name(&mut self, x: NodeId, env: &Env, scope: ScopeId, write: bool) {
+    #[inline(always)]
+    fn mark_name_read(&mut self, x: NodeId, name: SymbolId, env: &Env, refs: &mut Vec<BindingId>) {
         self.pos += 1;
-        let name = match &self.ast.nodes[x as usize] {
-            Node::Name(s) => *s,
-            _ => unreachable!(),
-        };
         let bid = self.lookup(name, env);
+        if self.node_write[x as usize] {
+            self.node_write[x as usize] = false;
+            if let Some(prev_bid) = self.node_bid[x as usize] {
+                self.binding_write_counts[prev_bid as usize] =
+                    self.binding_write_counts[prev_bid as usize].saturating_sub(1);
+            }
+        }
         self.node_bid[x as usize] = Some(bid);
-        self.node_write[x as usize] = write;
-        self.bindings[bid as usize].freq += 1;
-        let p = self.pos;
-        if p > self.bindings[bid as usize].last {
-            self.bindings[bid as usize].last = p;
-        }
-        self.scopes[scope as usize].refs.push(bid);
+        let b = &mut self.bindings[bid as usize];
+        b.freq += 1;
+        b.last = self.pos;
+        refs.push(bid);
     }
 
-    fn expression(&mut self, x: NodeId, env: &mut Env, scope: ScopeId) {
-        if matches!(self.ast.nodes[x as usize], Node::Name(_)) {
-            self.mark_name(x, env, scope, false);
-            return;
-        }
-        if let Node::Function(..) = self.ast.nodes[x as usize] {
-            self.function_node(x, env, scope);
-            return;
-        }
-        let ast = self.ast;
-        for_each_child(ast, x, &mut |q| self.expression(q, env, scope));
-    }
-
-    fn lvalue(&mut self, x: NodeId, env: &mut Env, scope: ScopeId) {
-        if matches!(self.ast.nodes[x as usize], Node::Name(_)) {
-            self.mark_name(x, env, scope, true);
+    #[inline(always)]
+    fn mark_name_write(&mut self, x: NodeId, name: SymbolId, env: &Env, refs: &mut Vec<BindingId>) {
+        self.pos += 1;
+        let bid = self.lookup(name, env);
+        if self.node_write[x as usize] {
+            if let Some(prev_bid) = self.node_bid[x as usize] {
+                if prev_bid != bid {
+                    self.binding_write_counts[prev_bid as usize] =
+                        self.binding_write_counts[prev_bid as usize].saturating_sub(1);
+                    self.binding_write_counts[bid as usize] += 1;
+                }
+            }
         } else {
-            self.expression(x, env, scope);
+            self.node_write[x as usize] = true;
+            self.binding_write_counts[bid as usize] += 1;
+        }
+        self.node_bid[x as usize] = Some(bid);
+        let b = &mut self.bindings[bid as usize];
+        b.freq += 1;
+        b.last = self.pos;
+        refs.push(bid);
+    }
+
+    #[inline(always)]
+    fn expr_fast(&mut self, x: NodeId, env: &mut Env, scope: ScopeId, refs: &mut Vec<BindingId>) {
+        match &self.nodes[x as usize] {
+            Node::Name(sym) => self.mark_name_read(x, *sym, env, refs),
+            Node::Num(_) | Node::Str(_) | Node::Nil | Node::Bool(_) | Node::Vararg => {}
+            _ => self.expression(x, env, scope, refs),
+        }
+    }
+
+    fn expression(
+        &mut self,
+        mut x: NodeId,
+        env: &mut Env,
+        scope: ScopeId,
+        refs: &mut Vec<BindingId>,
+    ) {
+        loop {
+            match &self.nodes[x as usize] {
+                Node::Name(sym) => {
+                    self.mark_name_read(x, *sym, env, refs);
+                    return;
+                }
+                Node::Num(_) | Node::Str(_) | Node::Nil | Node::Bool(_) | Node::Vararg => return,
+                Node::Paren(e) | Node::Un(_, e) | Node::Methodname(e, _) => {
+                    x = *e;
+                }
+                Node::Index(l, r, _) => {
+                    let (l, r) = (*l, *r);
+                    if matches!(
+                        &self.nodes[r as usize],
+                        Node::Num(_) | Node::Str(_) | Node::Nil | Node::Bool(_) | Node::Vararg
+                    ) {
+                        x = l;
+                    } else {
+                        self.expr_fast(l, env, scope, refs);
+                        x = r;
+                    }
+                }
+                Node::Bin(_, l, r) => {
+                    let (l, r) = (*l, *r);
+                    self.expr_fast(l, env, scope, refs);
+                    x = r;
+                }
+                Node::Call(fn_, args, _) => {
+                    let fn_ = *fn_;
+                    self.expr_fast(fn_, env, scope, refs);
+                    let len = args.len();
+                    if len == 0 {
+                        return;
+                    }
+                    for &a in &args[..len - 1] {
+                        self.expr_fast(a, env, scope, refs);
+                    }
+                    x = args[len - 1];
+                }
+                Node::Table(fs) => {
+                    for field in fs {
+                        match field {
+                            storm_lua_syntax::ast::TableField::Arr(v)
+                            | storm_lua_syntax::ast::TableField::Name(_, v) => {
+                                self.expr_fast(*v, env, scope, refs);
+                            }
+                            storm_lua_syntax::ast::TableField::KVar(k, v) => {
+                                self.expr_fast(*k, env, scope, refs);
+                                self.expr_fast(*v, env, scope, refs);
+                            }
+                        }
+                    }
+                    return;
+                }
+                Node::Function(..) => {
+                    self.function_node(x, env, scope);
+                    return;
+                }
+                _ => {
+                    let ast = self.ast;
+                    for_each_child(ast, x, &mut |q| self.expression(q, env, scope, refs));
+                    return;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn lvalue(&mut self, x: NodeId, env: &mut Env, scope: ScopeId, refs: &mut Vec<BindingId>) {
+        if let Node::Name(sym) = self.nodes[x as usize] {
+            self.mark_name_write(x, sym, env, refs);
+        } else {
+            self.expression(x, env, scope, refs);
         }
     }
 
     fn function_node(&mut self, fn_: NodeId, env: &mut Env, parent: ScopeId) {
         let sid = self.new_scope(parent);
         let checkpoint = env.checkpoint();
-        let mut bids: Vec<BindingId> = Vec::new();
         let group = self.group();
-        let (ps, body) = match &self.ast.nodes[fn_ as usize] {
+        let (ps, body) = match &self.nodes[fn_ as usize] {
             Node::Function(ps, _, b) => (ps, *b),
             _ => unreachable!(),
         };
-        for &p in ps {
-            let bid = self.bind(p, sid, BindingKind::Param, false, group, Some(fn_));
-            env.bind(p, bid);
-            bids.push(bid);
+        if !ps.is_empty() {
+            let mut bids: Vec<BindingId> = Vec::with_capacity(ps.len());
+            for &p in ps {
+                let bid = self.bind(p, sid, BindingKind::Param, false, group, Some(fn_));
+                env.bind(p, bid);
+                bids.push(bid);
+            }
+            self.node_bids[fn_ as usize] = bids;
         }
-        self.node_bids[fn_ as usize] = bids;
         self.node_scope_id[fn_ as usize] = Some(sid);
         self.block_node(body, env, sid, false);
         env.restore(checkpoint);
@@ -348,17 +471,21 @@ impl<'a> Ctx<'a> {
         };
         self.node_scope_id[block as usize] = Some(sid);
         let checkpoint = env.checkpoint();
-        let ss = match &self.ast.nodes[block as usize] {
+        let ss = match &self.nodes[block as usize] {
             Node::Block(ss) => ss,
             _ => unreachable!(),
         };
+        let mut refs = std::mem::take(&mut self.scopes[sid as usize].refs);
+        if refs.capacity() == 0 && !ss.is_empty() {
+            refs.reserve(ss.len().saturating_mul(2).clamp(4, 64));
+        }
         for &s in ss {
-            match &self.ast.nodes[s as usize] {
+            match &self.nodes[s as usize] {
                 Node::Local(names, es) => {
                     for &e in es {
-                        self.expression(e, env, sid);
+                        self.expr_fast(e, env, sid, &mut refs);
                     }
-                    let mut bids: Vec<BindingId> = Vec::new();
+                    let mut bids: Vec<BindingId> = Vec::with_capacity(names.len());
                     let g = self.group();
                     for &name in names {
                         let bid = self.bind(name, sid, BindingKind::Local, false, g, Some(s));
@@ -377,29 +504,29 @@ impl<'a> Ctx<'a> {
                 }
                 Node::Assign(vs, es) => {
                     for &e in es {
-                        self.expression(e, env, sid);
+                        self.expr_fast(e, env, sid, &mut refs);
                     }
                     for &v in vs {
-                        self.lvalue(v, env, sid);
+                        self.lvalue(v, env, sid, &mut refs);
                     }
                 }
-                Node::Callstat(e) => self.expression(*e, env, sid),
+                Node::Callstat(e) => self.expr_fast(*e, env, sid, &mut refs),
                 Node::Return(es) => {
                     for &e in es {
-                        self.expression(e, env, sid);
+                        self.expr_fast(e, env, sid, &mut refs);
                     }
                 }
                 Node::Funcstat(target, fn_) => {
-                    self.lvalue(*target, env, sid);
-                    if matches!(self.ast.nodes[*target as usize], Node::Name(_)) {
+                    self.lvalue(*target, env, sid, &mut refs);
+                    if matches!(self.nodes[*target as usize], Node::Name(_)) {
                         if let Some(bid) = self.node_bid[*target as usize] {
                             let is_local = self.bindings[bid as usize].kind == BindingKind::Local;
                             let is_initialized_local = is_local
                                 && self.bindings[bid as usize].decl_node.is_some_and(|decl| {
-                                    matches!(self.ast.nodes[decl as usize], Node::Local(_, ref es) if {
+                                    matches!(self.nodes[decl as usize], Node::Local(_, ref es) if {
                                         let expands = es.last().is_some_and(|last| {
                                             matches!(
-                                                self.ast.nodes[*last as usize],
+                                                self.nodes[*last as usize],
                                                 Node::Call(..) | Node::Vararg
                                             )
                                         });
@@ -427,7 +554,7 @@ impl<'a> Ctx<'a> {
                 }
                 Node::If(arms, eb) => {
                     for arm in arms {
-                        self.expression(arm.cond, env, sid);
+                        self.expr_fast(arm.cond, env, sid, &mut refs);
                         self.block_node(arm.body, env, sid, true);
                     }
                     if let Some(e) = eb {
@@ -435,7 +562,7 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 Node::While(e, b) => {
-                    self.expression(*e, env, sid);
+                    self.expr_fast(*e, env, sid, &mut refs);
                     self.block_node(*b, env, sid, true);
                 }
                 Node::Repeat(b, e) => {
@@ -443,17 +570,19 @@ impl<'a> Ctx<'a> {
                     let checkpoint = env.checkpoint();
                     self.node_scope_id[*b as usize] = Some(csid);
                     self.block_node(*b, env, csid, false);
-                    self.expression(*e, env, csid);
+                    let mut crefs = std::mem::take(&mut self.scopes[csid as usize].refs);
+                    self.expr_fast(*e, env, csid, &mut crefs);
+                    self.scopes[csid as usize].refs = crefs;
                     env.restore(checkpoint);
                 }
                 Node::Do(b) => {
                     self.block_node(*b, env, sid, true);
                 }
                 Node::Fornum(name, a, b, c, body) => {
-                    self.expression(*a, env, sid);
-                    self.expression(*b, env, sid);
+                    self.expr_fast(*a, env, sid, &mut refs);
+                    self.expr_fast(*b, env, sid, &mut refs);
                     if let Some(c) = c {
-                        self.expression(*c, env, sid);
+                        self.expr_fast(*c, env, sid, &mut refs);
                     }
                     let csid = self.new_scope(sid);
                     let checkpoint = env.checkpoint();
@@ -467,11 +596,11 @@ impl<'a> Ctx<'a> {
                 }
                 Node::Forin(names, es, body) => {
                     for &e in es {
-                        self.expression(e, env, sid);
+                        self.expr_fast(e, env, sid, &mut refs);
                     }
                     let csid = self.new_scope(sid);
                     let checkpoint = env.checkpoint();
-                    let mut bids: Vec<BindingId> = Vec::new();
+                    let mut bids: Vec<BindingId> = Vec::with_capacity(names.len());
                     let g = self.group();
                     for &name in names {
                         let bid = self.bind(name, csid, BindingKind::For, false, g, Some(s));
@@ -486,6 +615,7 @@ impl<'a> Ctx<'a> {
                 _ => {}
             }
         }
+        self.scopes[sid as usize].refs = refs;
         if new_scope {
             env.restore(checkpoint);
         }
@@ -495,20 +625,9 @@ impl<'a> Ctx<'a> {
 /// 与えられた root に対する Resolution を計算する。
 pub fn resolve(ast: &Ast, root: NodeId) -> Resolution {
     let mut ctx = Ctx::new(ast);
-    let mut env0 = Env::new(ast.strings.symbol_count());
+    let mut env0 = Env::new(ast.strings.symbol_count(), ast.nodes.len() / 8 + 16);
     ctx.block_node(root, &mut env0, 0, false);
-    let mut binding_write_counts = vec![0u32; ctx.bindings.len()];
-    // 不変条件: resolve は常に arena 全体（root が全ノードを内包）を対象にする。
-    // ここは root からの walk ではなく arena 全体の node_write を走査するが、parity
-    // 上は同等（effects.ts:117 の walk(root) と同じ件数になる）。sub-tree を solve
-    // する用法は現状想定していない旨を残す。
-    for i in 0..ctx.node_write.len() {
-        if ctx.node_write[i] {
-            if let Some(b) = ctx.node_bid[i] {
-                binding_write_counts[b as usize] += 1;
-            }
-        }
-    }
+    let binding_write_counts = ctx.binding_write_counts;
     // Clear function_node for any binding that is reassigned or defined more than once,
     // so downstream analyses/optimizers never assume a single immutable function body.
     for (bid, binding) in ctx.bindings.iter_mut().enumerate().skip(1) {

@@ -6,6 +6,7 @@
 //! pass applies at most one rewrite per block in each round and repeats for up
 //! to 16 rounds; nested blocks are processed before their parent block.
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::resolver::{resolve, BindingId, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId};
@@ -285,6 +286,64 @@ pub fn fuse_quotient_chains_with_rounds(
             Some(Vec::new())
         } else {
             Some(vec![format!("fused={fused}")])
+        },
+    }
+}
+
+pub(crate) fn fuse_quotient_chains_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    let mut target = storm_lua_syntax::ast_utils::inherit_ast(source);
+    target.nodes = source.nodes.clone();
+    let mut fused = 0usize;
+    let mut applied = false;
+    transform_node(
+        &mut target,
+        cache.resolution(),
+        root,
+        &mut fused,
+        &mut applied,
+    );
+    if !applied {
+        if target.nodes.len() == source.nodes.len()
+            && target.nodes.generation() == source.nodes.generation()
+        {
+            return CachedPassOutcome::Unchanged {
+                saved: Some(0),
+                details: Some(Vec::new()),
+            };
+        }
+        return CachedPassOutcome::Replaced {
+            ast: target,
+            result: PassResult {
+                root,
+                saved: Some(0),
+                details: Some(Vec::new()),
+            },
+        };
+    }
+    for _ in 1..16 {
+        let resolution = resolve(&target, root);
+        let mut round_applied = false;
+        transform_node(
+            &mut target,
+            &resolution,
+            root,
+            &mut fused,
+            &mut round_applied,
+        );
+        if !round_applied {
+            break;
+        }
+    }
+    let original = measure_size(source, root);
+    let after = measure_size(&target, root);
+    CachedPassOutcome::Replaced {
+        ast: target,
+        result: PassResult {
+            root,
+            saved: Some(original.saturating_sub(after) as u64),
+            details: Some(vec![format!("fused={fused}")]),
         },
     }
 }

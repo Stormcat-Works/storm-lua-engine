@@ -4,7 +4,10 @@
 //! summaries fixpoint 20 周）を TS と同一手順で実装する。決定性のため reads/writes は
 //! ソート済み配列で保持し、ダンプ時はビッド昇順（＝挿入順）で扱う。
 
-use crate::resolver::{api_roots, for_each_child, BindingId, BindingKind, Resolution};
+use crate::fxhash::{FxHashMap, FxHashSet};
+#[cfg(test)]
+use crate::resolver::api_roots;
+use crate::resolver::{for_each_child, BindingId, BindingKind, Resolution, API_ROOTS};
 use storm_lua_syntax::ast::{Ast, Node, NodeId};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -253,24 +256,36 @@ fn binding_has_initialized_decl(ast: &Ast, res: &Resolution, bid: BindingId) -> 
 /// assignment. Shared by both analyzer constructions so the guard is
 /// identical by construction.
 struct RootBlockAliasContext {
-    reads_before: Vec<std::collections::HashSet<BindingId>>,
+    /// 1-based statement index of the first read of each `BindingId` in the
+    /// root block (`0` = never read in the root block).
+    first_read_stmt_plus_one: Vec<u32>,
     has_goto_or_label: bool,
 }
 
+impl RootBlockAliasContext {
+    #[inline]
+    fn is_read_at_or_before(&self, bid: BindingId, stmt_index: usize) -> bool {
+        let first = self.first_read_stmt_plus_one[bid as usize];
+        first != 0 && (first - 1) as usize <= stmt_index
+    }
+}
+
+#[cfg(test)]
 fn root_block_alias_context(ast: &Ast, res: &Resolution, root: NodeId) -> RootBlockAliasContext {
     fn collect(
         ast: &Ast,
         res: &Resolution,
         node: NodeId,
         in_function: bool,
-        reads: &mut std::collections::HashSet<BindingId>,
+        stmt_plus_one: u32,
+        first_read: &mut [u32],
         has_goto_or_label: &mut bool,
     ) {
         match ast.node(node) {
             Node::Name(_) => {
                 if let Some(bid) = res.node_bid[node as usize] {
-                    if !res.node_write[node as usize] {
-                        reads.insert(bid);
+                    if !res.node_write[node as usize] && first_read[bid as usize] == 0 {
+                        first_read[bid as usize] = stmt_plus_one;
                     }
                 }
             }
@@ -281,27 +296,32 @@ fn root_block_alias_context(ast: &Ast, res: &Resolution, root: NodeId) -> RootBl
         }
         let in_function = in_function || matches!(ast.node(node), Node::Function(..));
         for_each_child(ast, node, &mut |child| {
-            collect(ast, res, child, in_function, reads, has_goto_or_label)
+            collect(
+                ast,
+                res,
+                child,
+                in_function,
+                stmt_plus_one,
+                first_read,
+                has_goto_or_label,
+            )
         });
     }
     let mut context = RootBlockAliasContext {
-        reads_before: Vec::new(),
+        first_read_stmt_plus_one: vec![0; res.bindings.len()],
         has_goto_or_label: false,
     };
     if let Node::Block(ss) = ast.node(root) {
-        let mut accumulated = std::collections::HashSet::new();
-        for &s in ss {
-            let mut reads = std::collections::HashSet::new();
+        for (stmt_index, &s) in ss.iter().enumerate() {
             collect(
                 ast,
                 res,
                 s,
                 false,
-                &mut reads,
+                (stmt_index + 1) as u32,
+                &mut context.first_read_stmt_plus_one,
                 &mut context.has_goto_or_label,
             );
-            accumulated.extend(reads);
-            context.reads_before.push(accumulated.clone());
         }
     }
     context
@@ -313,348 +333,605 @@ fn root_block_alias_context(ast: &Ast, res: &Resolution, root: NodeId) -> RootBl
 /// - No direct (non-function-deferred) read of the binding occurs before the `Funcstat`.
 /// - If a read occurs inside an earlier nested function, no call/forin executes
 ///   outside nested functions before the `Funcstat` (which could invoke that closure).
-fn collect_dominated_funcstats(
+#[cfg(test)]
+fn collect_dominated_funcstats(ast: &Ast, res: &Resolution, root: NodeId) -> Vec<bool> {
+    collect_dominated_funcstats_fast(ast, res, root, true, None)
+}
+
+fn collect_dominated_funcstats_fast(
     ast: &Ast,
     res: &Resolution,
     root: NodeId,
-) -> std::collections::HashSet<BindingId> {
-    #[allow(clippy::too_many_arguments)]
-    fn collect_stmt_info(
-        ast: &Ast,
-        res: &Resolution,
-        node: NodeId,
-        in_function: bool,
-        in_loop: bool,
-        direct_reads: &mut std::collections::HashSet<BindingId>,
-        fn_reads: &mut std::collections::HashSet<BindingId>,
-        has_exec: &mut bool,
-        has_early_exit: &mut bool,
-        has_goto_or_label: &mut bool,
-    ) {
-        match ast.node(node) {
-            Node::Name(_) => {
-                if let Some(bid) = res.node_bid[node as usize] {
-                    if !res.node_write[node as usize] {
-                        if in_function {
-                            fn_reads.insert(bid);
-                        } else {
-                            direct_reads.insert(bid);
-                        }
-                    }
-                }
-            }
-            Node::Goto(_) | Node::Label(_) if !in_function => {
-                *has_goto_or_label = true;
-            }
-            Node::Call(..) | Node::Forin(..) if !in_function => {
-                *has_exec = true;
-            }
-            Node::Return(_) if !in_function => {
-                *has_early_exit = true;
-            }
-            Node::Break if !in_function && !in_loop => {
-                *has_early_exit = true;
-            }
-            _ => {}
-        }
-        let next_in_fn = in_function || matches!(ast.node(node), Node::Function(..));
-        let next_in_loop = in_loop
-            || matches!(
-                ast.node(node),
-                Node::While(..) | Node::Repeat(..) | Node::Fornum(..) | Node::Forin(..)
-            );
-        for_each_child(ast, node, &mut |child| {
-            collect_stmt_info(
-                ast,
-                res,
-                child,
-                next_in_fn,
-                next_in_loop,
-                direct_reads,
-                fn_reads,
-                has_exec,
-                has_early_exit,
-                has_goto_or_label,
-            );
-        });
+    scan_nested_blocks: bool,
+    root_has_goto_or_label: Option<bool>,
+) -> Vec<bool> {
+    let nodes: &[Node] = &ast.nodes;
+    let mut dominated = vec![false; res.bindings.len()];
+    if !scan_nested_blocks && root_has_goto_or_label == Some(true) {
+        return dominated;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn scan_unconditional_stmts(
-        ast: &Ast,
+    struct ScanState {
+        direct_reads: Vec<u32>,
+        fn_reads: Vec<u32>,
+        local_decls: Vec<u32>,
+        local_decls_stack: Vec<BindingId>,
+        generation: u32,
+    }
+
+    fn count_candidate_funcstats(
+        nodes: &[Node],
         res: &Resolution,
         stmts: &[NodeId],
         allow_global: bool,
-        local_decls: &std::collections::HashSet<BindingId>,
-        direct_reads: &mut std::collections::HashSet<BindingId>,
-        fn_reads: &mut std::collections::HashSet<BindingId>,
-        had_exec_before: &mut bool,
-        had_early_exit: &mut bool,
-        dominated: &mut std::collections::HashSet<BindingId>,
-    ) {
-        let mut local_decls = local_decls.clone();
+    ) -> usize {
+        let mut count = 0usize;
         for &s in stmts {
-            match ast.node(s) {
-                Node::Local(_, _) => {
-                    if let Some(bids) = res.node_bids.get(s as usize) {
-                        local_decls.extend(bids.iter().copied());
-                    }
-                }
+            match &nodes[s as usize] {
                 Node::Do(inner) => {
-                    if let Node::Block(inner_stmts) = ast.node(*inner) {
-                        scan_unconditional_stmts(
-                            ast,
-                            res,
-                            inner_stmts,
-                            allow_global,
-                            &local_decls,
-                            direct_reads,
-                            fn_reads,
-                            had_exec_before,
-                            had_early_exit,
-                            dominated,
-                        );
-                        continue;
+                    if let Node::Block(inner_stmts) = &nodes[*inner as usize] {
+                        count += count_candidate_funcstats(nodes, res, inner_stmts, allow_global);
                     }
                 }
                 Node::Funcstat(target, _) => {
-                    if matches!(ast.node(*target), Node::Name(_)) {
+                    if matches!(nodes[*target as usize], Node::Name(_)) {
                         if let Some(bid) = res.node_bid[*target as usize] {
-                            let kind_ok = match res.bindings[bid as usize].kind {
-                                BindingKind::Global => allow_global,
-                                BindingKind::Local => local_decls.contains(&bid),
-                                _ => false,
-                            };
-                            if kind_ok
-                                && !*had_early_exit
-                                && res.bindings[bid as usize].function_node.is_some()
-                                && !direct_reads.contains(&bid)
-                                && !(*had_exec_before && fn_reads.contains(&bid))
+                            let binding = &res.bindings[bid as usize];
+                            if binding.function_node.is_some()
+                                && matches!(binding.kind, BindingKind::Local | BindingKind::Global)
+                                && (binding.kind == BindingKind::Local || allow_global)
                             {
-                                dominated.insert(bid);
+                                count += 1;
                             }
                         }
                     }
                 }
                 _ => {}
             }
-            let mut ignored_goto = false;
-            collect_stmt_info(
-                ast,
-                res,
-                s,
-                false,
-                false,
-                direct_reads,
-                fn_reads,
-                had_exec_before,
-                had_early_exit,
-                &mut ignored_goto,
-            );
+        }
+        count
+    }
+
+    fn subtree_has_goto_or_label(ast: &Ast, nodes: &[Node], node: NodeId) -> bool {
+        match &nodes[node as usize] {
+            Node::Function(..)
+            | Node::Name(_)
+            | Node::Num(_)
+            | Node::Str(_)
+            | Node::Nil
+            | Node::Bool(_)
+            | Node::Vararg
+            | Node::Break => return false,
+            Node::Goto(_) | Node::Label(_) => return true,
+            _ => {}
+        }
+        let mut found = false;
+        for_each_child(ast, node, &mut |child| {
+            if !found && subtree_has_goto_or_label(ast, nodes, child) {
+                found = true;
+            }
+        });
+        found
+    }
+
+    struct StmtInfoCtx<'a> {
+        nodes: &'a [Node],
+        res: &'a Resolution,
+        generation: u32,
+        direct_reads: &'a mut [u32],
+        fn_reads: &'a mut [u32],
+        has_exec: &'a mut bool,
+        has_early_exit: &'a mut bool,
+    }
+
+    impl<'a> StmtInfoCtx<'a> {
+        #[inline(always)]
+        fn record_name(&mut self, node: NodeId, in_function: bool) {
+            if let Some(bid) = self.res.node_bid[node as usize] {
+                if !self.res.node_write[node as usize] {
+                    if in_function {
+                        self.fn_reads[bid as usize] = self.generation;
+                    } else {
+                        self.direct_reads[bid as usize] = self.generation;
+                    }
+                }
+            }
+        }
+
+        fn visit(&mut self, mut node: NodeId, in_function: bool, in_loop: bool) {
+            loop {
+                match &self.nodes[node as usize] {
+                    Node::Name(_) => {
+                        self.record_name(node, in_function);
+                        return;
+                    }
+                    Node::Num(_)
+                    | Node::Str(_)
+                    | Node::Nil
+                    | Node::Bool(_)
+                    | Node::Vararg
+                    | Node::Goto(_)
+                    | Node::Label(_) => return,
+                    Node::Break => {
+                        if !in_function && !in_loop {
+                            *self.has_early_exit = true;
+                        }
+                        return;
+                    }
+                    Node::Paren(e)
+                    | Node::Un(_, e)
+                    | Node::Methodname(e, _)
+                    | Node::Callstat(e) => {
+                        node = *e;
+                    }
+                    Node::Bin(_, l, r) | Node::Index(l, r, _) => {
+                        let (l, r) = (*l, *r);
+                        self.visit(l, in_function, in_loop);
+                        node = r;
+                    }
+                    Node::Call(callee, args, _) => {
+                        if !in_function {
+                            *self.has_exec = true;
+                        }
+                        let callee = *callee;
+                        self.visit(callee, in_function, in_loop);
+                        let len = args.len();
+                        if len == 0 {
+                            return;
+                        }
+                        for &arg in &args[..len - 1] {
+                            self.visit(arg, in_function, in_loop);
+                        }
+                        node = args[len - 1];
+                    }
+                    Node::Function(_, _, body) => {
+                        self.visit(*body, true, in_loop);
+                        return;
+                    }
+                    Node::Block(ss) => {
+                        for &s in ss {
+                            self.visit(s, in_function, in_loop);
+                        }
+                        return;
+                    }
+                    Node::Assign(vs, es) => {
+                        for &v in vs {
+                            self.visit(v, in_function, in_loop);
+                        }
+                        for &e in es {
+                            self.visit(e, in_function, in_loop);
+                        }
+                        return;
+                    }
+                    Node::Local(_, es) => {
+                        for &e in es {
+                            self.visit(e, in_function, in_loop);
+                        }
+                        return;
+                    }
+                    Node::Return(es) => {
+                        if !in_function {
+                            *self.has_early_exit = true;
+                        }
+                        for &e in es {
+                            self.visit(e, in_function, in_loop);
+                        }
+                        return;
+                    }
+                    Node::If(arms, eb) => {
+                        for arm in arms {
+                            self.visit(arm.cond, in_function, in_loop);
+                            self.visit(arm.body, in_function, in_loop);
+                        }
+                        if let Some(eb) = eb {
+                            node = *eb;
+                        } else {
+                            return;
+                        }
+                    }
+                    Node::While(cond, body) => {
+                        let (cond, body) = (*cond, *body);
+                        self.visit(cond, in_function, true);
+                        self.visit(body, in_function, true);
+                        return;
+                    }
+                    Node::Repeat(body, cond) => {
+                        let (body, cond) = (*body, *cond);
+                        self.visit(body, in_function, true);
+                        self.visit(cond, in_function, true);
+                        return;
+                    }
+                    Node::Do(body) => {
+                        node = *body;
+                    }
+                    Node::Localfunc(_, fn_node) => {
+                        node = *fn_node;
+                    }
+                    Node::Funcstat(target, fn_node) => {
+                        let (target, fn_node) = (*target, *fn_node);
+                        self.visit(target, in_function, in_loop);
+                        node = fn_node;
+                    }
+                    Node::Fornum(_, a, b, c, body) => {
+                        let (a, b, c, body) = (*a, *b, *c, *body);
+                        self.visit(a, in_function, true);
+                        self.visit(b, in_function, true);
+                        if let Some(c) = c {
+                            self.visit(c, in_function, true);
+                        }
+                        self.visit(body, in_function, true);
+                        return;
+                    }
+                    Node::Forin(_, es, body) => {
+                        if !in_function {
+                            *self.has_exec = true;
+                        }
+                        for &e in es {
+                            self.visit(e, in_function, true);
+                        }
+                        self.visit(*body, in_function, true);
+                        return;
+                    }
+                    Node::Table(fields) => {
+                        for field in fields {
+                            match field {
+                                storm_lua_syntax::ast::TableField::Arr(v)
+                                | storm_lua_syntax::ast::TableField::Name(_, v) => {
+                                    self.visit(*v, in_function, in_loop);
+                                }
+                                storm_lua_syntax::ast::TableField::KVar(k, v) => {
+                                    self.visit(*k, in_function, in_loop);
+                                    self.visit(*v, in_function, in_loop);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn scan_unconditional_stmts(
+        nodes: &[Node],
+        res: &Resolution,
+        stmts: &[NodeId],
+        allow_global: bool,
+        generation: u32,
+        state: &mut ScanState,
+        had_exec_before: &mut bool,
+        had_early_exit: &mut bool,
+        remaining: &mut usize,
+        dominated: &mut [bool],
+    ) {
+        let checkpoint = state.local_decls_stack.len();
+        for &s in stmts {
+            if *had_early_exit || *remaining == 0 {
+                break;
+            }
+            match &nodes[s as usize] {
+                Node::Local(_, _) => {
+                    if let Some(bids) = res.node_bids.get(s as usize) {
+                        for &bid in bids {
+                            if state.local_decls[bid as usize] != generation {
+                                state.local_decls[bid as usize] = generation;
+                                state.local_decls_stack.push(bid);
+                            }
+                        }
+                    }
+                }
+                Node::Do(inner) => {
+                    if let Node::Block(inner_stmts) = &nodes[*inner as usize] {
+                        scan_unconditional_stmts(
+                            nodes,
+                            res,
+                            inner_stmts,
+                            allow_global,
+                            generation,
+                            state,
+                            had_exec_before,
+                            had_early_exit,
+                            remaining,
+                            dominated,
+                        );
+                        continue;
+                    }
+                }
+                Node::Funcstat(target, _) => {
+                    if matches!(nodes[*target as usize], Node::Name(_)) {
+                        if let Some(bid) = res.node_bid[*target as usize] {
+                            let binding = &res.bindings[bid as usize];
+                            if binding.function_node.is_some()
+                                && matches!(binding.kind, BindingKind::Local | BindingKind::Global)
+                                && (binding.kind == BindingKind::Local || allow_global)
+                            {
+                                *remaining -= 1;
+                                let kind_ok = match binding.kind {
+                                    BindingKind::Global => allow_global,
+                                    BindingKind::Local => {
+                                        state.local_decls[bid as usize] == generation
+                                    }
+                                    _ => false,
+                                };
+                                if kind_ok
+                                    && !*had_early_exit
+                                    && state.direct_reads[bid as usize] != generation
+                                    && !(*had_exec_before
+                                        && state.fn_reads[bid as usize] == generation)
+                                {
+                                    dominated[bid as usize] = true;
+                                }
+                                if *remaining == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut ctx = StmtInfoCtx {
+                nodes,
+                res,
+                generation,
+                direct_reads: &mut state.direct_reads,
+                fn_reads: &mut state.fn_reads,
+                has_exec: had_exec_before,
+                has_early_exit: had_early_exit,
+            };
+            ctx.visit(s, false, false);
+        }
+        for bid in state.local_decls_stack.drain(checkpoint..) {
+            state.local_decls[bid as usize] = 0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn visit_blocks(
         ast: &Ast,
+        nodes: &[Node],
         res: &Resolution,
         node: NodeId,
         is_root: bool,
-        dominated: &mut std::collections::HashSet<BindingId>,
+        root_has_goto_or_label: Option<bool>,
+        state: &mut ScanState,
+        dominated: &mut [bool],
     ) {
-        if let Node::Block(stmts) = ast.node(node) {
-            let mut has_goto_or_label = false;
-            let mut dummy_dr = std::collections::HashSet::new();
-            let mut dummy_fr = std::collections::HashSet::new();
-            let mut dummy_exec = false;
-            let mut dummy_exit = false;
-            for &s in stmts {
-                collect_stmt_info(
-                    ast,
-                    res,
-                    s,
-                    false,
-                    false,
-                    &mut dummy_dr,
-                    &mut dummy_fr,
-                    &mut dummy_exec,
-                    &mut dummy_exit,
-                    &mut has_goto_or_label,
-                );
+        match &nodes[node as usize] {
+            Node::Name(_)
+            | Node::Num(_)
+            | Node::Str(_)
+            | Node::Nil
+            | Node::Bool(_)
+            | Node::Vararg
+            | Node::Break
+            | Node::Goto(_)
+            | Node::Label(_) => return,
+            Node::Block(stmts) => {
+                let mut remaining = count_candidate_funcstats(nodes, res, stmts, is_root);
+                if remaining > 0 {
+                    let has_goto = if is_root {
+                        root_has_goto_or_label.unwrap_or_else(|| {
+                            stmts
+                                .iter()
+                                .any(|&s| subtree_has_goto_or_label(ast, nodes, s))
+                        })
+                    } else {
+                        stmts
+                            .iter()
+                            .any(|&s| subtree_has_goto_or_label(ast, nodes, s))
+                    };
+                    if !has_goto {
+                        state.generation += 1;
+                        let generation = state.generation;
+                        let mut had_exec_before = false;
+                        let mut had_early_exit = false;
+                        scan_unconditional_stmts(
+                            nodes,
+                            res,
+                            stmts,
+                            is_root,
+                            generation,
+                            state,
+                            &mut had_exec_before,
+                            &mut had_early_exit,
+                            &mut remaining,
+                            dominated,
+                        );
+                    }
+                }
             }
-            if !has_goto_or_label {
-                let mut direct_reads = std::collections::HashSet::new();
-                let mut fn_reads = std::collections::HashSet::new();
-                let mut had_exec_before = false;
-                let mut had_early_exit = false;
-                let local_decls = std::collections::HashSet::new();
-                scan_unconditional_stmts(
-                    ast,
-                    res,
-                    stmts,
-                    is_root,
-                    &local_decls,
-                    &mut direct_reads,
-                    &mut fn_reads,
-                    &mut had_exec_before,
-                    &mut had_early_exit,
-                    dominated,
-                );
-            }
+            _ => {}
         }
         for_each_child(ast, node, &mut |child| {
-            visit_blocks(ast, res, child, false, dominated);
+            visit_blocks(ast, nodes, res, child, false, None, state, dominated);
         });
     }
 
-    let mut dominated = std::collections::HashSet::new();
-    visit_blocks(ast, res, root, true, &mut dominated);
+    let mut state = ScanState {
+        direct_reads: vec![0; res.bindings.len()],
+        fn_reads: vec![0; res.bindings.len()],
+        local_decls: vec![0; res.bindings.len()],
+        local_decls_stack: Vec::new(),
+        generation: 0,
+    };
+    if scan_nested_blocks {
+        visit_blocks(
+            ast,
+            nodes,
+            res,
+            root,
+            true,
+            root_has_goto_or_label,
+            &mut state,
+            &mut dominated,
+        );
+    } else if let Node::Block(stmts) = &nodes[root as usize] {
+        let mut remaining = count_candidate_funcstats(nodes, res, stmts, true);
+        if remaining > 0 {
+            let has_goto = root_has_goto_or_label.unwrap_or_else(|| {
+                stmts
+                    .iter()
+                    .any(|&s| subtree_has_goto_or_label(ast, nodes, s))
+            });
+            if !has_goto {
+                state.generation += 1;
+                let generation = state.generation;
+                let mut had_exec_before = false;
+                let mut had_early_exit = false;
+                scan_unconditional_stmts(
+                    nodes,
+                    res,
+                    stmts,
+                    true,
+                    generation,
+                    &mut state,
+                    &mut had_exec_before,
+                    &mut had_early_exit,
+                    &mut remaining,
+                    &mut dominated,
+                );
+            }
+        }
+    }
     dominated
 }
 
 /// API tables lose builtin identity when mutated through any known alias or
 /// passed as table values to unknown code. This is shared by effect analysis
 /// and the lightweight alias collector used by field renaming.
-pub fn mutated_builtin_roots(
-    ast: &Ast,
-    res: &Resolution,
-    root: NodeId,
-) -> std::collections::HashSet<String> {
-    use std::collections::{HashMap, HashSet};
-    fn base(ast: &Ast, res: &Resolution, mut node: NodeId) -> Option<BindingId> {
-        loop {
-            match ast.node(node) {
-                Node::Name(_) => return res.node_bid[node as usize],
-                Node::Paren(inner) | Node::Methodname(inner, _) | Node::Index(inner, _, _) => {
-                    node = *inner
-                }
-                _ => return None,
-            }
-        }
-    }
-    fn named_base(ast: &Ast, res: &Resolution, mut node: NodeId) -> Option<BindingId> {
-        while let Node::Paren(inner) = ast.node(node) {
-            node = *inner;
-        }
-        matches!(ast.node(node), Node::Name(_))
-            .then(|| res.node_bid[node as usize])
-            .flatten()
-    }
-    // A value produced by an `and`/`or` chain can be either operand's value
-    // (recursively), so any leaf reachable through such a chain -- or
-    // through parentheses -- may flow into the result. Collect the leaf
-    // bases of a value expression under that may-flow reading; outside an
-    // and/or chain this is exactly `base` on the whole value.
-    fn value_bases(ast: &Ast, res: &Resolution, node: NodeId, out: &mut Vec<BindingId>) {
-        match ast.node(node) {
-            Node::Paren(inner) => value_bases(ast, res, *inner, out),
-            Node::Bin(op, l, r) if matches!(op.as_str(), "and" | "or") => {
-                value_bases(ast, res, *l, out);
-                value_bases(ast, res, *r, out);
-            }
-            _ => {
-                if let Some(bid) = base(ast, res, node) {
-                    out.push(bid);
-                }
-            }
-        }
-    }
-    // The escape-reading twin of `value_bases`: leaves are read with
-    // `named_base`, so only plain names passed as values count as escapes.
-    fn named_value_bases(ast: &Ast, res: &Resolution, node: NodeId, out: &mut Vec<BindingId>) {
-        match ast.node(node) {
-            Node::Paren(inner) => named_value_bases(ast, res, *inner, out),
-            Node::Bin(op, l, r) if matches!(op.as_str(), "and" | "or") => {
-                named_value_bases(ast, res, *l, out);
-                named_value_bases(ast, res, *r, out);
-            }
-            _ => {
-                if let Some(bid) = named_base(ast, res, node) {
-                    out.push(bid);
-                }
-            }
-        }
-    }
-    // The table an indexed assignment writes through can itself sit under
-    // parentheses or an and/or chain (a parenthesized prefix expression);
-    // collect every name that may be that table.
-    fn target_bases(ast: &Ast, res: &Resolution, node: NodeId, out: &mut Vec<BindingId>) {
-        match ast.node(node) {
-            Node::Name(_) => {
-                if let Some(bid) = res.node_bid[node as usize] {
-                    out.push(bid);
-                }
-            }
+const _: () = assert!(API_ROOTS.len() <= 64);
+
+#[inline]
+fn api_root_index(name: &str) -> Option<usize> {
+    API_ROOTS.iter().position(|&root_name| root_name == name)
+}
+
+#[inline]
+fn alias_base(nodes: &[Node], res: &Resolution, mut node: NodeId) -> Option<BindingId> {
+    loop {
+        match &nodes[node as usize] {
+            Node::Name(_) => return res.node_bid[node as usize],
             Node::Paren(inner) | Node::Methodname(inner, _) | Node::Index(inner, _, _) => {
-                target_bases(ast, res, *inner, out)
+                node = *inner
             }
-            Node::Bin(op, l, r) if matches!(op.as_str(), "and" | "or") => {
-                target_bases(ast, res, *l, out);
-                target_bases(ast, res, *r, out);
-            }
-            _ => {}
+            _ => return None,
         }
     }
-    // Alias roots are a union: overwriting an alias later does not undo a
-    // mutation that could have happened through its previous value.
-    let mut aliases = HashMap::<BindingId, HashSet<String>>::new();
-    for (bid, binding) in res.bindings.iter().enumerate().skip(1) {
-        let name = ast.strings.get(binding.name);
-        if binding.kind == BindingKind::Global && api_roots(name) {
-            aliases.insert(bid as BindingId, HashSet::from([name.to_string()]));
+}
+
+#[inline]
+fn alias_named_base(nodes: &[Node], res: &Resolution, mut node: NodeId) -> Option<BindingId> {
+    while let Node::Paren(inner) = nodes[node as usize] {
+        node = inner;
+    }
+    matches!(nodes[node as usize], Node::Name(_))
+        .then(|| res.node_bid[node as usize])
+        .flatten()
+}
+
+fn push_value_base_edges(
+    nodes: &[Node],
+    res: &Resolution,
+    node: NodeId,
+    to: BindingId,
+    edges: &mut Vec<(BindingId, BindingId)>,
+) {
+    match &nodes[node as usize] {
+        Node::Paren(inner) => push_value_base_edges(nodes, res, *inner, to, edges),
+        Node::Bin(op, l, r) if matches!(op.as_str(), "and" | "or") => {
+            push_value_base_edges(nodes, res, *l, to, edges);
+            push_value_base_edges(nodes, res, *r, to, edges);
+        }
+        _ => {
+            if let Some(from) = alias_base(nodes, res, node) {
+                edges.push((to, from));
+            }
         }
     }
-    let mut edges = Vec::new();
-    let mut mutated = Vec::new();
-    let mut scratch = Vec::new();
-    storm_lua_syntax::ast_utils::walk(ast, root, &mut |node| match ast.node(node) {
+}
+
+fn push_named_value_bases(
+    nodes: &[Node],
+    res: &Resolution,
+    node: NodeId,
+    out: &mut Vec<BindingId>,
+) {
+    match &nodes[node as usize] {
+        Node::Paren(inner) => push_named_value_bases(nodes, res, *inner, out),
+        Node::Bin(op, l, r) if matches!(op.as_str(), "and" | "or") => {
+            push_named_value_bases(nodes, res, *l, out);
+            push_named_value_bases(nodes, res, *r, out);
+        }
+        _ => {
+            if let Some(bid) = alias_named_base(nodes, res, node) {
+                out.push(bid);
+            }
+        }
+    }
+}
+
+fn push_target_bases(nodes: &[Node], res: &Resolution, node: NodeId, out: &mut Vec<BindingId>) {
+    match &nodes[node as usize] {
+        Node::Name(_) => {
+            if let Some(bid) = res.node_bid[node as usize] {
+                out.push(bid);
+            }
+        }
+        Node::Paren(inner) | Node::Methodname(inner, _) | Node::Index(inner, _, _) => {
+            push_target_bases(nodes, res, *inner, out)
+        }
+        Node::Bin(op, l, r) if matches!(op.as_str(), "and" | "or") => {
+            push_target_bases(nodes, res, *l, out);
+            push_target_bases(nodes, res, *r, out);
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn record_mutated_root_node(
+    nodes: &[Node],
+    res: &Resolution,
+    node: NodeId,
+    edges: &mut Vec<(BindingId, BindingId)>,
+    mutated: &mut Vec<BindingId>,
+) {
+    match &nodes[node as usize] {
         Node::Local(_, values) => {
-            for (bid, value) in res.node_bids[node as usize].iter().zip(values) {
-                value_bases(ast, res, *value, &mut scratch);
-                for source in scratch.drain(..) {
-                    edges.push((*bid, source));
-                }
+            for (&bid, &value) in res.node_bids[node as usize].iter().zip(values) {
+                push_value_base_edges(nodes, res, value, bid, edges);
             }
         }
         Node::Assign(targets, values) => {
-            for target in targets {
-                if matches!(ast.node(*target), Node::Index(..) | Node::Methodname(..)) {
-                    target_bases(ast, res, *target, &mut scratch);
-                    mutated.append(&mut scratch);
+            for &target in targets {
+                if matches!(
+                    nodes[target as usize],
+                    Node::Index(..) | Node::Methodname(..)
+                ) {
+                    push_target_bases(nodes, res, target, mutated);
                 }
             }
-            for (target, value) in targets.iter().zip(values) {
-                if !matches!(ast.node(*target), Node::Name(_)) {
-                    named_value_bases(ast, res, *value, &mut scratch);
-                    mutated.append(&mut scratch);
-                } else if let Some(to) = base(ast, res, *target) {
-                    value_bases(ast, res, *value, &mut scratch);
-                    for from in scratch.drain(..) {
-                        edges.push((to, from));
-                    }
+            for (&target, &value) in targets.iter().zip(values) {
+                if !matches!(nodes[target as usize], Node::Name(_)) {
+                    push_named_value_bases(nodes, res, value, mutated);
+                } else if let Some(to) = alias_base(nodes, res, target) {
+                    push_value_base_edges(nodes, res, value, to, edges);
                 }
             }
         }
-        Node::Funcstat(target, _) if !matches!(ast.node(*target), Node::Name(_)) => {
-            target_bases(ast, res, *target, &mut scratch);
-            mutated.append(&mut scratch);
+        Node::Funcstat(target, _) if !matches!(nodes[*target as usize], Node::Name(_)) => {
+            push_target_bases(nodes, res, *target, mutated);
         }
         Node::Call(_, args, _) | Node::Return(args) => {
-            for arg in args {
-                named_value_bases(ast, res, *arg, &mut scratch);
-                mutated.append(&mut scratch);
+            for &arg in args {
+                push_named_value_bases(nodes, res, arg, mutated);
             }
         }
         Node::Forin(_, expressions, _) => {
-            // The generic-for protocol passes the state and control
-            // values to the iterator function on every step, so a
-            // builtin root flowing into those positions escapes to
-            // the iterator exactly as if it were a call argument.
-            // (The iterator expression itself is in function
-            // position, not value position, and is not an escape,
-            // mirroring how a call's function is not an argument.)
-            for value in expressions.iter().skip(1) {
-                named_value_bases(ast, res, *value, &mut scratch);
-                mutated.append(&mut scratch);
+            for &value in expressions.iter().skip(1) {
+                push_named_value_bases(nodes, res, value, mutated);
             }
         }
         Node::Table(fields) => {
@@ -662,38 +939,84 @@ pub fn mutated_builtin_roots(
                 match field {
                     storm_lua_syntax::TableField::Arr(v)
                     | storm_lua_syntax::TableField::Name(_, v) => {
-                        named_value_bases(ast, res, *v, &mut scratch);
-                        mutated.append(&mut scratch);
+                        push_named_value_bases(nodes, res, *v, mutated);
                     }
                     storm_lua_syntax::TableField::KVar(k, v) => {
-                        named_value_bases(ast, res, *k, &mut scratch);
-                        mutated.append(&mut scratch);
-                        named_value_bases(ast, res, *v, &mut scratch);
-                        mutated.append(&mut scratch);
+                        push_named_value_bases(nodes, res, *k, mutated);
+                        push_named_value_bases(nodes, res, *v, mutated);
                     }
                 }
             }
         }
         _ => {}
-    });
+    }
+}
+
+fn solve_mutated_roots_mask(
+    aliases: &mut [u64],
+    edges: &[(BindingId, BindingId)],
+    mutated: &[BindingId],
+) -> u64 {
     loop {
         let mut changed = false;
-        for (to, from) in &edges {
-            if let Some(roots) = aliases.get(from).cloned() {
-                let target = aliases.entry(*to).or_default();
-                let before = target.len();
-                target.extend(roots);
-                changed |= before != target.len();
+        for &(to, from) in edges {
+            let from_mask = aliases[from as usize];
+            if from_mask != 0 {
+                let target = &mut aliases[to as usize];
+                let next = *target | from_mask;
+                if next != *target {
+                    *target = next;
+                    changed = true;
+                }
             }
         }
         if !changed {
             break;
         }
     }
-    mutated
-        .into_iter()
-        .flat_map(|bid| aliases.get(&bid).into_iter().flatten().cloned())
-        .collect()
+    let mut mutated_mask = 0u64;
+    for &bid in mutated {
+        mutated_mask |= aliases[bid as usize];
+    }
+    mutated_mask
+}
+
+fn mutated_builtin_roots_mask(ast: &Ast, res: &Resolution, root: NodeId) -> u64 {
+    let mut aliases = vec![0u64; res.bindings.len()];
+    let mut has_any_api_root = false;
+    for (bid, binding) in res.bindings.iter().enumerate().skip(1) {
+        if binding.kind == BindingKind::Global {
+            if let Some(idx) = api_root_index(ast.strings.get(binding.name)) {
+                aliases[bid] = 1u64 << idx;
+                has_any_api_root = true;
+            }
+        }
+    }
+    if !has_any_api_root {
+        return 0;
+    }
+    let nodes: &[Node] = &ast.nodes;
+    let mut edges = Vec::new();
+    let mut mutated = Vec::new();
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |node| {
+        record_mutated_root_node(nodes, res, node, &mut edges, &mut mutated);
+    });
+    solve_mutated_roots_mask(&mut aliases, &edges, &mutated)
+}
+
+pub fn mutated_builtin_roots(
+    ast: &Ast,
+    res: &Resolution,
+    root: NodeId,
+) -> std::collections::HashSet<String> {
+    let mask = mutated_builtin_roots_mask(ast, res, root);
+    let mut out = std::collections::HashSet::with_capacity(mask.count_ones() as usize);
+    for (idx, &name) in API_ROOTS.iter().enumerate() {
+        if (mask & (1u64 << idx)) != 0 {
+            out.insert(name.to_string());
+        }
+    }
+    out
 }
 
 /// Statically proven Vehicle callback phase for an AST node.
@@ -717,136 +1040,363 @@ fn compute_callback_phases(
     root: NodeId,
     writes: &[u32],
 ) -> Vec<CallbackPhase> {
-    let mut node_phase = vec![CallbackPhase::Unknown; ast.nodes.len()];
-    if (root as usize) >= ast.nodes.len() || !matches!(ast.node(root), Node::Block(_)) {
+    let nodes: &[Node] = &ast.nodes;
+    let mut node_phase = vec![CallbackPhase::Unknown; nodes.len()];
+    if (root as usize) >= nodes.len() || !matches!(nodes[root as usize], Node::Block(_)) {
         return node_phase;
     }
-    if res
-        .bindings
-        .iter()
-        .skip(1)
-        .any(|b| ast.strings.get(b.name) == "_ENV")
-    {
-        return node_phase;
-    }
-    let mut reachable = Vec::new();
-    walk(ast, root, &mut reachable);
-
-    let mut reads = vec![0u32; res.bindings.len()];
-    for &nid in &reachable {
-        if let Node::Name(sid) = ast.nodes[nid as usize] {
-            let name = ast.strings.get(sid);
-            if name == "_ENV" {
-                return node_phase;
-            }
-            if matches!(name, "_G" | "rawget" | "rawset" | "load" | "loadstring") {
-                if let Some(bid) = res.node_bid[nid as usize] {
-                    if res.bindings[bid as usize].kind == BindingKind::Global {
-                        return node_phase;
-                    }
-                }
-            }
-            if let Some(bid) = res.node_bid[nid as usize] {
-                if !res.node_write[nid as usize] {
-                    reads[bid as usize] += 1;
-                }
-            }
-        }
-    }
-
-    // Certify global `onTick` / `onDraw` function literals when the script
-    // never reads/calls that global itself and every write assigns a literal
-    // `Node::Function` directly.
-    let mut fn_phase: std::collections::HashMap<NodeId, CallbackPhase> =
-        std::collections::HashMap::new();
+    let mut on_tick_bid: Option<BindingId> = None;
+    let mut on_draw_bid: Option<BindingId> = None;
+    let mut forbidden_global = vec![false; res.bindings.len()];
     for (bid_idx, binding) in res.bindings.iter().enumerate().skip(1) {
-        if binding.kind != BindingKind::Global {
-            continue;
+        let name = ast.strings.get(binding.name);
+        if name == "_ENV" {
+            return node_phase;
         }
-        let target_phase = match ast.strings.get(binding.name) {
-            "onTick" => CallbackPhase::TickOnly,
-            "onDraw" => CallbackPhase::DrawOnly,
-            _ => continue,
-        };
-        let bid = bid_idx as BindingId;
-        if reads[bid_idx] != 0 || writes[bid_idx] == 0 {
-            continue;
-        }
-        let mut assigned_fns = Vec::new();
-        let mut all_valid = true;
-        for &nid in &reachable {
-            match &ast.nodes[nid as usize] {
-                Node::Funcstat(target, fn_node) => {
-                    if matches!(ast.node(*target), Node::Name(_))
-                        && res.node_bid[*target as usize] == Some(bid)
-                    {
-                        if matches!(ast.node(*fn_node), Node::Function(..)) {
-                            assigned_fns.push(*fn_node);
-                        } else {
-                            all_valid = false;
-                        }
-                    }
-                }
-                Node::Assign(targets, exprs) => {
-                    for (idx, &target) in targets.iter().enumerate() {
-                        if matches!(ast.node(target), Node::Name(_))
-                            && res.node_bid[target as usize] == Some(bid)
-                        {
-                            // Reject if an earlier RHS could multi-expand or RHS is missing/non-Function.
-                            let earlier_clean = exprs
-                                .iter()
-                                .take(idx)
-                                .all(|&e| !matches!(ast.node(e), Node::Call(..) | Node::Vararg));
-                            match exprs.get(idx) {
-                                Some(&expr)
-                                    if earlier_clean
-                                        && matches!(ast.node(expr), Node::Function(..)) =>
-                                {
-                                    assigned_fns.push(expr);
-                                }
-                                _ => all_valid = false,
-                            }
-                        }
-                    }
+        if binding.kind == BindingKind::Global {
+            match name {
+                "onTick" if writes[bid_idx] > 0 => on_tick_bid = Some(bid_idx as BindingId),
+                "onDraw" if writes[bid_idx] > 0 => on_draw_bid = Some(bid_idx as BindingId),
+                "_G" | "rawget" | "rawset" | "load" | "loadstring" => {
+                    forbidden_global[bid_idx] = true;
                 }
                 _ => {}
             }
         }
-        if all_valid && assigned_fns.len() == writes[bid_idx] as usize {
-            for fn_node in assigned_fns {
-                fn_phase.insert(fn_node, target_phase);
+    }
+    if on_tick_bid.is_none() && on_draw_bid.is_none() {
+        return node_phase;
+    }
+
+    struct PhaseScan<'a> {
+        ast: &'a Ast,
+        nodes: &'a [Node],
+        res: &'a Resolution,
+        on_tick_bid: Option<BindingId>,
+        on_draw_bid: Option<BindingId>,
+        forbidden_global: &'a [bool],
+        aborted: bool,
+        on_tick_read: bool,
+        on_draw_read: bool,
+        on_tick_fns: Vec<NodeId>,
+        on_draw_fns: Vec<NodeId>,
+        on_tick_valid: bool,
+        on_draw_valid: bool,
+        non_call_ref: Vec<bool>,
+        direct_fn_nodes: FxHashSet<NodeId>,
+        non_direct_fn_refs: Vec<(NodeId, usize)>,
+        direct_calls: Vec<(BindingId, Option<NodeId>)>,
+    }
+
+    impl<'a> PhaseScan<'a> {
+        fn check_assign_target(
+            &mut self,
+            bid: BindingId,
+            target_bid: Option<BindingId>,
+            exprs: &[NodeId],
+            idx: usize,
+            is_tick: bool,
+        ) {
+            if target_bid != Some(bid) {
+                return;
+            }
+            let earlier_clean = exprs
+                .iter()
+                .take(idx)
+                .all(|&e| !matches!(self.nodes[e as usize], Node::Call(..) | Node::Vararg));
+            match exprs.get(idx) {
+                Some(&expr)
+                    if earlier_clean && matches!(self.nodes[expr as usize], Node::Function(..)) =>
+                {
+                    if is_tick {
+                        self.on_tick_fns.push(expr);
+                    } else {
+                        self.on_draw_fns.push(expr);
+                    }
+                }
+                _ => {
+                    if is_tick {
+                        self.on_tick_valid = false;
+                    } else {
+                        self.on_draw_valid = false;
+                    }
+                }
             }
         }
+
+        fn visit(
+            &mut self,
+            mut nid: NodeId,
+            enclosing_fn: Option<NodeId>,
+            mut is_direct_callee_or_def: bool,
+        ) {
+            loop {
+                if self.aborted {
+                    return;
+                }
+                match &self.nodes[nid as usize] {
+                    Node::Name(sid) => {
+                        if let Some(bid) = self.res.node_bid[nid as usize] {
+                            let b = bid as usize;
+                            if self.forbidden_global[b] {
+                                self.aborted = true;
+                                return;
+                            }
+                            if !self.res.node_write[nid as usize] {
+                                if self.on_tick_bid == Some(bid) {
+                                    self.on_tick_read = true;
+                                } else if self.on_draw_bid == Some(bid) {
+                                    self.on_draw_read = true;
+                                }
+                            }
+                            if self.res.bindings[b].function_node.is_some() {
+                                if is_direct_callee_or_def {
+                                    self.direct_fn_nodes.insert(nid);
+                                } else {
+                                    self.non_direct_fn_refs.push((nid, b));
+                                }
+                            }
+                        } else if self.ast.strings.get(*sid) == "_ENV" {
+                            self.aborted = true;
+                        }
+                        return;
+                    }
+                    Node::Num(_)
+                    | Node::Str(_)
+                    | Node::Nil
+                    | Node::Bool(_)
+                    | Node::Vararg
+                    | Node::Break
+                    | Node::Goto(_)
+                    | Node::Label(_) => return,
+                    Node::Paren(e)
+                    | Node::Un(_, e)
+                    | Node::Methodname(e, _)
+                    | Node::Callstat(e)
+                    | Node::Do(e)
+                    | Node::Localfunc(_, e) => {
+                        nid = *e;
+                        is_direct_callee_or_def = false;
+                    }
+                    Node::Bin(_, l, r) | Node::Index(l, r, _) => {
+                        let (l, r) = (*l, *r);
+                        self.visit(l, enclosing_fn, false);
+                        nid = r;
+                        is_direct_callee_or_def = false;
+                    }
+                    Node::Call(callee, args, method) => {
+                        let (callee, is_direct) = (
+                            *callee,
+                            method.is_none()
+                                && matches!(self.nodes[*callee as usize], Node::Name(_)),
+                        );
+                        if is_direct {
+                            if let Some(bid) = self.res.node_bid[callee as usize] {
+                                if self.res.bindings[bid as usize].function_node.is_some() {
+                                    self.direct_calls.push((bid, enclosing_fn));
+                                }
+                            }
+                        }
+                        self.visit(callee, enclosing_fn, is_direct);
+                        let len = args.len();
+                        if len == 0 {
+                            return;
+                        }
+                        for &arg in &args[..len - 1] {
+                            self.visit(arg, enclosing_fn, false);
+                        }
+                        nid = args[len - 1];
+                        is_direct_callee_or_def = false;
+                    }
+                    Node::Funcstat(target, fn_node) => {
+                        let (target, fn_node) = (*target, *fn_node);
+                        let target_is_name = matches!(self.nodes[target as usize], Node::Name(_));
+                        if target_is_name {
+                            let target_bid = self.res.node_bid[target as usize];
+                            if let Some(bid) = self.on_tick_bid {
+                                if target_bid == Some(bid) {
+                                    if matches!(self.nodes[fn_node as usize], Node::Function(..)) {
+                                        self.on_tick_fns.push(fn_node);
+                                    } else {
+                                        self.on_tick_valid = false;
+                                    }
+                                }
+                            }
+                            if let Some(bid) = self.on_draw_bid {
+                                if target_bid == Some(bid) {
+                                    if matches!(self.nodes[fn_node as usize], Node::Function(..)) {
+                                        self.on_draw_fns.push(fn_node);
+                                    } else {
+                                        self.on_draw_valid = false;
+                                    }
+                                }
+                            }
+                        }
+                        self.visit(target, enclosing_fn, target_is_name);
+                        nid = fn_node;
+                        is_direct_callee_or_def = false;
+                    }
+                    Node::Assign(targets, exprs) => {
+                        for (idx, &target) in targets.iter().enumerate() {
+                            if matches!(self.nodes[target as usize], Node::Name(_)) {
+                                let target_bid = self.res.node_bid[target as usize];
+                                if let Some(bid) = self.on_tick_bid {
+                                    self.check_assign_target(bid, target_bid, exprs, idx, true);
+                                }
+                                if let Some(bid) = self.on_draw_bid {
+                                    self.check_assign_target(bid, target_bid, exprs, idx, false);
+                                }
+                            }
+                        }
+                        for &target in targets {
+                            self.visit(target, enclosing_fn, false);
+                        }
+                        for &expr in exprs {
+                            self.visit(expr, enclosing_fn, false);
+                        }
+                        return;
+                    }
+                    Node::Function(_, _, body) => {
+                        self.visit(*body, Some(nid), false);
+                        return;
+                    }
+                    Node::Block(ss) => {
+                        for &s in ss {
+                            self.visit(s, enclosing_fn, false);
+                        }
+                        return;
+                    }
+                    Node::Local(_, es) | Node::Return(es) => {
+                        for &e in es {
+                            self.visit(e, enclosing_fn, false);
+                        }
+                        return;
+                    }
+                    Node::If(arms, eb) => {
+                        for arm in arms {
+                            self.visit(arm.cond, enclosing_fn, false);
+                            self.visit(arm.body, enclosing_fn, false);
+                        }
+                        if let Some(eb) = eb {
+                            nid = *eb;
+                            is_direct_callee_or_def = false;
+                        } else {
+                            return;
+                        }
+                    }
+                    Node::While(a, b) | Node::Repeat(a, b) => {
+                        let (a, b) = (*a, *b);
+                        self.visit(a, enclosing_fn, false);
+                        nid = b;
+                        is_direct_callee_or_def = false;
+                    }
+                    Node::Fornum(_, a, b, c, body) => {
+                        let (a, b, c, body) = (*a, *b, *c, *body);
+                        self.visit(a, enclosing_fn, false);
+                        self.visit(b, enclosing_fn, false);
+                        if let Some(c) = c {
+                            self.visit(c, enclosing_fn, false);
+                        }
+                        nid = body;
+                        is_direct_callee_or_def = false;
+                    }
+                    Node::Forin(_, es, body) => {
+                        let body = *body;
+                        for &e in es {
+                            self.visit(e, enclosing_fn, false);
+                        }
+                        nid = body;
+                        is_direct_callee_or_def = false;
+                    }
+                    Node::Table(fields) => {
+                        for field in fields {
+                            match field {
+                                storm_lua_syntax::ast::TableField::Arr(v)
+                                | storm_lua_syntax::ast::TableField::Name(_, v) => {
+                                    self.visit(*v, enclosing_fn, false);
+                                }
+                                storm_lua_syntax::ast::TableField::KVar(k, v) => {
+                                    self.visit(*k, enclosing_fn, false);
+                                    self.visit(*v, enclosing_fn, false);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut scan = PhaseScan {
+        ast,
+        nodes,
+        res,
+        on_tick_bid,
+        on_draw_bid,
+        forbidden_global: &forbidden_global,
+        aborted: false,
+        on_tick_read: false,
+        on_draw_read: false,
+        on_tick_fns: Vec::new(),
+        on_draw_fns: Vec::new(),
+        on_tick_valid: true,
+        on_draw_valid: true,
+        non_call_ref: vec![false; res.bindings.len()],
+        direct_fn_nodes: FxHashSet::default(),
+        non_direct_fn_refs: Vec::new(),
+        direct_calls: Vec::new(),
+    };
+    scan.visit(root, None, false);
+    if scan.aborted {
+        return node_phase;
+    }
+
+    let mut fn_phase: FxHashMap<NodeId, CallbackPhase> = FxHashMap::default();
+    let tick_first = match (on_tick_bid, on_draw_bid) {
+        (Some(t), Some(d)) => t <= d,
+        _ => true,
+    };
+    let insert_tick = |fn_phase: &mut FxHashMap<NodeId, CallbackPhase>, fns: Vec<NodeId>| {
+        if let Some(bid) = on_tick_bid {
+            if !scan.on_tick_read
+                && scan.on_tick_valid
+                && fns.len() == writes[bid as usize] as usize
+            {
+                for fn_node in fns {
+                    fn_phase.insert(fn_node, CallbackPhase::TickOnly);
+                }
+            }
+        }
+    };
+    let insert_draw = |fn_phase: &mut FxHashMap<NodeId, CallbackPhase>, fns: Vec<NodeId>| {
+        if let Some(bid) = on_draw_bid {
+            if !scan.on_draw_read
+                && scan.on_draw_valid
+                && fns.len() == writes[bid as usize] as usize
+            {
+                for fn_node in fns {
+                    fn_phase.insert(fn_node, CallbackPhase::DrawOnly);
+                }
+            }
+        }
+    };
+    if tick_first {
+        insert_tick(&mut fn_phase, scan.on_tick_fns);
+        insert_draw(&mut fn_phase, scan.on_draw_fns);
+    } else {
+        insert_draw(&mut fn_phase, scan.on_draw_fns);
+        insert_tick(&mut fn_phase, scan.on_tick_fns);
     }
 
     if fn_phase.is_empty() {
         return node_phase;
     }
 
-    // Identify non-escaping internal helper bindings whose sole definition is
-    // `binding.function_node` and whose only references are direct calls.
-    let mut direct_callee_names = std::collections::HashSet::new();
-    let mut def_target_names = std::collections::HashSet::new();
-    for &nid in &reachable {
-        match &ast.nodes[nid as usize] {
-            Node::Call(callee, _, None) if matches!(ast.node(*callee), Node::Name(_)) => {
-                direct_callee_names.insert(*callee);
-            }
-            Node::Funcstat(target, _) if matches!(ast.node(*target), Node::Name(_)) => {
-                def_target_names.insert(*target);
-            }
-            _ => {}
-        }
-    }
-    let mut non_call_ref = vec![false; res.bindings.len()];
-    for &nid in &reachable {
-        if matches!(ast.node(nid), Node::Name(_))
-            && !direct_callee_names.contains(&nid)
-            && !def_target_names.contains(&nid)
-        {
-            if let Some(bid) = res.node_bid[nid as usize] {
-                non_call_ref[bid as usize] = true;
-            }
+    let mut non_call_ref = scan.non_call_ref;
+    for (nid, b) in scan.non_direct_fn_refs {
+        if !scan.direct_fn_nodes.contains(&nid) {
+            non_call_ref[b] = true;
         }
     }
 
@@ -877,122 +1427,201 @@ fn compute_callback_phases(
         }
     }
 
-    // Collect each helper's direct call sites along with the enclosing `Node::Function` (None = chunk root).
-    let mut helper_call_containers: Vec<Vec<Option<NodeId>>> = vec![Vec::new(); res.bindings.len()];
-    fn collect_calls(
-        ast: &Ast,
-        res: &Resolution,
-        is_helper: &[bool],
-        node: NodeId,
-        enclosing_fn: Option<NodeId>,
-        out: &mut [Vec<Option<NodeId>>],
-    ) {
-        let next_fn = if matches!(ast.node(node), Node::Function(..)) {
-            Some(node)
-        } else {
-            enclosing_fn
-        };
-        if let Node::Call(callee, _, None) = ast.node(node) {
-            if matches!(ast.node(*callee), Node::Name(_)) {
-                if let Some(bid) = res.node_bid[*callee as usize] {
-                    if is_helper[bid as usize] {
-                        out[bid as usize].push(enclosing_fn);
-                    }
-                }
-            }
-        }
-        for_each_child(ast, node, &mut |child| {
-            collect_calls(ast, res, is_helper, child, next_fn, out);
-        });
-    }
-    collect_calls(
-        ast,
-        res,
-        &is_helper,
-        root,
-        None,
-        &mut helper_call_containers,
-    );
-
-    // Monotonic fixpoint over helper call sites: None = unreached so far,
-    // Some(TickOnly / DrawOnly / Unknown) = joined phase of reached callers.
-    let mut helper_state: Vec<Option<CallbackPhase>> = vec![None; res.bindings.len()];
-    let join_phase =
-        |acc: Option<CallbackPhase>, incoming: CallbackPhase| -> Option<CallbackPhase> {
-            Some(match acc {
-                None => incoming,
-                Some(prev) if prev == incoming => prev,
-                Some(_) => CallbackPhase::Unknown,
-            })
-        };
-    for _ in 0..=helper_fns.len() {
-        let mut changed = false;
+    if !helper_fns.is_empty() {
+        // Populate helper call sites directly from the fused PhaseScan pass.
+        let mut helper_call_containers: Vec<Vec<Option<NodeId>>> =
+            vec![Vec::new(); res.bindings.len()];
+        let mut helper_fn_to_bid: FxHashMap<NodeId, BindingId> =
+            FxHashMap::with_capacity_and_hasher(helper_fns.len(), Default::default());
         for &(bid, fn_node) in &helper_fns {
-            let sites = &helper_call_containers[bid as usize];
-            if sites.is_empty() {
-                continue;
+            helper_fn_to_bid.entry(fn_node).or_insert(bid);
+        }
+        for (bid, container) in scan.direct_calls {
+            if is_helper[bid as usize] {
+                helper_call_containers[bid as usize].push(container);
             }
-            let mut next = helper_state[bid as usize];
-            for &container in sites {
-                let caller_phase = match container {
-                    None => Some(CallbackPhase::Unknown),
-                    Some(caller_fn) => {
-                        if let Some(&root_p) = fn_phase.get(&caller_fn) {
-                            Some(root_p)
-                        } else {
-                            // Find if `caller_fn` is itself one of `helper_fns`.
-                            helper_fns
-                                .iter()
-                                .find(|&&(_, f)| f == caller_fn)
-                                .map_or(Some(CallbackPhase::Unknown), |&(caller_bid, _)| {
-                                    helper_state[caller_bid as usize]
-                                })
+        }
+
+        // Monotonic fixpoint over helper call sites: None = unreached so far,
+        // Some(TickOnly / DrawOnly / Unknown) = joined phase of reached callers.
+        let mut helper_state: Vec<Option<CallbackPhase>> = vec![None; res.bindings.len()];
+        let join_phase =
+            |acc: Option<CallbackPhase>, incoming: CallbackPhase| -> Option<CallbackPhase> {
+                Some(match acc {
+                    None => incoming,
+                    Some(prev) if prev == incoming => prev,
+                    Some(_) => CallbackPhase::Unknown,
+                })
+            };
+        for _ in 0..=helper_fns.len() {
+            let mut changed = false;
+            for &(bid, fn_node) in &helper_fns {
+                let sites = &helper_call_containers[bid as usize];
+                if sites.is_empty() {
+                    continue;
+                }
+                let mut next = helper_state[bid as usize];
+                for &container in sites {
+                    let caller_phase = match container {
+                        None => Some(CallbackPhase::Unknown),
+                        Some(caller_fn) => {
+                            if let Some(&root_p) = fn_phase.get(&caller_fn) {
+                                Some(root_p)
+                            } else {
+                                // Find if `caller_fn` is itself one of `helper_fns`.
+                                helper_fn_to_bid
+                                    .get(&caller_fn)
+                                    .map_or(Some(CallbackPhase::Unknown), |&caller_bid| {
+                                        helper_state[caller_bid as usize]
+                                    })
+                            }
                         }
+                    };
+                    if let Some(cp) = caller_phase {
+                        next = join_phase(next, cp);
                     }
-                };
-                if let Some(cp) = caller_phase {
-                    next = join_phase(next, cp);
+                }
+                if next != helper_state[bid as usize] {
+                    helper_state[bid as usize] = next;
+                    if let Some(resolved) = next {
+                        fn_phase.insert(fn_node, resolved);
+                    }
+                    changed = true;
                 }
             }
-            if next != helper_state[bid as usize] {
-                helper_state[bid as usize] = next;
-                if let Some(resolved) = next {
-                    fn_phase.insert(fn_node, resolved);
-                }
-                changed = true;
+            if !changed {
+                break;
             }
         }
-        if !changed {
-            break;
+        for &(bid, fn_node) in &helper_fns {
+            let resolved = helper_state[bid as usize].unwrap_or(CallbackPhase::Unknown);
+            fn_phase.insert(fn_node, resolved);
         }
-    }
-    for &(bid, fn_node) in &helper_fns {
-        let resolved = helper_state[bid as usize].unwrap_or(CallbackPhase::Unknown);
-        fn_phase.insert(fn_node, resolved);
     }
 
     fn stamp_phases(
-        ast: &Ast,
-        node: NodeId,
-        current: CallbackPhase,
-        fn_phase: &std::collections::HashMap<NodeId, CallbackPhase>,
+        nodes: &[Node],
+        mut node: NodeId,
+        mut current: CallbackPhase,
+        fn_phase: &FxHashMap<NodeId, CallbackPhase>,
         out: &mut [CallbackPhase],
     ) {
-        out[node as usize] = current;
-        let child_phase = if matches!(ast.node(node), Node::Function(..)) {
-            fn_phase
-                .get(&node)
-                .copied()
-                .unwrap_or(CallbackPhase::Unknown)
-        } else {
-            current
-        };
-        for_each_child(ast, node, &mut |child| {
-            stamp_phases(ast, child, child_phase, fn_phase, out);
-        });
+        loop {
+            out[node as usize] = current;
+            match &nodes[node as usize] {
+                Node::Name(_)
+                | Node::Num(_)
+                | Node::Str(_)
+                | Node::Nil
+                | Node::Bool(_)
+                | Node::Vararg
+                | Node::Break
+                | Node::Goto(_)
+                | Node::Label(_) => return,
+                Node::Paren(e)
+                | Node::Un(_, e)
+                | Node::Methodname(e, _)
+                | Node::Callstat(e)
+                | Node::Do(e)
+                | Node::Localfunc(_, e) => {
+                    node = *e;
+                }
+                Node::Bin(_, l, r)
+                | Node::Index(l, r, _)
+                | Node::While(l, r)
+                | Node::Repeat(l, r)
+                | Node::Funcstat(l, r) => {
+                    let (l, r) = (*l, *r);
+                    stamp_phases(nodes, l, current, fn_phase, out);
+                    node = r;
+                }
+                Node::Function(_, _, body) => {
+                    current = fn_phase
+                        .get(&node)
+                        .copied()
+                        .unwrap_or(CallbackPhase::Unknown);
+                    node = *body;
+                }
+                Node::Call(callee, args, _) => {
+                    let callee = *callee;
+                    stamp_phases(nodes, callee, current, fn_phase, out);
+                    let len = args.len();
+                    if len == 0 {
+                        return;
+                    }
+                    for &arg in &args[..len - 1] {
+                        stamp_phases(nodes, arg, current, fn_phase, out);
+                    }
+                    node = args[len - 1];
+                }
+                Node::Block(ss) => {
+                    for &s in ss {
+                        stamp_phases(nodes, s, current, fn_phase, out);
+                    }
+                    return;
+                }
+                Node::Local(_, es) | Node::Return(es) => {
+                    for &e in es {
+                        stamp_phases(nodes, e, current, fn_phase, out);
+                    }
+                    return;
+                }
+                Node::Assign(vs, es) => {
+                    for &v in vs {
+                        stamp_phases(nodes, v, current, fn_phase, out);
+                    }
+                    for &e in es {
+                        stamp_phases(nodes, e, current, fn_phase, out);
+                    }
+                    return;
+                }
+                Node::If(arms, eb) => {
+                    for arm in arms {
+                        stamp_phases(nodes, arm.cond, current, fn_phase, out);
+                        stamp_phases(nodes, arm.body, current, fn_phase, out);
+                    }
+                    if let Some(eb) = eb {
+                        node = *eb;
+                    } else {
+                        return;
+                    }
+                }
+                Node::Fornum(_, a, b, c, body) => {
+                    let (a, b, c, body) = (*a, *b, *c, *body);
+                    stamp_phases(nodes, a, current, fn_phase, out);
+                    stamp_phases(nodes, b, current, fn_phase, out);
+                    if let Some(c) = c {
+                        stamp_phases(nodes, c, current, fn_phase, out);
+                    }
+                    node = body;
+                }
+                Node::Forin(_, es, body) => {
+                    let body = *body;
+                    for &e in es {
+                        stamp_phases(nodes, e, current, fn_phase, out);
+                    }
+                    node = body;
+                }
+                Node::Table(fields) => {
+                    for field in fields {
+                        match field {
+                            storm_lua_syntax::ast::TableField::Arr(v)
+                            | storm_lua_syntax::ast::TableField::Name(_, v) => {
+                                stamp_phases(nodes, *v, current, fn_phase, out);
+                            }
+                            storm_lua_syntax::ast::TableField::KVar(k, v) => {
+                                stamp_phases(nodes, *k, current, fn_phase, out);
+                                stamp_phases(nodes, *v, current, fn_phase, out);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
     }
     stamp_phases(
-        ast,
+        nodes,
         root,
         CallbackPhase::Unknown,
         &fn_phase,
@@ -1003,7 +1632,9 @@ fn compute_callback_phases(
 
 pub struct EffectAnalyzer<'a> {
     ast: &'a Ast,
+    nodes: &'a [Node],
     res: &'a Resolution,
+    root: NodeId,
     pub stable_reads: bool,
     /// bid → 実ノード。bindings の function_node から構築（bid 昇順）。
     pub functions: Vec<Option<NodeId>>,
@@ -1012,7 +1643,8 @@ pub struct EffectAnalyzer<'a> {
     /// bid → エイリアス名（挿入順の決定性のため Vec で保持。dump はこの順で出力）。
     pub api_alias_order: Vec<(BindingId, String)>,
     api_alias_map: Vec<Option<String>>,
-    node_phase: Vec<CallbackPhase>,
+    writes: Vec<u32>,
+    node_phase: std::sync::OnceLock<Vec<CallbackPhase>>,
     summary_has_unverified_total_api: Vec<bool>,
 }
 
@@ -1021,24 +1653,281 @@ impl<'a> EffectAnalyzer<'a> {
         let mut writes = vec![0u32; res.bindings.len()];
         let mut analyzer = Self {
             ast,
+            nodes: &ast.nodes,
             res,
+            root,
             stable_reads,
             functions: vec![None; res.bindings.len()],
             summaries: vec![None; res.bindings.len()],
             api_alias_order: Vec::new(),
             api_alias_map: vec![None; res.bindings.len()],
-            node_phase: Vec::new(),
+            writes: Vec::new(),
+            node_phase: std::sync::OnceLock::new(),
             summary_has_unverified_total_api: vec![false; res.bindings.len()],
         };
 
-        // Count actual root-reachable occurrences and collect builtin roots in
-        // the same traversal. Do not materialize a complete preorder node list.
-        // A later write may invalidate a root first seen as a read; remove those
-        // candidates before any alias propagation or effect query can use them.
-        analyzer.seed_root_occurrences(root, &mut writes);
-        let mutated = mutated_builtin_roots(ast, res, root);
-        analyzer.api_alias_order.retain(|(bid, name)| {
-            if writes[*bid as usize] == 0 && !mutated.contains(name) {
+        // Precompute API root indices per binding once, then fuse occurrence
+        // seeding, mutated-root edge collection, and root-block dominance into
+        // one preorder traversal of `root`.
+        let num_bindings = res.bindings.len();
+        let mut binding_api_root_idx = vec![u8::MAX; num_bindings];
+        let mut aliases = vec![0u64; num_bindings];
+        let mut has_any_api_root = false;
+        for (bid, binding) in res.bindings.iter().enumerate().skip(1) {
+            if binding.kind == BindingKind::Global {
+                if let Some(idx) = api_root_index(ast.strings.get(binding.name)) {
+                    binding_api_root_idx[bid] = idx as u8;
+                    aliases[bid] = 1u64 << idx;
+                    has_any_api_root = true;
+                }
+            }
+        }
+
+        let mut alias_context = RootBlockAliasContext {
+            first_read_stmt_plus_one: vec![0; num_bindings],
+            has_goto_or_label: false,
+        };
+        let mut edges = Vec::new();
+        let mut mutated = Vec::new();
+        {
+            struct FusedVisit<'a, 'b> {
+                analyzer: &'b mut EffectAnalyzer<'a>,
+                has_any_api_root: bool,
+                binding_api_root_idx: &'b [u8],
+                writes: &'b mut [u32],
+                first_read: &'b mut [u32],
+                has_goto_or_label: &'b mut bool,
+                edges: &'b mut Vec<(BindingId, BindingId)>,
+                mutated: &'b mut Vec<BindingId>,
+            }
+
+            impl<'a, 'b> FusedVisit<'a, 'b> {
+                fn visit(&mut self, mut node: NodeId, in_function: bool, stmt_plus_one: u32) {
+                    loop {
+                        let n = &self.analyzer.nodes[node as usize];
+                        match n {
+                            Node::Name(symbol) => {
+                                if let Some(bid) = self.analyzer.res.node_bid[node as usize] {
+                                    let b = bid as usize;
+                                    if self.analyzer.res.node_write[node as usize] {
+                                        self.writes[b] += 1;
+                                    } else if stmt_plus_one != 0 && self.first_read[b] == 0 {
+                                        self.first_read[b] = stmt_plus_one;
+                                    }
+                                    if self.writes[b] == 0
+                                        && self.binding_api_root_idx[b] != u8::MAX
+                                        && self.analyzer.api_alias_map[b].is_none()
+                                    {
+                                        let binding = &self.analyzer.res.bindings[b];
+                                        let name = self.analyzer.ast.strings.get(*symbol);
+                                        if name != "self"
+                                            && self.analyzer.ast.strings.get(binding.name) == name
+                                        {
+                                            self.analyzer.api_alias_set(bid, name.to_owned());
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                            Node::Goto(_) | Node::Label(_) => {
+                                if stmt_plus_one != 0 && !in_function {
+                                    *self.has_goto_or_label = true;
+                                }
+                                return;
+                            }
+                            Node::Num(_)
+                            | Node::Str(_)
+                            | Node::Nil
+                            | Node::Bool(_)
+                            | Node::Vararg
+                            | Node::Break => return,
+                            Node::Paren(e)
+                            | Node::Un(_, e)
+                            | Node::Methodname(e, _)
+                            | Node::Callstat(e)
+                            | Node::Do(e)
+                            | Node::Localfunc(_, e) => {
+                                node = *e;
+                            }
+                            Node::Bin(_, l, r)
+                            | Node::Index(l, r, _)
+                            | Node::While(l, r)
+                            | Node::Repeat(l, r) => {
+                                let (l, r) = (*l, *r);
+                                self.visit(l, in_function, stmt_plus_one);
+                                node = r;
+                            }
+                            Node::Function(_, _, body) => {
+                                self.visit(*body, true, stmt_plus_one);
+                                return;
+                            }
+                            Node::Block(ss) => {
+                                for &s in ss {
+                                    self.visit(s, in_function, stmt_plus_one);
+                                }
+                                return;
+                            }
+                            Node::If(arms, eb) => {
+                                for arm in arms {
+                                    self.visit(arm.cond, in_function, stmt_plus_one);
+                                    self.visit(arm.body, in_function, stmt_plus_one);
+                                }
+                                if let Some(eb) = eb {
+                                    node = *eb;
+                                } else {
+                                    return;
+                                }
+                            }
+                            Node::Fornum(_, a, b, c, body) => {
+                                let (a, b, c, body) = (*a, *b, *c, *body);
+                                self.visit(a, in_function, stmt_plus_one);
+                                self.visit(b, in_function, stmt_plus_one);
+                                if let Some(c) = c {
+                                    self.visit(c, in_function, stmt_plus_one);
+                                }
+                                node = body;
+                            }
+                            Node::Local(_, es) | Node::Return(es) => {
+                                if self.has_any_api_root {
+                                    record_mutated_root_node(
+                                        self.analyzer.nodes,
+                                        self.analyzer.res,
+                                        node,
+                                        self.edges,
+                                        self.mutated,
+                                    );
+                                }
+                                for &e in es {
+                                    self.visit(e, in_function, stmt_plus_one);
+                                }
+                                return;
+                            }
+                            Node::Assign(vs, es) => {
+                                if self.has_any_api_root {
+                                    record_mutated_root_node(
+                                        self.analyzer.nodes,
+                                        self.analyzer.res,
+                                        node,
+                                        self.edges,
+                                        self.mutated,
+                                    );
+                                }
+                                for &v in vs {
+                                    self.visit(v, in_function, stmt_plus_one);
+                                }
+                                for &e in es {
+                                    self.visit(e, in_function, stmt_plus_one);
+                                }
+                                return;
+                            }
+                            Node::Funcstat(target, fn_node) => {
+                                if self.has_any_api_root {
+                                    record_mutated_root_node(
+                                        self.analyzer.nodes,
+                                        self.analyzer.res,
+                                        node,
+                                        self.edges,
+                                        self.mutated,
+                                    );
+                                }
+                                let (target, fn_node) = (*target, *fn_node);
+                                self.visit(target, in_function, stmt_plus_one);
+                                node = fn_node;
+                            }
+                            Node::Call(callee, args, _) => {
+                                if self.has_any_api_root {
+                                    record_mutated_root_node(
+                                        self.analyzer.nodes,
+                                        self.analyzer.res,
+                                        node,
+                                        self.edges,
+                                        self.mutated,
+                                    );
+                                }
+                                let callee = *callee;
+                                self.visit(callee, in_function, stmt_plus_one);
+                                let len = args.len();
+                                if len == 0 {
+                                    return;
+                                }
+                                for &arg in &args[..len - 1] {
+                                    self.visit(arg, in_function, stmt_plus_one);
+                                }
+                                node = args[len - 1];
+                            }
+                            Node::Forin(_, es, body) => {
+                                if self.has_any_api_root {
+                                    record_mutated_root_node(
+                                        self.analyzer.nodes,
+                                        self.analyzer.res,
+                                        node,
+                                        self.edges,
+                                        self.mutated,
+                                    );
+                                }
+                                let body = *body;
+                                for &e in es {
+                                    self.visit(e, in_function, stmt_plus_one);
+                                }
+                                node = body;
+                            }
+                            Node::Table(fields) => {
+                                if self.has_any_api_root {
+                                    record_mutated_root_node(
+                                        self.analyzer.nodes,
+                                        self.analyzer.res,
+                                        node,
+                                        self.edges,
+                                        self.mutated,
+                                    );
+                                }
+                                for field in fields {
+                                    match field {
+                                        storm_lua_syntax::ast::TableField::Arr(v)
+                                        | storm_lua_syntax::ast::TableField::Name(_, v) => {
+                                            self.visit(*v, in_function, stmt_plus_one);
+                                        }
+                                        storm_lua_syntax::ast::TableField::KVar(k, v) => {
+                                            self.visit(*k, in_function, stmt_plus_one);
+                                            self.visit(*v, in_function, stmt_plus_one);
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut fv = FusedVisit {
+                analyzer: &mut analyzer,
+                has_any_api_root,
+                binding_api_root_idx: &binding_api_root_idx,
+                writes: &mut writes,
+                first_read: &mut alias_context.first_read_stmt_plus_one,
+                has_goto_or_label: &mut alias_context.has_goto_or_label,
+                edges: &mut edges,
+                mutated: &mut mutated,
+            };
+            if let Node::Block(ss) = &ast.nodes[root as usize] {
+                for (stmt_index, &s) in ss.iter().enumerate() {
+                    fv.visit(s, false, (stmt_index + 1) as u32);
+                }
+            } else {
+                fv.visit(root, false, 0);
+            }
+        }
+
+        let mutated_mask = if has_any_api_root {
+            solve_mutated_roots_mask(&mut aliases, &edges, &mutated)
+        } else {
+            0
+        };
+        analyzer.api_alias_order.retain(|(bid, _)| {
+            let idx = binding_api_root_idx[*bid as usize];
+            let is_mutated = idx != u8::MAX && (mutated_mask & (1u64 << idx)) != 0;
+            if writes[*bid as usize] == 0 && !is_mutated {
                 true
             } else {
                 analyzer.api_alias_map[*bid as usize] = None;
@@ -1047,7 +1936,6 @@ impl<'a> EffectAnalyzer<'a> {
         });
 
         // apiAliases fixpoint（8 周）
-        let alias_context = root_block_alias_context(ast, res, root);
         if let Node::Block(ss) = &ast.nodes[root as usize] {
             for _ in 0..8 {
                 let mut changed = false;
@@ -1090,7 +1978,7 @@ impl<'a> EffectAnalyzer<'a> {
                         // assignment entirely, so neither shape may
                         // register an alias.
                         if alias_context.has_goto_or_label
-                            || alias_context.reads_before[stmt_index].contains(&tbid)
+                            || alias_context.is_read_at_or_before(tbid, stmt_index)
                         {
                             continue;
                         }
@@ -1140,11 +2028,12 @@ impl<'a> EffectAnalyzer<'a> {
             }
         }
 
-        analyzer.node_phase = compute_callback_phases(ast, res, root, &writes);
+        analyzer.writes = writes;
 
         // functions / summaries（bid 昇順。TS は bindings Map の挿入順＝bid 順）
-        let dominated_funcstats = collect_dominated_funcstats(ast, res, root);
         let mut function_bindings = Vec::new();
+        let mut has_non_localfunc = false;
+        let mut has_local_funcstat = false;
         for (bid, binding) in res.bindings.iter().enumerate().skip(1) {
             let single_def = match binding.kind {
                 BindingKind::Localfunc => res.binding_write_counts[bid] == 0,
@@ -1158,15 +2047,34 @@ impl<'a> EffectAnalyzer<'a> {
                 if let Some(fn_) = binding.function_node {
                     analyzer.functions[bid] = Some(fn_);
                     function_bindings.push((bid as BindingId, fn_));
+                    if binding.kind != BindingKind::Localfunc {
+                        has_non_localfunc = true;
+                        if binding.kind == BindingKind::Local {
+                            has_local_funcstat = true;
+                        }
+                    }
                 }
             }
         }
         if function_bindings.is_empty() {
             return analyzer;
         }
+        let dominated_funcstats = if has_non_localfunc {
+            Some(collect_dominated_funcstats_fast(
+                ast,
+                res,
+                root,
+                has_local_funcstat,
+                Some(alias_context.has_goto_or_label),
+            ))
+        } else {
+            None
+        };
         for &(bid, _) in &function_bindings {
             let non_dominated = res.bindings[bid as usize].kind != BindingKind::Localfunc
-                && !dominated_funcstats.contains(&bid);
+                && dominated_funcstats
+                    .as_ref()
+                    .is_none_or(|dom| !dom[bid as usize]);
             analyzer.summaries[bid as usize] = Some(FunctionSummary {
                 pure: false,
                 total: false,
@@ -1205,7 +2113,9 @@ impl<'a> EffectAnalyzer<'a> {
                 };
                 let mut e = analyzer.block_effects(body, Some(bid));
                 if res.bindings[bid as usize].kind != BindingKind::Localfunc
-                    && !dominated_funcstats.contains(&bid)
+                    && dominated_funcstats
+                        .as_ref()
+                        .is_none_or(|dom| !dom[bid as usize])
                 {
                     e.may_throw = true;
                 }
@@ -1333,39 +2243,6 @@ impl<'a> EffectAnalyzer<'a> {
     fn api_alias_get(&self, bid: BindingId) -> Option<&String> {
         self.api_alias_map[bid as usize].as_ref()
     }
-    fn seed_root_occurrences(&mut self, node: NodeId, writes: &mut [u32]) {
-        if let Node::Name(symbol) = self.ast.nodes[node as usize] {
-            if let Some(bid) = self.res.node_bid[node as usize] {
-                if self.res.node_write[node as usize] {
-                    writes[bid as usize] += 1;
-                }
-                let name = self.ast.strings.get(symbol);
-                let binding = &self.res.bindings[bid as usize];
-                // `self` is never seeded as an API root: the AST does not
-                // bind the implicit method parameter (Function params carry
-                // no implicit self), so occurrences of the name inside a
-                // method body resolve to this global binding even though
-                // they read the parameter, not a stable runtime-provided
-                // table. Aliasing `self.<member>` would hoist that member
-                // read to the chunk head, where `self` is the global
-                // (candidate X, w9 cycle 67).
-                if writes[bid as usize] == 0
-                    && name != "self"
-                    && api_roots(name)
-                    && binding.kind == BindingKind::Global
-                    && self.ast.strings.get(binding.name) == name
-                    && self.api_alias_get(bid).is_none()
-                {
-                    self.api_alias_set(bid, name.to_owned());
-                }
-            }
-        }
-        let ast = self.ast;
-        for_each_child(ast, node, &mut |child| {
-            self.seed_root_occurrences(child, writes)
-        });
-    }
-
     fn api_alias_set(&mut self, bid: BindingId, alias: String) {
         if self.api_alias_map[bid as usize].is_none() {
             self.api_alias_order.push((bid, alias.clone()));
@@ -1376,7 +2253,10 @@ impl<'a> EffectAnalyzer<'a> {
     /// Statically proven Vehicle callback phase at `id` (`Unknown` unless
     /// certified inside `onTick` or `onDraw`).
     pub fn callback_phase(&self, id: NodeId) -> CallbackPhase {
-        self.node_phase
+        let phases = self
+            .node_phase
+            .get_or_init(|| compute_callback_phases(self.ast, self.res, self.root, &self.writes));
+        phases
             .get(id as usize)
             .copied()
             .unwrap_or(CallbackPhase::Unknown)
@@ -1482,8 +2362,9 @@ impl<'a> EffectAnalyzer<'a> {
         }
     }
 
+    #[inline]
     fn builtin_reference(&self, x: NodeId) -> Option<BuiltinReference<'_>> {
-        match &self.ast.nodes[x as usize] {
+        match &self.nodes[x as usize] {
             Node::Name(_) => Some(BuiltinReference {
                 base: std::borrow::Cow::Borrowed(
                     self.api_alias_get(self.res.node_bid[x as usize]?)?,
@@ -1491,9 +2372,16 @@ impl<'a> EffectAnalyzer<'a> {
                 member: None,
             }),
             Node::Index(obj, key, _) => {
-                let Node::Str(raw) = &self.ast.nodes[*key as usize] else {
+                let Node::Str(raw) = &self.nodes[*key as usize] else {
                     return None;
                 };
+                if let Node::Name(_) = &self.nodes[*obj as usize] {
+                    let base = self.api_alias_get(self.res.node_bid[*obj as usize]?)?;
+                    return Some(BuiltinReference {
+                        base: std::borrow::Cow::Borrowed(base),
+                        member: Some(borrowed_member(raw)?),
+                    });
+                }
                 let base = self.builtin_reference(*obj)?.into_text();
                 Some(BuiltinReference {
                     base,
@@ -1622,21 +2510,29 @@ impl<'a> EffectAnalyzer<'a> {
             {
                 e.calls = true;
                 e.ordered = true;
-                e.may_throw |= self.callback_phase(iter) != CallbackPhase::DrawOnly;
+                if !e.may_throw && self.callback_phase(iter) != CallbackPhase::DrawOnly {
+                    e.may_throw = true;
+                }
                 e.stable = false;
                 return;
             }
             if is_pure_api(&full) {
-                e.may_throw |= !is_total_api(&full)
-                    || (full.starts_with("input.")
-                        && self.callback_phase(iter) != CallbackPhase::TickOnly);
+                if !e.may_throw
+                    && (!is_total_api(&full)
+                        || (full.starts_with("input.")
+                            && self.callback_phase(iter) != CallbackPhase::TickOnly))
+                {
+                    e.may_throw = true;
+                }
                 e.stable &= self.stable_reads
                     || (!full.starts_with("input.") && !full.starts_with("property."));
                 return;
             }
             if is_effect_api(&full) {
                 e.calls = true;
-                e.may_throw |= self.callback_phase(iter) != CallbackPhase::TickOnly;
+                if !e.may_throw && self.callback_phase(iter) != CallbackPhase::TickOnly {
+                    e.may_throw = true;
+                }
                 e.stable = false;
                 return;
             }
@@ -1769,11 +2665,12 @@ impl<'a> EffectAnalyzer<'a> {
     // A single accumulator avoids a Vec<Effects> and two binding-vector
     // allocations per expression. No results are cached across mutable summary
     // fixpoint iterations or changes to the public stable_reads setting.
-    fn expr_into<const READS: bool>(&self, x: NodeId, e: &mut Effects) {
-        match &self.ast.nodes[x as usize] {
+    #[inline(always)]
+    fn expr_into_fast<const READS: bool>(&self, x: NodeId, e: &mut Effects) {
+        match &self.nodes[x as usize] {
             Node::Name(_) => {
-                if let Some(bid) = self.res.node_bid[x as usize] {
-                    if READS {
+                if READS {
+                    if let Some(bid) = self.res.node_bid[x as usize] {
                         e.reads.push(bid);
                     }
                 }
@@ -1784,111 +2681,211 @@ impl<'a> EffectAnalyzer<'a> {
             | Node::Bool(_)
             | Node::Vararg
             | Node::Function(..) => {}
-            Node::Paren(x) => self.expr_into::<READS>(*x, e),
-            Node::Table(fs) => {
-                for f in fs {
-                    match f {
-                        storm_lua_syntax::ast::TableField::Arr(v)
-                        | storm_lua_syntax::ast::TableField::Name(_, v) => {
-                            self.expr_into::<READS>(*v, e);
+            _ => self.expr_into::<READS>(x, e),
+        }
+    }
+
+    fn expr_into<const READS: bool>(&self, mut x: NodeId, e: &mut Effects) {
+        loop {
+            match &self.nodes[x as usize] {
+                Node::Name(_) => {
+                    if READS {
+                        if let Some(bid) = self.res.node_bid[x as usize] {
+                            e.reads.push(bid);
                         }
-                        storm_lua_syntax::ast::TableField::KVar(k, v) => {
-                            self.expr_into::<READS>(*k, e);
-                            self.expr_into::<READS>(*v, e);
-                            // コンストラクタ自身の格納も投げうる: キーが
-                            // nil（や NaN）だと `table index is nil` で
-                            // エラーになる（Q03）。静的に合法と証明できる
-                            // リテラルキー以外のキーは送出可能として扱う。
-                            if !self.statically_legal_table_key(*k) {
-                                e.may_throw = true;
+                    }
+                    return;
+                }
+                Node::Num(_)
+                | Node::Str(_)
+                | Node::Nil
+                | Node::Bool(_)
+                | Node::Vararg
+                | Node::Function(..) => return,
+                Node::Paren(inner) => {
+                    x = *inner;
+                }
+                Node::Un(op, inner) => {
+                    if !e.may_throw && matches!(op.as_str(), "-" | "#" | "~") {
+                        e.may_throw = true;
+                    }
+                    x = *inner;
+                }
+                Node::Bin(op, l, r) => {
+                    if !e.may_throw && !matches!(op.as_str(), "and" | "or" | "==" | "~=") {
+                        e.may_throw = true;
+                    }
+                    let (l, r) = (*l, *r);
+                    self.expr_into_fast::<READS>(l, e);
+                    x = r;
+                }
+                Node::Index(obj, key, _) => {
+                    e.may_throw = true;
+                    let (obj, key) = (*obj, *key);
+                    if matches!(
+                        &self.nodes[key as usize],
+                        Node::Num(_)
+                            | Node::Str(_)
+                            | Node::Nil
+                            | Node::Bool(_)
+                            | Node::Vararg
+                            | Node::Function(..)
+                    ) {
+                        x = obj;
+                    } else {
+                        self.expr_into_fast::<READS>(obj, e);
+                        x = key;
+                    }
+                }
+                Node::Table(fs) => {
+                    for f in fs {
+                        match f {
+                            storm_lua_syntax::ast::TableField::Arr(v)
+                            | storm_lua_syntax::ast::TableField::Name(_, v) => {
+                                self.expr_into_fast::<READS>(*v, e);
+                            }
+                            storm_lua_syntax::ast::TableField::KVar(k, v) => {
+                                self.expr_into_fast::<READS>(*k, e);
+                                self.expr_into_fast::<READS>(*v, e);
+                                // コンストラクタ自身の格納も投げうる: キーが
+                                // nil（や NaN）だと `table index is nil` で
+                                // エラーになる（Q03）。静的に合法と証明できる
+                                // リテラルキー以外のキーは送出可能として扱う。
+                                if !e.may_throw && !self.statically_legal_table_key(*k) {
+                                    e.may_throw = true;
+                                }
                             }
                         }
                     }
+                    return;
                 }
-            }
-            Node::Index(obj, key, _) => {
-                self.expr_into::<READS>(*obj, e);
-                self.expr_into::<READS>(*key, e);
-                e.may_throw = true;
-            }
-            Node::Un(op, x) => {
-                self.expr_into::<READS>(*x, e);
-                e.may_throw |= matches!(op.as_str(), "-" | "#" | "~");
-            }
-            Node::Bin(op, l, r) => {
-                self.expr_into::<READS>(*l, e);
-                self.expr_into::<READS>(*r, e);
-                e.may_throw |= !matches!(op.as_str(), "and" | "or" | "==" | "~=");
-            }
-            Node::Call(function, args, method) => {
-                if method.is_some() {
-                    self.expr_into::<READS>(*function, e);
+                Node::Call(function, args, method) => {
+                    if method.is_some() {
+                        self.expr_into_fast::<READS>(*function, e);
+                        for &arg in args {
+                            self.expr_into_fast::<READS>(arg, e);
+                        }
+                        e.calls = true;
+                        e.may_throw = true;
+                        e.stable = false;
+                        return;
+                    }
+                    let full = match &self.nodes[*function as usize] {
+                        Node::Name(_) => {
+                            let bid = self.res.node_bid[*function as usize];
+                            if READS {
+                                if let Some(b) = bid {
+                                    e.reads.push(b);
+                                }
+                            }
+                            bid.and_then(|b| self.api_alias_get(b))
+                                .map(|base| BuiltinReference {
+                                    base: std::borrow::Cow::Borrowed(base),
+                                    member: None,
+                                })
+                        }
+                        Node::Index(obj, key, _)
+                            if matches!(self.nodes[*obj as usize], Node::Name(_))
+                                && matches!(self.nodes[*key as usize], Node::Str(_)) =>
+                        {
+                            let obj_bid = self.res.node_bid[*obj as usize];
+                            if READS {
+                                if let Some(b) = obj_bid {
+                                    e.reads.push(b);
+                                }
+                            }
+                            let res_ref =
+                                obj_bid
+                                    .and_then(|b| self.api_alias_get(b))
+                                    .and_then(|base| {
+                                        let Node::Str(raw) = &self.nodes[*key as usize] else {
+                                            unreachable!()
+                                        };
+                                        Some(BuiltinReference {
+                                            base: std::borrow::Cow::Borrowed(base),
+                                            member: Some(borrowed_member(raw)?),
+                                        })
+                                    });
+                            if res_ref.is_none() {
+                                e.may_throw = true;
+                            }
+                            res_ref
+                        }
+                        _ => {
+                            let full = self.builtin_reference(*function);
+                            // A proven builtin's callee lookup is total. Only suppress the
+                            // callee's throw bit, never a previous sibling's or argument's.
+                            let preceding_throw = e.may_throw;
+                            self.expr_into::<READS>(*function, e);
+                            if full.is_some() {
+                                e.may_throw = preceding_throw;
+                            }
+                            full
+                        }
+                    };
                     for &arg in args {
-                        self.expr_into::<READS>(arg, e);
+                        self.expr_into_fast::<READS>(arg, e);
+                    }
+                    if let Some(full) = &full {
+                        if full.starts_with("screen.")
+                            && !full.is("screen.getWidth")
+                            && !full.is("screen.getHeight")
+                        {
+                            e.calls = true;
+                            e.ordered = true;
+                            if !e.may_throw && self.callback_phase(x) != CallbackPhase::DrawOnly {
+                                e.may_throw = true;
+                            }
+                            e.stable = false;
+                            return;
+                        }
+                        if is_pure_api(full) {
+                            if !e.may_throw
+                                && (self.total_api_call_throws(full, args)
+                                    || (full.starts_with("input.")
+                                        && self.callback_phase(x) != CallbackPhase::TickOnly))
+                            {
+                                e.may_throw = true;
+                            }
+                            e.stable &= self.stable_reads
+                                || (!full.starts_with("input.") && !full.starts_with("property."));
+                            return;
+                        }
+                        if is_effect_api(full) {
+                            e.calls = true;
+                            if !e.may_throw && self.callback_phase(x) != CallbackPhase::TickOnly {
+                                e.may_throw = true;
+                            }
+                            e.stable = false;
+                            return;
+                        }
+                    }
+                    if let (Node::Name(_), Some(bid)) = (
+                        &self.nodes[*function as usize],
+                        self.res.node_bid[*function as usize],
+                    ) {
+                        if let Some(s) = &self.summaries[bid as usize] {
+                            if READS {
+                                e.reads.extend_from_slice(&s.reads);
+                            }
+                            e.writes.extend_from_slice(&s.writes);
+                            e.calls |= s.calls;
+                            e.ordered |= s.ordered;
+                            e.may_throw |= s.may_throw;
+                            e.stable &= s.stable;
+                            return;
+                        }
                     }
                     e.calls = true;
                     e.may_throw = true;
                     e.stable = false;
                     return;
                 }
-                let full = self.builtin_reference(*function);
-                // A proven builtin's callee lookup is total. Only suppress the
-                // callee's throw bit, never a previous sibling's or argument's.
-                let preceding_throw = e.may_throw;
-                self.expr_into::<READS>(*function, e);
-                if full.is_some() {
-                    e.may_throw = preceding_throw;
+                _ => {
+                    for_each_child(self.ast, x, &mut |q| self.expr_into::<READS>(q, e));
+                    return;
                 }
-                for &arg in args {
-                    self.expr_into::<READS>(arg, e);
-                }
-                if let Some(full) = &full {
-                    if full.starts_with("screen.")
-                        && !full.is("screen.getWidth")
-                        && !full.is("screen.getHeight")
-                    {
-                        e.calls = true;
-                        e.ordered = true;
-                        e.may_throw |= self.callback_phase(x) != CallbackPhase::DrawOnly;
-                        e.stable = false;
-                        return;
-                    }
-                    if is_pure_api(full) {
-                        e.may_throw |= self.total_api_call_throws(full, args)
-                            || (full.starts_with("input.")
-                                && self.callback_phase(x) != CallbackPhase::TickOnly);
-                        e.stable &= self.stable_reads
-                            || (!full.starts_with("input.") && !full.starts_with("property."));
-                        return;
-                    }
-                    if is_effect_api(full) {
-                        e.calls = true;
-                        e.may_throw |= self.callback_phase(x) != CallbackPhase::TickOnly;
-                        e.stable = false;
-                        return;
-                    }
-                }
-                if let (Node::Name(_), Some(bid)) = (
-                    &self.ast.nodes[*function as usize],
-                    self.res.node_bid[*function as usize],
-                ) {
-                    if let Some(s) = &self.summaries[bid as usize] {
-                        if READS {
-                            e.reads.extend_from_slice(&s.reads);
-                        }
-                        e.writes.extend_from_slice(&s.writes);
-                        e.calls |= s.calls;
-                        e.ordered |= s.ordered;
-                        e.may_throw |= s.may_throw;
-                        e.stable &= s.stable;
-                        return;
-                    }
-                }
-                e.calls = true;
-                e.may_throw = true;
-                e.stable = false;
             }
-            _ => for_each_child(self.ast, x, &mut |q| self.expr_into::<READS>(q, e)),
         }
     }
 
@@ -2416,13 +3413,16 @@ impl<'a> EffectAnalyzer<'a> {
 
         let mut analyzer = Self {
             ast,
+            nodes: &ast.nodes,
             res,
+            root,
             stable_reads,
             functions: vec![None; res.bindings.len()],
             summaries: vec![None; res.bindings.len()],
             api_alias_order: Vec::new(),
             api_alias_map: vec![None; res.bindings.len()],
-            node_phase: Vec::new(),
+            writes: Vec::new(),
+            node_phase: std::sync::OnceLock::new(),
             summary_has_unverified_total_api: vec![false; res.bindings.len()],
         };
 
@@ -2487,7 +3487,7 @@ impl<'a> EffectAnalyzer<'a> {
                         // assignment entirely, so neither shape may
                         // register an alias.
                         if alias_context.has_goto_or_label
-                            || alias_context.reads_before[stmt_index].contains(&tbid)
+                            || alias_context.is_read_at_or_before(tbid, stmt_index)
                         {
                             continue;
                         }
@@ -2531,7 +3531,9 @@ impl<'a> EffectAnalyzer<'a> {
             }
         }
 
-        analyzer.node_phase = compute_callback_phases(ast, res, root, &writes);
+        analyzer.node_phase =
+            std::sync::OnceLock::from(compute_callback_phases(ast, res, root, &writes));
+        analyzer.writes = writes;
 
         // functions / summaries（bid 昇順。TS は bindings Map の挿入順＝bid 順）
         let dominated_funcstats = collect_dominated_funcstats(ast, res, root);
@@ -2554,7 +3556,7 @@ impl<'a> EffectAnalyzer<'a> {
         for bid in 1..res.bindings.len() as BindingId {
             if analyzer.functions[bid as usize].is_some() {
                 let non_dominated = res.bindings[bid as usize].kind != BindingKind::Localfunc
-                    && !dominated_funcstats.contains(&bid);
+                    && !dominated_funcstats[bid as usize];
                 analyzer.summaries[bid as usize] = Some(FunctionSummary {
                     pure: false,
                     total: false,
@@ -2581,7 +3583,7 @@ impl<'a> EffectAnalyzer<'a> {
                 };
                 let mut e = analyzer.block_effects(body, Some(bid));
                 if res.bindings[bid as usize].kind != BindingKind::Localfunc
-                    && !dominated_funcstats.contains(&bid)
+                    && !dominated_funcstats[bid as usize]
                 {
                     e.may_throw = true;
                 }
@@ -3631,5 +4633,16 @@ mod borrowing_form_tests {
             });
             assert!(found, "did not find input.getNumber call in: {source}");
         }
+    }
+}
+
+#[cfg(test)]
+mod effect_analyzer_trait_tests {
+    use super::EffectAnalyzer;
+
+    #[test]
+    fn effect_analyzer_is_sync_and_ref_unwind_safe() {
+        fn assert_traits<T: Sync + std::panic::RefUnwindSafe>() {}
+        assert_traits::<EffectAnalyzer<'static>>();
     }
 }

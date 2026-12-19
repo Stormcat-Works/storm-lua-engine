@@ -5,12 +5,12 @@
 //! wrapper subset is selected by exhaustive subset search (<=12 groups) or
 //! deterministic greedy search (>12), measured after scope renaming.
 
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap as HashMap;
 
 use crate::pass::PassResult;
-use crate::scope_rename::measure_renamed_size;
+use crate::scope_rename::{measure_renamed_size, measure_renamed_size_with_resolution};
 use storm_lua_analysis::effects::EffectAnalyzer;
-use storm_lua_analysis::resolver::resolve;
+use storm_lua_analysis::resolver::{resolve, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId, SymbolId};
 use storm_lua_syntax::print::Printer;
 use storm_lua_syntax::size::{measure_expr, measure_size};
@@ -35,11 +35,20 @@ fn literal(ast: &Ast, id: NodeId) -> bool {
     )
 }
 
+#[cfg(test)]
 fn collect_groups(ast: &Ast, root: NodeId) -> Vec<Group> {
     let resolution = resolve(ast, root);
     let analyzer = EffectAnalyzer::new(ast, &resolution, root, true);
+    collect_groups_with_analysis(ast, &analyzer, root)
+}
+
+fn collect_groups_with_analysis(
+    ast: &Ast,
+    analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
+) -> Vec<Group> {
     let mut groups = Vec::<Group>::new();
-    let mut by_key = HashMap::<String, usize>::new();
+    let mut by_key = HashMap::<String, usize>::default();
     storm_lua_syntax::ast_utils::walk(ast, root, &mut |id| {
         let Node::Callstat(expression) = ast.node(id) else {
             return;
@@ -206,35 +215,31 @@ fn independent_subset_costs(
     )
 }
 
-pub fn factor_repeated_screen_calls(ast: &mut Ast, root: NodeId) -> PassResult {
-    let source = clone_ast(ast);
-    // Subset trials exist only to compare generated size. Building provenance for
-    // every losing subset is pure debug-work amplification, so tracked inputs use
-    // a syntax-identical untracked cost-model copy. The selected subset is replayed
-    // once against the tracked source below.
-    let trial_source_storage = source
-        .nodes
-        .tracks_origins()
-        .then(|| storm_lua_syntax::ast_utils::clone_without_origins(&source));
-    let trial_source = trial_source_storage.as_ref().unwrap_or(&source);
-    let groups = collect_groups(trial_source, root);
+fn factor_repeated_screen_calls_with_analysis(
+    source: &Ast,
+    resolution: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
+) -> crate::analysis_cache::CachedPassOutcome {
+    let groups = collect_groups_with_analysis(source, analyzer, root);
     let eligible = groups
         .iter()
         .enumerate()
-        .filter_map(|(index, group)| eligibility_cost(trial_source, group).then_some(index))
+        .filter_map(|(index, group)| eligibility_cost(source, group).then_some(index))
         .collect::<Vec<_>>();
     if eligible.is_empty() {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
     }
+    let trial_source_storage = source
+        .nodes
+        .tracks_origins()
+        .then(|| storm_lua_syntax::ast_utils::clone_without_origins(source));
+    let trial_source = trial_source_storage.as_ref().unwrap_or(source);
 
-    let baseline = measured(trial_source, root);
+    let baseline = measure_renamed_size_with_resolution(trial_source, resolution, root);
     let tracking = source.nodes.tracks_origins();
     let mut chosen = Vec::<usize>::new();
-    let mut best_ast = (!tracking).then(|| clone_ast(&source));
+    let mut best_ast: Option<Ast> = None;
     let mut best_length = baseline;
 
     if eligible.len() <= 12 {
@@ -259,7 +264,7 @@ pub fn factor_repeated_screen_calls(ast: &mut Ast, root: NodeId) -> PassResult {
                     best_length = length as usize;
                 }
             }
-            if !tracking {
+            if !tracking && !chosen.is_empty() {
                 best_ast = Some(make_candidate(trial_source, root, &groups, &chosen));
             }
         } else {
@@ -310,20 +315,20 @@ pub fn factor_repeated_screen_calls(ast: &mut Ast, root: NodeId) -> PassResult {
         }
     }
 
-    *ast = if let Some(best_ast) = best_ast {
+    if chosen.is_empty() {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    let out = if let Some(best_ast) = best_ast {
         best_ast
-    } else if chosen.is_empty() {
-        clone_ast(&source)
     } else {
-        make_candidate(&source, root, &groups, &chosen)
+        make_candidate(source, root, &groups, &chosen)
     };
-    PassResult {
-        root,
-        saved: Some(baseline.saturating_sub(best_length) as u64),
-        details: if chosen.is_empty() {
-            None
-        } else {
-            Some(
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: out,
+        result: PassResult {
+            root,
+            saved: Some(baseline.saturating_sub(best_length) as u64),
+            details: Some(
                 chosen
                     .iter()
                     .map(|group| {
@@ -334,7 +339,34 @@ pub fn factor_repeated_screen_calls(ast: &mut Ast, root: NodeId) -> PassResult {
                         )
                     })
                     .collect(),
-            )
+            ),
+        },
+    }
+}
+
+pub(crate) fn factor_repeated_screen_calls_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+) -> crate::analysis_cache::CachedPassOutcome {
+    factor_repeated_screen_calls_with_analysis(
+        cache.ast(),
+        cache.resolution(),
+        cache.effects(),
+        cache.root(),
+    )
+}
+
+pub fn factor_repeated_screen_calls(ast: &mut Ast, root: NodeId) -> PassResult {
+    let resolution = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &resolution, root, true);
+    match factor_repeated_screen_calls_with_analysis(ast, &resolution, &analyzer, root) {
+        crate::analysis_cache::CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
+        }
+        crate::analysis_cache::CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
         },
     }
 }

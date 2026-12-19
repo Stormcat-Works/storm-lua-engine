@@ -5,9 +5,12 @@
 // shortNames() の決定的生成順を保つ。tie-break は TS localeCompare を ASCII では
 // バイト比較で再現する（識別子は ASCII 中心のため同値）。
 
+use crate::fxhash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use storm_lua_analysis::resolver::{
@@ -168,7 +171,7 @@ fn rename_globals<'source>(
     ast: &'source Ast,
     resolution: &Resolution,
     names: &mut RenameNames<'source>,
-    used: &mut HashSet<Cow<'source, str>>,
+    used: &mut FxHashSet<Cow<'source, str>>,
     globals_fixed: bool,
 ) {
     if globals_fixed {
@@ -234,9 +237,14 @@ fn rename_globals<'source>(
 fn get_subtree_refs(resolution: &Resolution) -> Vec<Vec<u32>> {
     fn gather(sid: ScopeId, resolution: &Resolution, out: &mut [Vec<u32>]) {
         let scope = resolution.scope(sid);
-        let mut refs = scope.refs.clone();
+        let mut total = scope.refs.len();
         for &child in &scope.children {
             gather(child, resolution, out);
+            total += out[child as usize].len();
+        }
+        let mut refs = Vec::with_capacity(total);
+        refs.extend_from_slice(&scope.refs);
+        for &child in &scope.children {
             refs.extend_from_slice(&out[child as usize]);
         }
         // Consumers require membership, not randomized hash iteration order.
@@ -249,6 +257,49 @@ fn get_subtree_refs(resolution: &Resolution) -> Vec<Vec<u32>> {
     out
 }
 
+#[derive(Clone, Copy)]
+enum SubtreeRefsView<'s> {
+    Full(&'s [Vec<u32>]),
+    Overlay {
+        base: &'s [Vec<u32>],
+        trial: &'s [Vec<u32>],
+        dirty: &'s [u32],
+        stamp: u32,
+    },
+}
+
+impl<'s> SubtreeRefsView<'s> {
+    #[inline(always)]
+    fn get(self, sid: ScopeId) -> &'s [u32] {
+        let idx = sid as usize;
+        match self {
+            Self::Full(all) => &all[idx],
+            Self::Overlay {
+                base,
+                trial,
+                dirty,
+                stamp,
+            } => {
+                if dirty[idx] == stamp {
+                    &trial[idx]
+                } else {
+                    &base[idx]
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct NestedScopeScratch {
+    local_ids: Vec<u32>,
+    assigned: Vec<(u32, usize)>,
+    short_names: Vec<(Cow<'static, str>, bool)>,
+    blocked: Vec<bool>,
+    ext_long_ids: Vec<u32>,
+}
+
+#[cfg(test)]
 fn rename_nested_scope<'a>(
     ast: &'a Ast,
     sid: ScopeId,
@@ -257,62 +308,103 @@ fn rename_nested_scope<'a>(
     subtree_refs: &[Vec<u32>],
     preserve_env: bool,
 ) {
+    let mut scratch = NestedScopeScratch::default();
+    rename_nested_scope_with_scratch(
+        ast,
+        sid,
+        resolution,
+        names,
+        SubtreeRefsView::Full(subtree_refs),
+        preserve_env,
+        &mut scratch,
+    );
+}
+
+fn rename_nested_scope_with_scratch<'a>(
+    ast: &'a Ast,
+    sid: ScopeId,
+    resolution: &Resolution,
+    names: &mut RenameNames<'a>,
+    subtree_refs: SubtreeRefsView<'_>,
+    preserve_env: bool,
+    scratch: &mut NestedScopeScratch,
+) {
     let sc = resolution.scope(sid);
-    let mut local_ids: Vec<u32> = sc
-        .bindings
-        .iter()
-        .copied()
-        .filter(|id| resolution.binding(*id).kind != BindingKind::Global)
-        .collect();
+    scratch.local_ids.clear();
+    for &id in &sc.bindings {
+        if resolution.binding(id).kind != BindingKind::Global {
+            scratch.local_ids.push(id);
+        }
+    }
     // With no local bindings there is nothing to assign or forbid here.
     // Descendants still need their own capture-aware assignment.
-    if local_ids.is_empty() {
+    if scratch.local_ids.is_empty() {
         for &child in &sc.children {
-            rename_nested_scope(ast, child, resolution, names, subtree_refs, preserve_env);
+            rename_nested_scope_with_scratch(
+                ast,
+                child,
+                resolution,
+                names,
+                subtree_refs,
+                preserve_env,
+                scratch,
+            );
         }
         return;
     }
-    let mut local_set = local_ids.clone();
-    local_set.sort_unstable();
-    let external = subtree_refs[sid as usize]
-        .iter()
-        .copied()
-        .filter(|id| local_set.binary_search(id).is_err() && names[*id as usize].is_some())
-        .collect::<Vec<_>>();
-    // ShortNameIter already filters Lua keywords, API roots, onTick and onDraw.
-    // Captured outer-scope names are checked once when each candidate is created.
+
+    // Build an O(1) ASCII bitmask for 1-byte external captured names, and only
+    // store binding IDs for 2+ byte external names (rare).
+    let mut ext_ascii_mask: u128 = 0;
+    scratch.ext_long_ids.clear();
+    for &id in subtree_refs.get(sid) {
+        let b = resolution.binding(id);
+        if b.scope == sid && b.kind != BindingKind::Global {
+            continue;
+        }
+        if let Some(name) = names[id as usize].as_deref() {
+            let bytes = name.as_bytes();
+            if bytes.len() == 1 && bytes[0] < 128 {
+                ext_ascii_mask |= 1u128 << bytes[0];
+            } else {
+                scratch.ext_long_ids.push(id);
+            }
+        }
+    }
 
     // TS: localIds.sort(freq desc || decl asc)
-    local_ids.sort_by(|a, b| {
+    scratch.local_ids.sort_by(|a, b| {
         let ba = resolution.binding(*a);
         let bb = resolution.binding(*b);
         bb.freq.cmp(&ba.freq).then_with(|| ba.decl.cmp(&bb.decl))
     });
     // Index the same deterministic short-name sequence. A candidate's
     // capture restriction is scope-wide; only lifetime conflicts change for
-    // each binding. Reuse a dense buffer instead of hashing names per binding.
-    let mut assigned = Vec::<(u32, usize)>::with_capacity(local_ids.len());
+    // each binding. Reuse dense scratch buffers across scopes instead of
+    // allocating per scope.
+    scratch.assigned.clear();
+    scratch.short_names.clear();
+    scratch.blocked.clear();
     let mut generator = ShortNames::new();
     let mut candidates = ShortNameIter(&mut generator);
-    let mut short_names = Vec::<(Cow<'static, str>, bool)>::new();
-    let mut blocked = Vec::<bool>::new();
-    for id in &local_ids {
-        let b = resolution.binding(*id);
+    for idx in 0..scratch.local_ids.len() {
+        let id = scratch.local_ids[idx];
+        let b = resolution.binding(id);
         if preserve_env && ast.strings.get(b.name) == "_ENV" {
             // A local shadowing _ENV is the most delicate case: keep its
             // original spelling instead of renaming it.
-            names[*id as usize] = Some(Cow::Borrowed(ast.strings.get(b.name)));
+            names[id as usize] = Some(Cow::Borrowed(ast.strings.get(b.name)));
             continue;
         }
-        blocked.fill(false);
-        for &(other_id, candidate) in &assigned {
+        scratch.blocked.fill(false);
+        for &(other_id, candidate) in &scratch.assigned {
             if intervals_overlap(b, resolution.binding(other_id)) {
-                blocked[candidate] = true;
+                scratch.blocked[candidate] = true;
             }
         }
         let mut index = 0;
         let q = loop {
-            if index == short_names.len() {
+            if index == scratch.short_names.len() {
                 // Never assign _ENV as a new name: that would capture the
                 // global environment table instead of a local.
                 let name = loop {
@@ -321,23 +413,37 @@ fn rename_nested_scope<'a>(
                         break name;
                     }
                 };
-                let available = !external
-                    .iter()
-                    .any(|other| names[*other as usize].as_deref() == Some(name.as_ref()));
-                short_names.push((name, available));
-                blocked.push(false);
+                let bytes = name.as_bytes();
+                let available = if bytes.len() == 1 && bytes[0] < 128 {
+                    (ext_ascii_mask & (1u128 << bytes[0])) == 0
+                } else {
+                    !scratch
+                        .ext_long_ids
+                        .iter()
+                        .any(|&other| names[other as usize].as_deref() == Some(name.as_ref()))
+                };
+                scratch.short_names.push((name, available));
+                scratch.blocked.push(false);
             }
-            let (name, available) = &short_names[index];
-            if *available && !blocked[index] {
+            let (name, available) = &scratch.short_names[index];
+            if *available && !scratch.blocked[index] {
                 break name.clone();
             }
             index += 1;
         };
-        names[*id as usize] = Some(q);
-        assigned.push((*id, index));
+        names[id as usize] = Some(q);
+        scratch.assigned.push((id, index));
     }
     for &c in &sc.children {
-        rename_nested_scope(ast, c, resolution, names, subtree_refs, preserve_env);
+        rename_nested_scope_with_scratch(
+            ast,
+            c,
+            resolution,
+            names,
+            subtree_refs,
+            preserve_env,
+            scratch,
+        );
     }
 }
 
@@ -345,7 +451,7 @@ fn rename_top_locals<'a>(
     ast: &'a Ast,
     resolution: &Resolution,
     names: &mut RenameNames<'a>,
-    used: &mut HashSet<Cow<'_, str>>,
+    used: &mut FxHashSet<Cow<'_, str>>,
     preserve_env: bool,
 ) {
     let mut top_locals: Vec<u32> = scope0_bindings(resolution)
@@ -523,18 +629,33 @@ fn suppress_self_renames(ast: &Ast, resolution: &Resolution, names: &mut RenameN
     }
 }
 
+fn rename_plan_with_resolution<'a>(ast: &'a Ast, resolution: &Resolution) -> RenameNames<'a> {
+    let mut names: RenameNames<'a> = vec![None; resolution.bindings.len()];
+    let mut used: FxHashSet<Cow<'a, str>> =
+        FxHashSet::with_capacity_and_hasher(resolution.bindings.len(), Default::default());
+
+    rename_globals(ast, resolution, &mut names, &mut used, false);
+    let subtree_refs = get_subtree_refs(resolution);
+    rename_top_locals(ast, resolution, &mut names, &mut used, false);
+    let mut scratch = NestedScopeScratch::default();
+    for &c in &resolution.scope(0).children {
+        rename_nested_scope_with_scratch(
+            ast,
+            c,
+            resolution,
+            &mut names,
+            SubtreeRefsView::Full(&subtree_refs),
+            false,
+            &mut scratch,
+        );
+    }
+    suppress_self_renames(ast, resolution, &mut names);
+    names
+}
+
 fn rename_plan(ast: &Ast, root: NodeId) -> (Resolution, RenameNames<'_>) {
     let resolution = resolve(ast, root);
-    let mut names: RenameNames<'_> = vec![None; resolution.bindings.len()];
-    let mut used: HashSet<Cow<'_, str>> = HashSet::new();
-
-    rename_globals(ast, &resolution, &mut names, &mut used, false);
-    let subtree_refs = get_subtree_refs(&resolution);
-    rename_top_locals(ast, &resolution, &mut names, &mut used, false);
-    for &c in &resolution.scope(0).children {
-        rename_nested_scope(ast, c, &resolution, &mut names, &subtree_refs, false);
-    }
-    suppress_self_renames(ast, &resolution, &mut names);
+    let names = rename_plan_with_resolution(ast, &resolution);
     (resolution, names)
 }
 
@@ -551,12 +672,22 @@ pub(crate) fn local_only_rename_plan<'source>(
 ) -> (Resolution, RenameNames<'source>) {
     let resolution = resolve(ast, root);
     let mut names: RenameNames<'source> = vec![None; resolution.bindings.len()];
-    let mut used: HashSet<Cow<'source, str>> = HashSet::new();
+    let mut used: FxHashSet<Cow<'source, str>> =
+        FxHashSet::with_capacity_and_hasher(resolution.bindings.len(), Default::default());
     rename_globals(ast, &resolution, &mut names, &mut used, true);
     let subtree_refs = get_subtree_refs(&resolution);
     rename_top_locals(ast, &resolution, &mut names, &mut used, true);
+    let mut scratch = NestedScopeScratch::default();
     for &c in &resolution.scope(0).children {
-        rename_nested_scope(ast, c, &resolution, &mut names, &subtree_refs, true);
+        rename_nested_scope_with_scratch(
+            ast,
+            c,
+            &resolution,
+            &mut names,
+            SubtreeRefsView::Full(&subtree_refs),
+            true,
+            &mut scratch,
+        );
     }
     suppress_self_renames(ast, &resolution, &mut names);
     (resolution, names)
@@ -606,16 +737,18 @@ fn apply_renames(
 /// first tracked write. The resulting AST, roots, origins and printed
 /// code are identical to the fast path on the same input.
 pub(crate) fn scope_rename_fast_owned(ast: Ast, root: NodeId) -> ScopeRenameResult {
-    // The rename plan depends only on syntax and strings, never on
-    // provenance, so it is taken from an origins-free clone: its name
-    // table borrows that clone (kept alive through the application),
-    // while the working arena itself can be moved into the application
-    // without a borrow conflict. The clone shares no origin pages with
-    // the working arena, so a uniquely owned working arena stays
-    // detached during the application.
-    let plan_source = storm_lua_syntax::ast_utils::clone_without_origins(&ast);
-    let (resolution, names) = rename_plan(&plan_source, root);
-    let (new_ast, new_root) = apply_renames_inner(ast, &resolution, root, &names);
+    // Compute the rename plan directly from `&ast` and own the short name
+    // strings so no second handle to `ast.nodes`'s `Arc<Vec<Node>>` remains
+    // live when `apply_renames_inner` mutates the arena in place.
+    let (resolution, owned_names): (Resolution, RenameNames<'static>) = {
+        let (resolution, names) = rename_plan(&ast, root);
+        let owned_names = names
+            .into_iter()
+            .map(|opt| opt.map(|name| Cow::Owned(name.into_owned())))
+            .collect();
+        (resolution, owned_names)
+    };
+    let (new_ast, new_root) = apply_renames_inner(ast, &resolution, root, &owned_names);
     ScopeRenameResult {
         ast: new_ast,
         root: new_root,
@@ -736,6 +869,143 @@ pub(crate) fn measure_renamed_size_unmemoized(ast: &Ast, root: NodeId) -> usize 
     compute_renamed_size(ast, root)
 }
 
+/// Measure renamed size reusing an already-computed `Resolution` for `(ast, root)`.
+/// Skips both redundant `resolve()` and the `RenamedSizeMemo` (no `Arc` retention).
+pub(crate) fn measure_renamed_size_with_resolution(
+    ast: &Ast,
+    resolution: &Resolution,
+    root: NodeId,
+) -> usize {
+    let names = rename_plan_with_resolution(ast, resolution);
+    let resolver = RenameSizeResolver {
+        resolution,
+        names: &names,
+    };
+    storm_lua_syntax::size::measure_size_with_names(ast, root, &resolver)
+}
+
+/// Reusable rename-plan cache for repeated localized trials over a shared baseline
+/// `Resolution` (e.g. `api_aliases::TrialScratch`). Only recomputes `subtree_refs`
+/// for scopes whose `refs` changed (and their ancestors) and reuses scratch buffers.
+pub(crate) struct RenameTrialCache {
+    base_subtree_refs: Vec<Vec<u32>>,
+    trial_subtree_refs: Vec<Vec<u32>>,
+    scope_parents: Vec<Option<ScopeId>>,
+    scope_dirty: Vec<u32>,
+    dirty_stamp: u32,
+    dirty_list: Vec<ScopeId>,
+    nested_scratch: NestedScopeScratch,
+}
+
+impl RenameTrialCache {
+    pub(crate) fn new(base_res: &Resolution) -> Self {
+        let scope_count = base_res.scopes.len();
+        let base_subtree_refs = get_subtree_refs(base_res);
+        let mut scope_parents = vec![None; scope_count];
+        for (sid, sc) in base_res.scopes.iter().enumerate() {
+            for &child in &sc.children {
+                scope_parents[child as usize] = Some(sid as ScopeId);
+            }
+        }
+        Self {
+            base_subtree_refs,
+            trial_subtree_refs: vec![Vec::new(); scope_count],
+            scope_parents,
+            scope_dirty: vec![0; scope_count],
+            dirty_stamp: 0,
+            dirty_list: Vec::new(),
+            nested_scratch: NestedScopeScratch::default(),
+        }
+    }
+
+    pub(crate) fn compute_names<'a>(
+        &mut self,
+        ast: &'a Ast,
+        resolution: &Resolution,
+        changed_scopes: &[ScopeId],
+    ) -> RenameNames<'a> {
+        if self.dirty_stamp == u32::MAX {
+            self.scope_dirty.fill(0);
+            self.dirty_stamp = 1;
+        } else {
+            self.dirty_stamp += 1;
+        }
+        let stamp = self.dirty_stamp;
+        self.dirty_list.clear();
+        for &sid in changed_scopes {
+            let mut cur = Some(sid);
+            while let Some(s) = cur {
+                let idx = s as usize;
+                if self.scope_dirty[idx] == stamp {
+                    break;
+                }
+                self.scope_dirty[idx] = stamp;
+                self.dirty_list.push(s);
+                cur = self.scope_parents[idx];
+            }
+        }
+        // Recompute dirty scopes bottom-up (higher ScopeId is always a descendant).
+        self.dirty_list.sort_unstable_by(|a, b| b.cmp(a));
+        for &sid in &self.dirty_list {
+            let sc = resolution.scope(sid);
+            let mut buf = std::mem::take(&mut self.trial_subtree_refs[sid as usize]);
+            buf.clear();
+            buf.extend_from_slice(&sc.refs);
+            for &child in &sc.children {
+                let cidx = child as usize;
+                if self.scope_dirty[cidx] == stamp {
+                    buf.extend_from_slice(&self.trial_subtree_refs[cidx]);
+                } else {
+                    buf.extend_from_slice(&self.base_subtree_refs[cidx]);
+                }
+            }
+            buf.sort_unstable();
+            buf.dedup();
+            self.trial_subtree_refs[sid as usize] = buf;
+        }
+
+        let mut names: RenameNames<'a> = vec![None; resolution.bindings.len()];
+        let mut used: FxHashSet<Cow<'a, str>> =
+            FxHashSet::with_capacity_and_hasher(resolution.bindings.len(), Default::default());
+        rename_globals(ast, resolution, &mut names, &mut used, false);
+        rename_top_locals(ast, resolution, &mut names, &mut used, false);
+        let view = SubtreeRefsView::Overlay {
+            base: &self.base_subtree_refs,
+            trial: &self.trial_subtree_refs,
+            dirty: &self.scope_dirty,
+            stamp,
+        };
+        for &c in &resolution.scope(0).children {
+            rename_nested_scope_with_scratch(
+                ast,
+                c,
+                resolution,
+                &mut names,
+                view,
+                false,
+                &mut self.nested_scratch,
+            );
+        }
+        suppress_self_renames(ast, resolution, &mut names);
+        names
+    }
+
+    pub(crate) fn measure_renamed_size(
+        &mut self,
+        ast: &Ast,
+        resolution: &Resolution,
+        root: NodeId,
+        changed_scopes: &[ScopeId],
+    ) -> usize {
+        let names = self.compute_names(ast, resolution, changed_scopes);
+        let resolver = RenameSizeResolver {
+            resolution,
+            names: &names,
+        };
+        storm_lua_syntax::size::measure_size_with_names(ast, root, &resolver)
+    }
+}
+
 /// Print a scope-renamed rendering of a tree WITHOUT materializing the
 /// rename: compute the rename plan on this tree and print with the plan
 /// as a spelling substitution (mapping-aware print).
@@ -797,12 +1067,12 @@ struct RenamedSizeEntry {
     strings: Arc<Vec<Arc<str>>>,
     generation: u64,
     symbol_count: usize,
-    sizes: HashMap<NodeId, usize>,
+    sizes: FxHashMap<NodeId, usize>,
 }
 
 #[derive(Default)]
 struct RenamedSizeMemo {
-    entries: HashMap<(usize, usize), RenamedSizeEntry>,
+    entries: FxHashMap<(usize, usize), RenamedSizeEntry>,
     total_sizes: usize,
 }
 
@@ -867,7 +1137,7 @@ fn renamed_size_memo_put(ast: &Ast, root: NodeId, size: usize) {
                 strings: Arc::clone(&strings),
                 generation,
                 symbol_count,
-                sizes: HashMap::new(),
+                sizes: FxHashMap::default(),
             });
             let mut cleared = 0;
             if !Arc::ptr_eq(&entry.values, &values)
@@ -972,7 +1242,7 @@ mod allocation_regression_tests {
     fn assigned_names(ast: &Ast, root: NodeId, reference: bool) -> RenameNames<'_> {
         let resolution = resolve(ast, root);
         let mut names = vec![None; resolution.bindings.len()];
-        let mut used = HashSet::new();
+        let mut used = FxHashSet::default();
         rename_globals(ast, &resolution, &mut names, &mut used, false);
         rename_top_locals(ast, &resolution, &mut names, &mut used, false);
         let refs = get_subtree_refs(&resolution);
@@ -1294,7 +1564,7 @@ mod compact_capture_tests {
             assert_eq!(actual.iter().copied().collect::<HashSet<_>>(), *expected);
         }
         let mut names = vec![None; resolution.bindings.len()];
-        let mut used = HashSet::new();
+        let mut used = FxHashSet::default();
         rename_globals(ast, &resolution, &mut names, &mut used, false);
         rename_top_locals(ast, &resolution, &mut names, &mut used, false);
         for &scope in &resolution.scope(0).children {

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::EffectAnalyzer;
 use storm_lua_analysis::resolver::{resolve, Resolution};
@@ -1443,6 +1444,53 @@ pub fn synthesize_screen_loops(ast: &mut Ast, root: NodeId, periodic: bool) -> P
         details: Some(vec![format!(
             "synthesized={synthesized};considered={considered}"
         )]),
+    }
+}
+
+pub(crate) fn synthesize_screen_loops_cached(
+    cache: &AnalysisCache<'_>,
+    periodic: bool,
+) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    let res = cache.resolution();
+    let analyzer = cache.effects();
+    let mut target = clone_ast(source);
+    let budgets = block_local_budgets(source, root);
+    let mut serial = 0usize;
+    let mut synthesized = 0usize;
+    let mut considered = 0usize;
+    transform_node(
+        source,
+        &mut target,
+        res,
+        analyzer,
+        root,
+        periodic,
+        &budgets,
+        &mut serial,
+        &mut synthesized,
+        &mut considered,
+    );
+    if synthesized == 0
+        && target.nodes.len() == source.nodes.len()
+        && target.nodes.generation() == source.nodes.generation()
+    {
+        CachedPassOutcome::Unchanged {
+            saved: None,
+            details: Some(vec![format!("synthesized=0;considered={considered}")]),
+        }
+    } else {
+        CachedPassOutcome::Replaced {
+            ast: target,
+            result: PassResult {
+                root,
+                saved: None,
+                details: Some(vec![format!(
+                    "synthesized={synthesized};considered={considered}"
+                )]),
+            },
+        }
     }
 }
 

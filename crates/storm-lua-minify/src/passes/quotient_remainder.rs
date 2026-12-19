@@ -5,6 +5,7 @@
 //! before their parent block, matching TypeScript `mapBlocks` order. The
 //! transformed tree is accepted only when its compact byte size decreases.
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::ast_same;
 use storm_lua_analysis::resolver::{resolve, BindingId, Resolution};
@@ -212,6 +213,56 @@ fn chunk_observes_number_subtype(ast: &Ast, node: NodeId) -> bool {
     found
 }
 
+fn fuse_quotient_remainder_with_resolution(
+    source: &Ast,
+    resolution: &Resolution,
+    root: NodeId,
+) -> CachedPassOutcome {
+    let mut candidate = storm_lua_syntax::ast_utils::inherit_ast(source);
+    candidate.nodes = source.nodes.clone();
+    let mut fused = 0usize;
+    transform_node(&mut candidate, resolution, root, &mut fused);
+    if fused == 0 {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(Vec::new()),
+        };
+    }
+    let original_size = measure_size(source, root);
+    let candidate_size = measure_size(&candidate, root);
+    let details = Some(vec![format!("fused={fused}")]);
+    if candidate_size < original_size {
+        CachedPassOutcome::Replaced {
+            ast: candidate,
+            result: PassResult {
+                root,
+                saved: Some((original_size - candidate_size) as u64),
+                details,
+            },
+        }
+    } else {
+        CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details,
+        }
+    }
+}
+
+pub(crate) fn fuse_quotient_remainder_with_options_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !aggressive || chunk_observes_number_subtype(source, root) {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(Vec::new()),
+        };
+    }
+    fuse_quotient_remainder_with_resolution(source, cache.resolution(), root)
+}
+
 pub fn fuse_quotient_remainder_with_options(
     ast: &mut Ast,
     root: NodeId,
@@ -224,29 +275,17 @@ pub fn fuse_quotient_remainder_with_options(
             details: Some(Vec::new()),
         };
     }
-    let original_size = measure_size(ast, root);
-    let mut candidate = storm_lua_syntax::ast_utils::inherit_ast(ast);
-    candidate.nodes = ast.nodes.clone();
-    let resolution = resolve(&candidate, root);
-    let mut fused = 0usize;
-    transform_node(&mut candidate, &resolution, root, &mut fused);
-    let candidate_size = measure_size(&candidate, root);
-    let accepted = candidate_size < original_size;
-    if accepted {
-        ast.nodes = candidate.nodes;
-        ast.strings = candidate.strings;
-    }
-    PassResult {
-        root,
-        saved: Some(if accepted {
-            (original_size - candidate_size) as u64
-        } else {
-            0
-        }),
-        details: if fused == 0 {
-            Some(Vec::new())
-        } else {
-            Some(vec![format!("fused={fused}")])
+    let resolution = resolve(ast, root);
+    match fuse_quotient_remainder_with_resolution(ast, &resolution, root) {
+        CachedPassOutcome::Replaced { ast: out, result } => {
+            ast.nodes = out.nodes;
+            ast.strings = out.strings;
+            result
+        }
+        CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
         },
     }
 }

@@ -26,6 +26,7 @@
 //! non-literal operands, which literal folding leaves alone, and it is
 //! a pure local rewrite with no resolver, scope, or effect analysis.
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_syntax::ast::{Ast, Node, NodeId};
 use storm_lua_syntax::ast_utils::map_children;
@@ -33,6 +34,56 @@ use storm_lua_syntax::size::measure_size;
 
 /// Invert `not (a == b)` / `not (a ~= b)` wherever it appears.
 /// Returns the (unchanged) root and the measured character saving.
+fn has_negated_comparison(ast: &Ast, root: NodeId) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |id| {
+        if found {
+            return;
+        }
+        if let Node::Un(op, inner) = ast.node(id) {
+            if op == "not" {
+                let target = strip_parens(ast, *inner);
+                if let Node::Bin(bin_op, _, _) = ast.node(target) {
+                    if matches!(bin_op.as_str(), "==" | "~=" | "<" | "<=" | ">" | ">=") {
+                        found = true;
+                    }
+                }
+            }
+        }
+    });
+    found
+}
+
+pub(crate) fn invert_negated_comparisons_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !has_negated_comparison(source, root) {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["inverted=0".to_string()]),
+        };
+    }
+    let before = measure_size(source, root);
+    let mut work = source.clone();
+    let mut inverted = 0u64;
+    let new_root = rewrite(&mut work, root, &mut inverted);
+    if inverted == 0 && new_root == root {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["inverted=0".to_string()]),
+        };
+    }
+    let after = measure_size(&work, new_root);
+    CachedPassOutcome::Replaced {
+        ast: work,
+        result: PassResult {
+            root: new_root,
+            saved: Some(before.saturating_sub(after) as u64),
+            details: Some(vec![format!("inverted={inverted}")]),
+        },
+    }
+}
+
 pub fn invert_negated_comparisons(ast: &mut Ast, root: NodeId) -> PassResult {
     let before = measure_size(ast, root);
     let mut inverted = 0u64;

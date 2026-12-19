@@ -6,6 +6,7 @@
 //! - `math.max(x,0)^2*k-math.min(x,0)^2*k` becomes `x*math.abs(x)*k`
 //!   when the replacement is shorter.
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::{ast_same, EffectAnalyzer};
 use storm_lua_analysis::resolver::{resolve, BindingId, Resolution};
@@ -462,64 +463,50 @@ fn split_sign_pattern_present(ast: &Ast, root: NodeId) -> bool {
     present
 }
 
-pub fn eliminate_split_sign_recomposition(
-    ast: &mut Ast,
+fn eliminate_split_sign_with_analysis(
+    source: &Ast,
+    resolution: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
     root: NodeId,
     aggressive: bool,
-) -> PassResult {
-    let original_size = measure_size(ast, root);
-    if !split_sign_pattern_present(ast, root) {
-        // No node can resolve to "math.max" / "math.min" (see
-        // `split_sign_pattern_present`), so both stages provably
-        // rewrite nothing and the result is the untouched input,
-        // exactly as the full pipeline below would return it.
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: Some(vec!["eliminated=0".to_string(), "squared=0".to_string()]),
-        };
-    }
-    let mut source = storm_lua_syntax::ast_utils::inherit_ast(ast);
-    source.nodes = ast.nodes.clone();
-    let resolution = resolve(&source, root);
-    let analyzer = EffectAnalyzer::new(&source, &resolution, root, true);
-
-    let mut after_blocks = storm_lua_syntax::ast_utils::inherit_ast(&source);
+) -> CachedPassOutcome {
+    let mut after_blocks = storm_lua_syntax::ast_utils::inherit_ast(source);
     after_blocks.nodes = source.nodes.clone();
     let mut eliminated = 0usize;
     transform_blocks_node(
         &mut after_blocks,
-        &source,
-        &resolution,
-        &analyzer,
+        source,
+        resolution,
+        analyzer,
         root,
         &mut eliminated,
     );
 
-    if !aggressive || !squared_rewrite_possible(&after_blocks, &analyzer, root) {
-        // The squares stage cannot rewrite anything (see
-        // `squared_rewrite_possible`), so the result is exactly
-        // `after_blocks`. When nothing was eliminated either, that is a
-        // value- and origin-identical copy of the input (rewriting a node
-        // with an equal value is a no-op that keeps its origin), so `ast`
-        // can stay untouched; the alias scan, the numeric proof, the
-        // candidate clone, and the squares walk are all skipped.
-        if eliminated > 0 {
-            ast.nodes = after_blocks.nodes;
-            ast.strings = after_blocks.strings;
+    if !aggressive || !squared_rewrite_possible(&after_blocks, analyzer, root) {
+        let details = Some(vec![
+            format!("eliminated={eliminated}"),
+            "squared=0".to_string(),
+        ]);
+        if eliminated == 0 {
+            return CachedPassOutcome::Unchanged {
+                saved: Some(0),
+                details,
+            };
         }
-        return PassResult {
-            root,
-            saved: Some(original_size.saturating_sub(measure_size(ast, root)) as u64),
-            details: Some(vec![
-                format!("eliminated={eliminated}"),
-                "squared=0".to_string(),
-            ]),
+        let original_size = measure_size(source, root);
+        let after_size = measure_size(&after_blocks, root);
+        return CachedPassOutcome::Replaced {
+            ast: after_blocks,
+            result: PassResult {
+                root,
+                saved: Some(original_size.saturating_sub(after_size) as u64),
+                details,
+            },
         };
     }
 
     let mut abs_alias: Option<String> = None;
-    storm_lua_syntax::ast_utils::walk(&source, root, &mut |node| {
+    storm_lua_syntax::ast_utils::walk(source, root, &mut |node| {
         if let Node::Name(symbol) = source.node(node) {
             if analyzer.resolve_builtin_reference(node).as_deref() == Some("math.abs") {
                 let name = source.strings.get(*symbol);
@@ -539,22 +526,86 @@ pub fn eliminate_split_sign_recomposition(
     let candidate_root = transform_squares_node(
         &mut candidate,
         &after_blocks,
-        &analyzer,
-        &super::numeric_proof::NumericProof::new(&after_blocks, &resolution, &analyzer, root),
+        analyzer,
+        &super::numeric_proof::NumericProof::new(&after_blocks, resolution, analyzer, root),
         root,
         aggressive,
         abs_alias.as_deref(),
         &mut squared,
     );
-    ast.nodes = candidate.nodes;
-    ast.strings = candidate.strings;
-    PassResult {
-        root: candidate_root,
-        saved: Some(original_size.saturating_sub(measure_size(ast, candidate_root)) as u64),
-        details: Some(vec![
-            format!("eliminated={eliminated}"),
-            format!("squared={squared}"),
-        ]),
+    let details = Some(vec![
+        format!("eliminated={eliminated}"),
+        format!("squared={squared}"),
+    ]);
+    if eliminated == 0
+        && squared == 0
+        && candidate_root == root
+        && candidate.nodes.len() == source.nodes.len()
+        && candidate.nodes.generation() == source.nodes.generation()
+    {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details,
+        };
+    }
+    let original_size = measure_size(source, root);
+    let after_size = measure_size(&candidate, candidate_root);
+    CachedPassOutcome::Replaced {
+        ast: candidate,
+        result: PassResult {
+            root: candidate_root,
+            saved: Some(original_size.saturating_sub(after_size) as u64),
+            details,
+        },
+    }
+}
+
+pub(crate) fn eliminate_split_sign_recomposition_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !split_sign_pattern_present(source, root) {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["eliminated=0".to_string(), "squared=0".to_string()]),
+        };
+    }
+    eliminate_split_sign_with_analysis(
+        source,
+        cache.resolution(),
+        cache.effects(),
+        root,
+        aggressive,
+    )
+}
+
+pub fn eliminate_split_sign_recomposition(
+    ast: &mut Ast,
+    root: NodeId,
+    aggressive: bool,
+) -> PassResult {
+    if !split_sign_pattern_present(ast, root) {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: Some(vec!["eliminated=0".to_string(), "squared=0".to_string()]),
+        };
+    }
+    let resolution = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &resolution, root, true);
+    match eliminate_split_sign_with_analysis(ast, &resolution, &analyzer, root, aggressive) {
+        CachedPassOutcome::Replaced { ast: out, result } => {
+            ast.nodes = out.nodes;
+            ast.strings = out.strings;
+            result
+        }
+        CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
+        },
     }
 }
 

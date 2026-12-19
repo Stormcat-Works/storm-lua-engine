@@ -10,8 +10,9 @@
 // NodeId が構造のダンダリング（親→子参照）を生まない。fn が新ノードを返す場合は
 // arena 末尾へ push して返す。
 
-use crate::ast::{Ast, Node, NodeId, TableField};
+use crate::ast::{Ast, IfArm, Node, NodeId, SymbolId, TableField};
 
+#[inline(always)]
 fn is_leaf(node: &Node) -> bool {
     matches!(
         node,
@@ -27,14 +28,33 @@ fn is_leaf(node: &Node) -> bool {
     )
 }
 
-// Internal walkers need the original operator only if a child ID changes.
-// Keep ordinary Lua operators in static storage while callbacks run. Unknown
-// low-level spellings retain an owned snapshot and are never normalized.
+// Internal walkers snapshot child IDs up front so callbacks may inspect or
+// mutate parent slots, while avoiding heap allocations for copy-only and small
+// common node shapes. Unknown low-level operator spellings retain an owned
+// snapshot and are never normalized.
 enum ChildSnapshot {
     Unary(std::borrow::Cow<'static, str>, NodeId),
     Binary(std::borrow::Cow<'static, str>, NodeId, NodeId),
+    Do(NodeId),
+    While(NodeId, NodeId),
+    Repeat(NodeId, NodeId),
+    Funcstat(NodeId, NodeId),
+    Localfunc(SymbolId, NodeId),
+    Callstat(NodeId),
+    Paren(NodeId),
+    Index(NodeId, NodeId, bool),
+    Methodname(NodeId, SymbolId),
+    Fornum(SymbolId, NodeId, NodeId, Option<NodeId>, NodeId),
+    Assign1(NodeId, NodeId),
+    Return0,
+    Return1(NodeId),
+    CallSmall(NodeId, [NodeId; 4], u8, Option<SymbolId>),
+    If1(NodeId, NodeId, Option<NodeId>),
+    BlockSmall([NodeId; 8], u8),
     Other(Node),
 }
+
+#[inline]
 fn operator_snapshot(op: &str) -> std::borrow::Cow<'static, str> {
     use std::borrow::Cow;
     match op {
@@ -64,15 +84,43 @@ fn operator_snapshot(op: &str) -> std::borrow::Cow<'static, str> {
         _ => Cow::Owned(op.to_owned()),
     }
 }
+
 impl ChildSnapshot {
+    #[inline]
     fn new(node: &Node) -> Self {
         match node {
             Node::Un(op, child) => Self::Unary(operator_snapshot(op), *child),
             Node::Bin(op, left, right) => Self::Binary(operator_snapshot(op), *left, *right),
+            Node::Do(b) => Self::Do(*b),
+            Node::While(e, b) => Self::While(*e, *b),
+            Node::Repeat(b, e) => Self::Repeat(*b, *e),
+            Node::Funcstat(t, f) => Self::Funcstat(*t, *f),
+            Node::Localfunc(s, f) => Self::Localfunc(*s, *f),
+            Node::Callstat(e) => Self::Callstat(*e),
+            Node::Paren(e) => Self::Paren(*e),
+            Node::Index(o, k, dot) => Self::Index(*o, *k, *dot),
+            Node::Methodname(o, s) => Self::Methodname(*o, *s),
+            Node::Fornum(s, a, b, c, body) => Self::Fornum(*s, *a, *b, *c, *body),
+            Node::Assign(vs, es) if vs.len() == 1 && es.len() == 1 => Self::Assign1(vs[0], es[0]),
+            Node::Return(es) if es.is_empty() => Self::Return0,
+            Node::Return(es) if es.len() == 1 => Self::Return1(es[0]),
+            Node::Call(func, args, method) if args.len() <= 4 => {
+                let mut buf = [0u32; 4];
+                buf[..args.len()].copy_from_slice(args);
+                Self::CallSmall(*func, buf, args.len() as u8, *method)
+            }
+            Node::If(arms, eb) if arms.len() == 1 => Self::If1(arms[0].cond, arms[0].body, *eb),
+            Node::Block(ss) if ss.len() <= 8 => {
+                let mut buf = [0u32; 8];
+                buf[..ss.len()].copy_from_slice(ss);
+                Self::BlockSmall(buf, ss.len() as u8)
+            }
             _ => Self::Other(node.clone()),
         }
     }
-    fn map(self, f: &mut dyn FnMut(NodeId) -> NodeId) -> Option<Node> {
+
+    #[inline]
+    fn map<F: FnMut(NodeId) -> NodeId + ?Sized>(self, f: &mut F) -> Option<Node> {
         match self {
             Self::Unary(op, child) => {
                 let next = f(child);
@@ -82,6 +130,92 @@ impl ChildSnapshot {
                 let a = f(left);
                 let b = f(right);
                 (a != left || b != right).then(|| Node::Bin(op.into_owned(), a, b))
+            }
+            Self::Do(b) => {
+                let nb = f(b);
+                (nb != b).then_some(Node::Do(nb))
+            }
+            Self::While(e, b) => {
+                let ne = f(e);
+                let nb = f(b);
+                (ne != e || nb != b).then_some(Node::While(ne, nb))
+            }
+            Self::Repeat(b, e) => {
+                let nb = f(b);
+                let ne = f(e);
+                (nb != b || ne != e).then_some(Node::Repeat(nb, ne))
+            }
+            Self::Funcstat(t, fn_) => {
+                let nt = f(t);
+                let nf = f(fn_);
+                (nt != t || nf != fn_).then_some(Node::Funcstat(nt, nf))
+            }
+            Self::Localfunc(s, fn_) => {
+                let nf = f(fn_);
+                (nf != fn_).then_some(Node::Localfunc(s, nf))
+            }
+            Self::Callstat(e) => {
+                let ne = f(e);
+                (ne != e).then_some(Node::Callstat(ne))
+            }
+            Self::Paren(e) => {
+                let ne = f(e);
+                (ne != e).then_some(Node::Paren(ne))
+            }
+            Self::Index(o, k, dot) => {
+                let no = f(o);
+                let nk = f(k);
+                (no != o || nk != k).then_some(Node::Index(no, nk, dot))
+            }
+            Self::Methodname(o, s) => {
+                let no = f(o);
+                (no != o).then_some(Node::Methodname(no, s))
+            }
+            Self::Fornum(s, a, b, c, body) => {
+                let na = f(a);
+                let nb = f(b);
+                let nc = c.map(&mut *f);
+                let nbody = f(body);
+                (na != a || nb != b || nc != c || nbody != body)
+                    .then_some(Node::Fornum(s, na, nb, nc, nbody))
+            }
+            Self::Assign1(v, e) => {
+                let nv = f(v);
+                let ne = f(e);
+                (nv != v || ne != e).then(|| Node::Assign(vec![nv], vec![ne]))
+            }
+            Self::Return0 => None,
+            Self::Return1(e) => {
+                let ne = f(e);
+                (ne != e).then(|| Node::Return(vec![ne]))
+            }
+            Self::CallSmall(func, mut args, len, method) => {
+                let nfunc = f(func);
+                let mut changed = nfunc != func;
+                let n = len as usize;
+                for slot in &mut args[..n] {
+                    let mapped = f(*slot);
+                    changed |= mapped != *slot;
+                    *slot = mapped;
+                }
+                changed.then(|| Node::Call(nfunc, args[..n].to_vec(), method))
+            }
+            Self::If1(cond, body, eb) => {
+                let nc = f(cond);
+                let nb = f(body);
+                let neb = eb.map(f);
+                (nc != cond || nb != body || neb != eb)
+                    .then(|| Node::If(vec![IfArm { cond: nc, body: nb }], neb))
+            }
+            Self::BlockSmall(mut ss, len) => {
+                let mut changed = false;
+                let n = len as usize;
+                for slot in &mut ss[..n] {
+                    let mapped = f(*slot);
+                    changed |= mapped != *slot;
+                    *slot = mapped;
+                }
+                changed.then(|| Node::Block(ss[..n].to_vec()))
             }
             Self::Other(node) => {
                 let (node, changed) = map_owned_children(node, f);
@@ -93,16 +227,25 @@ impl ChildSnapshot {
 
 /// 全ノードを写す（TS mapNode）。
 /// 子を再帰的に写してから fn_ を現在ノードへ適用し、その戻り id を返す。
+#[inline]
 pub fn map_node(
     ast: &mut Ast,
     id: NodeId,
     fn_: &mut dyn FnMut(&mut Ast, NodeId) -> NodeId,
 ) -> NodeId {
+    map_node_impl(ast, id, fn_)
+}
+
+fn map_node_impl<F: FnMut(&mut Ast, NodeId) -> NodeId + ?Sized>(
+    ast: &mut Ast,
+    id: NodeId,
+    fn_: &mut F,
+) -> NodeId {
     if is_leaf(ast.node(id)) {
         return fn_(ast, id);
     }
     let snapshot = ChildSnapshot::new(ast.node(id));
-    if let Some(node) = snapshot.map(&mut |c| map_node(ast, c, fn_)) {
+    if let Some(node) = snapshot.map(&mut |c| map_node_impl(ast, c, fn_)) {
         ast.nodes.rewrite(id, node, "child-rewrite");
     }
     fn_(ast, id)
@@ -110,10 +253,19 @@ pub fn map_node(
 
 /// block ノードにのみ block_fn を適用する（TS mapBlocks）。
 /// root 自体は適用対象とせず、入れ子の block にのみ適用する。
+#[inline]
 pub fn map_blocks(
     ast: &mut Ast,
     id: NodeId,
     block_fn: &mut dyn FnMut(&mut Ast, NodeId) -> NodeId,
+) -> NodeId {
+    map_blocks_impl(ast, id, block_fn)
+}
+
+fn map_blocks_impl<F: FnMut(&mut Ast, NodeId) -> NodeId + ?Sized>(
+    ast: &mut Ast,
+    id: NodeId,
+    block_fn: &mut F,
 ) -> NodeId {
     if is_leaf(ast.node(id)) {
         return id;
@@ -126,10 +278,10 @@ pub fn map_blocks(
 }
 
 /// block のとき block_fn、それ以外は子を再帰的に写す。
-fn apply_blocks(
+fn apply_blocks<F: FnMut(&mut Ast, NodeId) -> NodeId + ?Sized>(
     ast: &mut Ast,
     id: NodeId,
-    block_fn: &mut dyn FnMut(&mut Ast, NodeId) -> NodeId,
+    block_fn: &mut F,
 ) -> NodeId {
     if matches!(ast.nodes[id as usize], Node::Block(_)) {
         block_fn(ast, id)
@@ -145,15 +297,101 @@ fn apply_blocks(
     }
 }
 
-/// Rewrite a borrowed node without mutating its source. Existing callers may
-/// retain the original snapshot; owned traversal below avoids cloning it twice.
+/// Rewrite a borrowed node without mutating its source. Single-pass mapping
+/// avoids cloning vectors only to overwrite their elements immediately after.
+#[inline]
 pub fn map_children(node: &Node, f: &mut dyn FnMut(NodeId) -> NodeId) -> (Node, bool) {
-    map_owned_children(node.clone(), f)
+    let mut changed = false;
+    let mut visit = |id: NodeId| -> NodeId {
+        let mapped = f(id);
+        changed |= mapped != id;
+        mapped
+    };
+    let out = match node {
+        Node::Block(ids) => Node::Block(ids.iter().map(|&id| visit(id)).collect()),
+        Node::Local(names, ids) => {
+            Node::Local(names.clone(), ids.iter().map(|&id| visit(id)).collect())
+        }
+        Node::Return(ids) => Node::Return(ids.iter().map(|&id| visit(id)).collect()),
+        Node::Do(id) => Node::Do(visit(*id)),
+        Node::Localfunc(s, id) => Node::Localfunc(*s, visit(*id)),
+        Node::Callstat(id) => Node::Callstat(visit(*id)),
+        Node::Function(ps, var, id) => Node::Function(ps.clone(), *var, visit(*id)),
+        Node::Un(op, id) => Node::Un(op.clone(), visit(*id)),
+        Node::Paren(id) => Node::Paren(visit(*id)),
+        Node::Methodname(id, s) => Node::Methodname(visit(*id), *s),
+        Node::While(a, b) => Node::While(visit(*a), visit(*b)),
+        Node::Repeat(a, b) => Node::Repeat(visit(*a), visit(*b)),
+        Node::Funcstat(a, b) => Node::Funcstat(visit(*a), visit(*b)),
+        Node::Bin(op, a, b) => Node::Bin(op.clone(), visit(*a), visit(*b)),
+        Node::Index(a, b, dot) => Node::Index(visit(*a), visit(*b), *dot),
+        Node::If(arms, otherwise) => {
+            let mut new_arms = Vec::with_capacity(arms.len());
+            for arm in arms {
+                let cond = visit(arm.cond);
+                let body = visit(arm.body);
+                new_arms.push(IfArm { cond, body });
+            }
+            let new_else = otherwise.map(&mut visit);
+            Node::If(new_arms, new_else)
+        }
+        Node::Fornum(s, a, b, c, body) => {
+            let na = visit(*a);
+            let nb = visit(*b);
+            let nc = c.map(&mut visit);
+            let nbody = visit(*body);
+            Node::Fornum(*s, na, nb, nc, nbody)
+        }
+        Node::Forin(names, values, body) => {
+            let new_values = values.iter().map(|&v| visit(v)).collect();
+            let new_body = visit(*body);
+            Node::Forin(names.clone(), new_values, new_body)
+        }
+        Node::Assign(targets, values) => {
+            let new_targets = targets.iter().map(|&t| visit(t)).collect();
+            let new_values = values.iter().map(|&v| visit(v)).collect();
+            Node::Assign(new_targets, new_values)
+        }
+        Node::Table(fields) => {
+            let mut new_fields = Vec::with_capacity(fields.len());
+            for field in fields {
+                match field {
+                    TableField::Arr(v) => new_fields.push(TableField::Arr(visit(*v))),
+                    TableField::Name(k, v) => new_fields.push(TableField::Name(*k, visit(*v))),
+                    TableField::KVar(k, v) => {
+                        let nk = visit(*k);
+                        let nv = visit(*v);
+                        new_fields.push(TableField::KVar(nk, nv));
+                    }
+                }
+            }
+            Node::Table(new_fields)
+        }
+        Node::Call(function, args, method) => {
+            let new_fn = visit(*function);
+            let new_args = args.iter().map(|&a| visit(a)).collect();
+            Node::Call(new_fn, new_args, *method)
+        }
+        Node::Break
+        | Node::Goto(_)
+        | Node::Label(_)
+        | Node::Nil
+        | Node::Bool(_)
+        | Node::Vararg
+        | Node::Num(_)
+        | Node::Str(_)
+        | Node::Name(_) => node.clone(),
+    };
+    (out, changed)
 }
 
 /// Reuse the snapshot's vectors/strings while rewriting its child IDs. Never
 /// move a live arena slot out: callbacks can inspect or modify the parent slot.
-fn map_owned_children(mut node: Node, f: &mut dyn FnMut(NodeId) -> NodeId) -> (Node, bool) {
+#[inline]
+fn map_owned_children<F: FnMut(NodeId) -> NodeId + ?Sized>(
+    mut node: Node,
+    f: &mut F,
+) -> (Node, bool) {
     let mut changed = false;
     let mut visit = |id: &mut NodeId| {
         let mapped = f(*id);
@@ -243,6 +481,7 @@ fn map_owned_children(mut node: Node, f: &mut dyn FnMut(NodeId) -> NodeId) -> (N
 }
 
 /// 全ノードを走査する。根ノードを含めて fn_ を呼ぶ。
+#[inline]
 pub fn walk<F: FnMut(NodeId) + ?Sized>(ast: &Ast, root: NodeId, fn_: &mut F) {
     walk_rec(ast, root, fn_);
 }
@@ -250,6 +489,7 @@ pub fn walk<F: FnMut(NodeId) + ?Sized>(ast: &Ast, root: NodeId, fn_: &mut F) {
 /// TS `Object.entries(node)` と同じフィールド順・キーで子を列挙する。
 /// パス内の親コンテキスト判定（parentKey）に使う。メタデータキー
 /// （bid/bids/scopeId/write）は Rust では Resolution 側に持つため含めない。
+#[inline]
 pub fn for_each_child_key(ast: &Ast, id: NodeId, f: &mut dyn FnMut(&'static str, NodeId)) {
     let node = &ast.nodes[id as usize];
     match node {
@@ -656,5 +896,22 @@ mod operator_snapshot_tests {
                 matches!(ChildSnapshot::new(&unary).map(&mut |child|child+1),Some(Node::Un(ref text,6)) if text==op)
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+mod ast_utils_signature_tests {
+    use super::{for_each_child_key, map_blocks, map_children, map_node};
+    use crate::ast::{Ast, Node, NodeId};
+
+    #[test]
+    fn ast_utils_public_signatures_preserved() {
+        let _a: fn(&mut Ast, NodeId, &mut dyn FnMut(&mut Ast, NodeId) -> NodeId) -> NodeId =
+            map_node;
+        let _b: fn(&mut Ast, NodeId, &mut dyn FnMut(&mut Ast, NodeId) -> NodeId) -> NodeId =
+            map_blocks;
+        let _c: fn(&Node, &mut dyn FnMut(NodeId) -> NodeId) -> (Node, bool) = map_children;
+        let _d: fn(&Ast, NodeId, &mut dyn FnMut(&'static str, NodeId)) = for_each_child_key;
     }
 }

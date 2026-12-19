@@ -100,7 +100,7 @@
 //! bases, and groups split by a call (each side is then a separate
 //! segment and may still cache on its own).
 
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap as HashMap;
 
 use crate::pass::PassResult;
 use crate::passes::loop_member_reads::{
@@ -311,7 +311,7 @@ struct Transformer<'a> {
     source: &'a Ast,
     resolution: &'a Resolution,
     root: NodeId,
-    output: Ast,
+    output: Option<Ast>,
     cached_groups: usize,
     replaced: usize,
     /// Enclosing function bodies on the current transform path
@@ -340,14 +340,14 @@ impl<'a> Transformer<'a> {
             source,
             resolution,
             root,
-            output: clone_source(source),
+            output: None,
             cached_groups: 0,
             replaced: 0,
             fn_stack: Vec::new(),
             fn_params: Vec::new(),
-            fn_local_max: HashMap::new(),
-            fn_inserted: HashMap::new(),
-            proof_cache: HashMap::new(),
+            fn_local_max: HashMap::default(),
+            fn_inserted: HashMap::default(),
+            proof_cache: HashMap::default(),
             group_limit,
         }
     }
@@ -376,26 +376,24 @@ impl<'a> Transformer<'a> {
     /// occurrences.
     fn make_cache(&mut self, occurrences: &[NodeId]) -> Option<NodeId> {
         let template = occurrences.first().copied()?;
-        let symbol = fresh_cache_symbol(&mut self.output);
-        let cloned = clone_subtree(&mut self.output, self.source, template);
+        let symbol = fresh_cache_symbol(self.out());
+        let source = self.source;
+        let out = self.output.get_or_insert_with(|| clone_source(source));
+        let cloned = clone_subtree(out, source, template);
         let mut cloned_nodes = Vec::new();
-        ast_utils::walk(&self.output, cloned, &mut |id| cloned_nodes.push(id));
+        ast_utils::walk(self.out(), cloned, &mut |id| cloned_nodes.push(id));
         for id in cloned_nodes {
-            self.output.nodes.mark_synthetic(id, REASON);
+            self.out().nodes.mark_synthetic(id, REASON);
         }
-        let local = self.output.push(Node::Local(vec![symbol], vec![cloned]));
-        self.output.nodes.mark_synthetic(local, REASON);
+        let local = self.out().push(Node::Local(vec![symbol], vec![cloned]));
+        self.out().nodes.mark_synthetic(local, REASON);
         for occurrence in occurrences {
-            self.output
+            self.out()
                 .nodes
                 .rewrite(*occurrence, Node::Name(symbol), REASON);
-            super::origins::derive(
-                &mut self.output,
-                *occurrence,
-                self.source,
-                &[*occurrence],
-                REASON,
-            );
+            let source = self.source;
+            let out = self.output.get_or_insert_with(|| clone_source(source));
+            super::origins::derive(out, *occurrence, source, &[*occurrence], REASON);
         }
         self.cached_groups += 1;
         self.replaced += occurrences.len();
@@ -447,8 +445,8 @@ impl<'a> Transformer<'a> {
             None => return,
         };
         let mut closed: Vec<((BindingId, String), Vec<NodeId>, NodeId)> = Vec::new();
-        let mut current: HashMap<(BindingId, String), Vec<NodeId>> = HashMap::new();
-        let mut current_first: HashMap<(BindingId, String), NodeId> = HashMap::new();
+        let mut current: HashMap<(BindingId, String), Vec<NodeId>> = HashMap::default();
+        let mut current_first: HashMap<(BindingId, String), NodeId> = HashMap::default();
         // First-appearance order within this segment: multi-group
         // closes and the final flush follow it, so the order of
         // closed sub-groups (and hence which group the partial
@@ -587,7 +585,7 @@ impl<'a> Transformer<'a> {
     ) -> HashMap<NodeId, Vec<NodeId>> {
         let fn_body = self.fn_stack.last().copied().unwrap_or(self.root);
         let fn_has_goto = subtree_has_goto_label(self.source, fn_body);
-        let mut insertions: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        let mut insertions: HashMap<NodeId, Vec<NodeId>> = HashMap::default();
         let mut segment: Vec<SegItem> = Vec::new();
         for statement in statements {
             if segment_eligible(self.source, *statement) {
@@ -609,6 +607,11 @@ impl<'a> Transformer<'a> {
         insertions
     }
 
+    fn out(&mut self) -> &mut Ast {
+        let source = self.source;
+        self.output.get_or_insert_with(|| clone_source(source))
+    }
+
     fn transform_block(&mut self, block: NodeId) {
         let Node::Block(statements) = self.source.node(block).clone() else {
             return;
@@ -625,7 +628,7 @@ impl<'a> Transformer<'a> {
             rewritten.push(*statement);
         }
         if rewritten != statements {
-            self.output
+            self.out()
                 .nodes
                 .rewrite(block, Node::Block(rewritten), REASON);
         }
@@ -737,48 +740,88 @@ impl<'a> Transformer<'a> {
 /// Shared implementation for the post-alias entry point. Returns
 /// `cached=N` (groups) and `replaced=M` (read sites) in `details`
 /// (0 when nothing changed, in which case `ast` is left untouched).
+fn run_cached_readonly(
+    source: &Ast,
+    root: NodeId,
+    group_limit: Option<usize>,
+    shared_resolution: Option<&Resolution>,
+) -> (Option<Ast>, usize, PassResult) {
+    if !matches!(source.node(root), Node::Block(_)) {
+        return (
+            None,
+            0,
+            PassResult {
+                root,
+                saved: Some(0),
+                details: Some(vec!["cached=0".to_string()]),
+            },
+        );
+    }
+    let resolution;
+    let resolution = match shared_resolution {
+        Some(shared) => shared,
+        None => {
+            resolution = resolve(source, root);
+            &resolution
+        }
+    };
+    let mut transformer = Transformer::new(source, root, resolution, group_limit);
+    transformer.transform_block(root);
+    let cached_groups = transformer.cached_groups;
+    let replaced = transformer.replaced;
+    if cached_groups == 0 {
+        return (
+            None,
+            0,
+            PassResult {
+                root,
+                saved: Some(0),
+                details: Some(vec!["cached=0".to_string()]),
+            },
+        );
+    }
+    let out = transformer.output.unwrap_or_else(|| clone_source(source));
+    (
+        Some(out),
+        cached_groups,
+        PassResult {
+            root,
+            saved: None,
+            details: Some(vec![
+                format!("cached={cached_groups}"),
+                format!("replaced={replaced}"),
+            ]),
+        },
+    )
+}
+
 fn run_cached(
     ast: &mut Ast,
     root: NodeId,
     group_limit: Option<usize>,
     shared_resolution: Option<&Resolution>,
 ) -> PassResult {
-    if !matches!(ast.node(root), Node::Block(_)) {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: Some(vec!["cached=0".to_string()]),
-        };
+    let (out, _, result) = run_cached_readonly(ast, root, group_limit, shared_resolution);
+    if let Some(out) = out {
+        *ast = out;
     }
-    let source = clone_source(ast);
-    let resolution;
-    let resolution = match shared_resolution {
-        Some(shared) => shared,
-        None => {
-            resolution = resolve(&source, root);
-            &resolution
-        }
-    };
-    let mut transformer = Transformer::new(&source, root, resolution, group_limit);
-    transformer.transform_block(root);
-    let cached_groups = transformer.cached_groups;
-    let replaced = transformer.replaced;
-    if cached_groups == 0 {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: Some(vec!["cached=0".to_string()]),
-        };
-    }
-    *ast = transformer.output;
-    PassResult {
-        root,
-        saved: None,
-        details: Some(vec![
-            format!("cached={cached_groups}"),
-            format!("replaced={replaced}"),
-        ]),
-    }
+    result
+}
+
+pub(crate) fn try_cache_straightline_member_reads_with_resolution(
+    source: &Ast,
+    root: NodeId,
+    resolution: &Resolution,
+) -> (Option<Ast>, usize, PassResult) {
+    run_cached_readonly(source, root, None, Some(resolution))
+}
+
+pub(crate) fn try_cache_straightline_member_reads_partial_with_resolution(
+    source: &Ast,
+    root: NodeId,
+    resolution: &Resolution,
+) -> (Option<Ast>, usize, PassResult) {
+    run_cached_readonly(source, root, Some(1), Some(resolution))
 }
 
 /// Cache repeated straight-line member reads, post-alias form: runs

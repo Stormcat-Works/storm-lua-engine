@@ -736,15 +736,15 @@ fn clone_source(source: &Ast) -> Ast {
 
 struct Transformer<'a> {
     source: &'a Ast,
-    analyzer: EffectAnalyzer<'a>,
-    mutated: HashSet<String>,
+    analyzer: &'a EffectAnalyzer<'a>,
+    mutated: &'a HashSet<String>,
     resolution: &'a Resolution,
     root: NodeId,
     /// Enclosing function bodies, outermost first, each with its
     /// parameter count (the chunk root is the implicit outermost
     /// context and is not pushed).
     body_stack: Vec<(NodeId, usize)>,
-    output: Ast,
+    output: Option<Ast>,
     hoisted: usize,
     /// Occurrences already hoisted by an outer loop (top-down claiming,
     /// so each occurrence hoists at most once, to the outermost loop).
@@ -757,15 +757,21 @@ struct Transformer<'a> {
 }
 
 impl<'a> Transformer<'a> {
-    fn new(source: &'a Ast, root: NodeId, resolution: &'a Resolution) -> Self {
+    fn new(
+        source: &'a Ast,
+        root: NodeId,
+        resolution: &'a Resolution,
+        analyzer: &'a EffectAnalyzer<'a>,
+        mutated: &'a HashSet<String>,
+    ) -> Self {
         Self {
             source,
-            analyzer: EffectAnalyzer::new(source, resolution, root, true),
-            mutated: mutated_builtin_roots(source, resolution, root),
+            analyzer,
+            mutated,
             resolution,
             root,
             body_stack: Vec::new(),
-            output: clone_source(source),
+            output: None,
             hoisted: 0,
             claimed: HashSet::new(),
             fn_local_max: HashMap::new(),
@@ -813,6 +819,11 @@ impl<'a> Transformer<'a> {
         crosses
     }
 
+    fn out(&mut self) -> &mut Ast {
+        let source = self.source;
+        self.output.get_or_insert_with(|| clone_source(source))
+    }
+
     fn transform_block(&mut self, block: NodeId) {
         self.transform_block_inner(block, false);
     }
@@ -827,7 +838,7 @@ impl<'a> Transformer<'a> {
             rewritten.append(&mut self.transform_statement(*statement, allow_hoist));
         }
         if rewritten != statements {
-            self.output
+            self.out()
                 .nodes
                 .rewrite(block, Node::Block(rewritten), "loop-invariant-hoisting");
         }
@@ -945,15 +956,15 @@ impl<'a> Transformer<'a> {
             }
             let proof = NameOperandProof {
                 source: self.source,
-                analyzer: &self.analyzer,
-                mutated: &self.mutated,
+                analyzer: self.analyzer,
+                mutated: self.mutated,
                 resolution: self.resolution,
                 bindings,
             };
             analyze_loop(
                 self.source,
-                &self.analyzer,
-                &self.mutated,
+                self.analyzer,
+                self.mutated,
                 &proof,
                 body,
                 headers,
@@ -991,29 +1002,33 @@ impl<'a> Transformer<'a> {
                     continue;
                 }
                 *inserted += 1;
-                let symbol: SymbolId = self.output.strings.fresh("__licm");
-                let cloned = clone_subtree(&mut self.output, self.source, template);
+                let symbol: SymbolId = self.out().strings.fresh("__licm");
+                let source = self.source;
+                let out = self.output.get_or_insert_with(|| clone_source(source));
+                let cloned = clone_subtree(out, source, template);
                 let mut cloned_nodes = Vec::new();
-                ast_utils::walk(&self.output, cloned, &mut |id| cloned_nodes.push(id));
+                ast_utils::walk(self.out(), cloned, &mut |id| cloned_nodes.push(id));
                 for id in cloned_nodes {
-                    self.output
+                    self.out()
                         .nodes
                         .mark_synthetic(id, "loop-invariant-hoisting");
                 }
-                let local = self.output.push(Node::Local(vec![symbol], vec![cloned]));
-                self.output
+                let local = self.out().push(Node::Local(vec![symbol], vec![cloned]));
+                self.out()
                     .nodes
                     .mark_synthetic(local, "loop-invariant-hoisting");
                 for occurrence in &occurrences {
-                    self.output.nodes.rewrite(
+                    self.out().nodes.rewrite(
                         *occurrence,
                         Node::Name(symbol),
                         "loop-invariant-hoisting",
                     );
+                    let source = self.source;
+                    let out = self.output.get_or_insert_with(|| clone_source(source));
                     super::origins::derive(
-                        &mut self.output,
+                        out,
                         *occurrence,
-                        self.source,
+                        source,
                         &[*occurrence],
                         "loop-invariant-hoisting",
                     );
@@ -1055,6 +1070,76 @@ impl<'a> Transformer<'a> {
 
 /// Hoist loop-invariant pure host reads. Returns `hoisted=N` in `details`
 /// (0 when nothing changed, in which case `ast` is left untouched).
+fn hoist_loop_invariant_with_analysis(
+    source: &Ast,
+    resolution: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    mutated: &HashSet<String>,
+    root: NodeId,
+) -> (Option<Ast>, usize, PassResult) {
+    if !matches!(source.node(root), Node::Block(_)) {
+        return (
+            None,
+            0,
+            PassResult {
+                root,
+                saved: Some(0),
+                details: Some(vec!["hoisted=0".to_string()]),
+            },
+        );
+    }
+    let mut transformer = Transformer::new(source, root, resolution, analyzer, mutated);
+    transformer.transform_block(root);
+    let hoisted = transformer.hoisted;
+    if hoisted == 0 {
+        return (
+            None,
+            0,
+            PassResult {
+                root,
+                saved: Some(0),
+                details: Some(vec!["hoisted=0".to_string()]),
+            },
+        );
+    }
+    let output = transformer.output.unwrap_or_else(|| clone_source(source));
+    let renamed = crate::scope_rename::scope_rename_fast(&output, root);
+    (
+        Some(renamed.ast),
+        hoisted,
+        PassResult {
+            root: renamed.root,
+            saved: None,
+            details: Some(vec![format!("hoisted={hoisted}")]),
+        },
+    )
+}
+
+pub(crate) fn try_hoist_loop_invariant_host_reads_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+) -> (Option<Ast>, usize, PassResult) {
+    let source = cache.ast();
+    let root = cache.root();
+    if !matches!(source.node(root), Node::Block(_)) {
+        return (
+            None,
+            0,
+            PassResult {
+                root,
+                saved: Some(0),
+                details: Some(vec!["hoisted=0".to_string()]),
+            },
+        );
+    }
+    hoist_loop_invariant_with_analysis(
+        source,
+        cache.resolution(),
+        cache.effects(),
+        cache.mutated_builtin_roots(),
+        root,
+    )
+}
+
 pub fn hoist_loop_invariant_host_reads(ast: &mut Ast, root: NodeId) -> PassResult {
     if !matches!(ast.node(root), Node::Block(_)) {
         return PassResult {
@@ -1063,26 +1148,15 @@ pub fn hoist_loop_invariant_host_reads(ast: &mut Ast, root: NodeId) -> PassResul
             details: Some(vec!["hoisted=0".to_string()]),
         };
     }
-    let source = clone_source(ast);
-    let resolution = resolve(&source, root);
-    let mut transformer = Transformer::new(&source, root, &resolution);
-    transformer.transform_block(root);
-    let hoisted = transformer.hoisted;
-    if hoisted == 0 {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: Some(vec!["hoisted=0".to_string()]),
-        };
+    let resolution = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &resolution, root, true);
+    let mutated = mutated_builtin_roots(ast, &resolution, root);
+    let (out, _, result) =
+        hoist_loop_invariant_with_analysis(ast, &resolution, &analyzer, &mutated, root);
+    if let Some(out) = out {
+        *ast = out;
     }
-    let output = transformer.output;
-    let renamed = crate::scope_rename::scope_rename_fast(&output, root);
-    *ast = renamed.ast;
-    PassResult {
-        root: renamed.root,
-        saved: None,
-        details: Some(vec![format!("hoisted={hoisted}")]),
-    }
+    result
 }
 
 #[cfg(test)]

@@ -58,7 +58,7 @@ Addon Labの現在のソース・CI参照は撤去済みです。過去版Releas
 
 ### v0.6.0の公開前準備
 
-v0.6.0は、v0.5.1に対する全面監査と反復敵対的レビューで検出した85件超の正確性・意味論・ビルド／最適化・WASM／TS SDK・Playground不具合を一括修正するリリース候補である。車両・Addon・Component環境カタログの実ゲームバイナリ整合、単一ファイル／複数モジュールでのフェーズ違反検査の厳格化、`ApiCompileOptions`入力検証の厳格化、Addon `MenuProperty::Slider`のIEEE 754 16桁hex bits拡張、`CompilerWorkerClient.buildComponent`追加を含むため、マイナー版として`0.6.0`へ引き上げる。
+v0.6.0は、v0.5.1に対する全面監査と反復敵対的レビューで検出した85件超の正確性・意味論・ビルド／最適化・WASM／TS SDK・Playground不具合を一括修正するリリース候補である。車両・Addon・Component環境カタログの実ゲーム挙動整合、単一ファイル／複数モジュールでのフェーズ違反検査の厳格化、`ApiCompileOptions`入力検証の厳格化、Addon `MenuProperty::Slider`のIEEE 754 16桁hex bits拡張、`CompilerWorkerClient.buildComponent`追加を含むため、マイナー版として`0.6.0`へ引き上げる。
 
 ローカル候補はワークツリー`sle-v051-fixes`のブランチ`prep/v0.6.0`で検証している。本節の準備だけでは公開済みにしない。公開工程（最終コミット確定、3 OS/WASM CI、タグ・GitHub Release・npm・Playground・`docs.makkii.jp`同期）は管理者の明示承認後に実施する。
 

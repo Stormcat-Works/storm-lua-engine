@@ -9,8 +9,9 @@
 // - メタ情報（bid/bids/scopeId/write）は Node に持たせず別テーブル Resolution（Phase 3）へ
 // - 2 次元子（if.arms / table.fs）は Vec に正規化
 
-use std::collections::HashMap;
 use std::sync::Arc;
+
+use crate::fxhash::FxHashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +28,7 @@ pub struct SymbolId(
 /// 識別子のみの interner。pass 実行中に伸びる（scopeRename が新名を生成するため、read-only 文字列スタックでよい）。
 #[derive(Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Interner {
-    map: Arc<HashMap<Arc<str>, SymbolId>>,
+    map: Arc<FxHashMap<Arc<str>, SymbolId>>,
     strings: Arc<Vec<Arc<str>>>,
 }
 
@@ -35,7 +36,7 @@ impl<'de> Deserialize<'de> for Interner {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct InternerWire {
-            map: HashMap<Arc<str>, SymbolId>,
+            map: FxHashMap<Arc<str>, SymbolId>,
             strings: Vec<Arc<str>>,
         }
         let InternerWire { map, strings } = InternerWire::deserialize(deserializer)?;
@@ -62,7 +63,7 @@ impl Interner {
     /// Create an empty arena or identifier registry.
     pub fn new() -> Self {
         Self {
-            map: Arc::new(HashMap::new()),
+            map: Arc::new(FxHashMap::default()),
             strings: Arc::new(Vec::new()),
         }
     }
@@ -93,10 +94,12 @@ impl Interner {
         }
     }
     /// Borrow an identifier. Panics if the ID does not belong to this registry.
+    #[inline]
     pub fn get(&self, id: SymbolId) -> &str {
         &self.strings[id.0 as usize]
     }
     /// Return the number of registered identifiers without allocating.
+    #[inline]
     pub fn symbol_count(&self) -> usize {
         self.strings.len()
     }
@@ -239,12 +242,14 @@ impl Ast {
         }
     }
     /// Append a structurally valid node and return its arena ID.
+    #[inline]
     pub fn push(&mut self, node: Node) -> NodeId {
         let id = self.nodes.len() as NodeId;
         self.nodes.push(node);
         id
     }
     /// Borrow an arena node. Panics if the ID is outside this arena.
+    #[inline]
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id as usize]
     }

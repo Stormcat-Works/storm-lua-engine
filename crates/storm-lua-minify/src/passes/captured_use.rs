@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::immutable_values::contains_fresh_reference;
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::{empty_effects, EffectAnalyzer};
 use storm_lua_analysis::resolver::{resolve, BindingId, Resolution};
@@ -445,6 +446,67 @@ fn transform_block(
     block
 }
 
+fn hoist_captured_with_analysis(
+    source: &Ast,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
+) -> CachedPassOutcome {
+    let mut nested_read_bids = HashSet::new();
+    collect_nested_read_bids(source, res, root, false, &mut nested_read_bids);
+    let mut total_read_counts = HashMap::new();
+    collect_total_read_counts(source, res, root, &mut total_read_counts);
+    let mut target = storm_lua_syntax::ast_utils::inherit_ast(source);
+    target.nodes = source.nodes.clone();
+    let mut hoisted = 0usize;
+    let out = transform_block(
+        &mut target,
+        source,
+        res,
+        analyzer,
+        root,
+        &mut hoisted,
+        &nested_read_bids,
+        &total_read_counts,
+    );
+    if hoisted == 0
+        && out == root
+        && target.nodes.len() == source.nodes.len()
+        && target.nodes.generation() == source.nodes.generation()
+    {
+        return CachedPassOutcome::unchanged();
+    }
+    let before = measure_size(source, root);
+    let after = measure_size(&target, out);
+    CachedPassOutcome::Replaced {
+        ast: target,
+        result: PassResult {
+            root: out,
+            saved: Some(before.saturating_sub(after) as u64),
+            details: if hoisted == 0 {
+                None
+            } else {
+                Some(vec![format!("hoisted={hoisted}")])
+            },
+        },
+    }
+}
+
+pub(crate) fn hoist_captured_single_uses_with_options_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+) -> CachedPassOutcome {
+    if !aggressive {
+        return CachedPassOutcome::unchanged();
+    }
+    hoist_captured_with_analysis(
+        cache.ast(),
+        cache.resolution(),
+        cache.effects(),
+        cache.root(),
+    )
+}
+
 pub fn hoist_captured_single_uses_with_options(
     ast: &mut Ast,
     root: NodeId,
@@ -457,33 +519,17 @@ pub fn hoist_captured_single_uses_with_options(
             details: None,
         };
     }
-    let before = measure_size(ast, root);
-    let mut source = storm_lua_syntax::ast_utils::inherit_ast(ast);
-    source.nodes = ast.nodes.clone();
-    let res = resolve(&source, root);
-    let analyzer = EffectAnalyzer::new(&source, &res, root, true);
-    let mut hoisted = 0usize;
-    let mut nested_read_bids = HashSet::new();
-    collect_nested_read_bids(&source, &res, root, false, &mut nested_read_bids);
-    let mut total_read_counts = HashMap::new();
-    collect_total_read_counts(&source, &res, root, &mut total_read_counts);
-    let out = transform_block(
-        ast,
-        &source,
-        &res,
-        &analyzer,
-        root,
-        &mut hoisted,
-        &nested_read_bids,
-        &total_read_counts,
-    );
-    PassResult {
-        root: out,
-        saved: Some(before.saturating_sub(measure_size(ast, out)) as u64),
-        details: if hoisted == 0 {
-            None
-        } else {
-            Some(vec![format!("hoisted={hoisted}")])
+    let res = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &res, root, true);
+    match hoist_captured_with_analysis(ast, &res, &analyzer, root) {
+        CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
+        }
+        CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
         },
     }
 }

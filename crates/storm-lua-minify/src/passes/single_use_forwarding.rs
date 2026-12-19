@@ -8,9 +8,9 @@
 //! reads after it in evaluation order when it may assign the forwarded
 //! global (candidate S6, w6 cycle 72).
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::pass::PassResult;
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
 use storm_lua_analysis::effects::{empty_effects, EffectAnalyzer, Effects};
 use storm_lua_analysis::resolver::{resolve, BindingId, BindingKind, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId, TableField};
@@ -26,66 +26,7 @@ struct Plan {
     expression: NodeId,
 }
 
-/// Fast deterministic hasher for the effect memos below (same
-/// multiply-xor shape as `temporary_globals`' file-local hasher; keys
-/// are `NodeId`s). The memos are pure caches: they are never iterated,
-/// so iteration order is unobservable by construction, and every value
-/// stored is the analyzer's own freshly computed result. The state
-/// is a fixed-width `u64`: the seed does not fit a 32-bit `usize`
-/// (wasm32), and the 64-bit hash sequence is unchanged.
-#[derive(Default)]
-struct FastHasher {
-    hash: u64,
-}
-
-const FAST_HASH_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-
-impl FastHasher {
-    #[inline]
-    fn mix(&mut self, value: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ value).wrapping_mul(FAST_HASH_SEED);
-    }
-}
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.hash
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(std::mem::size_of::<u64>()) {
-            let mut value = 0u64;
-            for (index, &byte) in chunk.iter().enumerate() {
-                value |= (byte as u64) << (index * 8);
-            }
-            self.mix(value);
-        }
-    }
-
-    #[inline]
-    fn write_usize(&mut self, value: usize) {
-        self.mix(value as u64);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, value: u64) {
-        self.mix(value);
-    }
-
-    #[inline]
-    fn write_u32(&mut self, value: u32) {
-        self.mix(value as u64);
-    }
-
-    #[inline]
-    fn write_u8(&mut self, value: u8) {
-        self.mix(value as u64);
-    }
-}
-
-type EffectMemo = HashMap<NodeId, Effects, BuildHasherDefault<FastHasher>>;
+type EffectMemo = HashMap<NodeId, Effects>;
 
 fn memo_statement_effect<'m>(
     memo: &'m mut EffectMemo,
@@ -126,14 +67,29 @@ fn scoped_read_count(ast: &Ast, resolution: &Resolution, node: NodeId, bid: Bind
             && node_bid(resolution, node) == Some(bid)
             && !is_write(resolution, node),
     );
-    let mut children = Vec::new();
-    storm_lua_syntax::ast_utils::for_each_child_key(ast, node, &mut |_, child| {
-        children.push(child)
-    });
-    for child in children {
+    storm_lua_syntax::ast_utils::for_each_child(ast, node, &mut |child| {
         count += scoped_read_count(ast, resolution, child, bid);
-    }
+    });
     count
+}
+
+fn collect_scoped_reads(
+    ast: &Ast,
+    resolution: &Resolution,
+    node: NodeId,
+    counts: &mut HashMap<BindingId, usize>,
+) {
+    if matches!(ast.node(node), Node::Function(..)) {
+        return;
+    }
+    if matches!(ast.node(node), Node::Name(_)) && !is_write(resolution, node) {
+        if let Some(bid) = node_bid(resolution, node) {
+            *counts.entry(bid).or_insert(0) += 1;
+        }
+    }
+    storm_lua_syntax::ast_utils::for_each_child(ast, node, &mut |child| {
+        collect_scoped_reads(ast, resolution, child, counts);
+    });
 }
 
 /// Count reads across callback/function boundaries.  The local block scan is
@@ -151,15 +107,11 @@ fn all_read_counts(ast: &Ast, resolution: &Resolution, root: NodeId) -> HashMap<
                 *counts.entry(bid).or_insert(0) += 1;
             }
         }
-        let mut children = Vec::new();
-        storm_lua_syntax::ast_utils::for_each_child_key(ast, node, &mut |_, child| {
-            children.push(child)
-        });
-        for child in children {
+        storm_lua_syntax::ast_utils::for_each_child(ast, node, &mut |child| {
             walk(ast, resolution, child, counts);
-        }
+        });
     }
-    let mut counts = HashMap::new();
+    let mut counts = HashMap::default();
     walk(ast, resolution, root, &mut counts);
     counts
 }
@@ -207,7 +159,7 @@ fn call_may_write_target(
     call: NodeId,
     target_bid: BindingId,
 ) -> bool {
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     call_may_write_target_inner(ast, resolution, analyzer, call, target_bid, &mut visited)
 }
 
@@ -300,13 +252,13 @@ fn body_may_write_target(
     {
         return true;
     }
-    let mut children = Vec::new();
-    storm_lua_syntax::ast_utils::for_each_child_key(ast, node, &mut |_, child| {
-        children.push(child)
+    let mut found = false;
+    storm_lua_syntax::ast_utils::for_each_child(ast, node, &mut |child| {
+        if !found && body_may_write_target(ast, resolution, analyzer, child, target_bid, visited) {
+            found = true;
+        }
     });
-    children
-        .iter()
-        .any(|&child| body_may_write_target(ast, resolution, analyzer, child, target_bid, visited))
+    found
 }
 
 /// True when `node` contains a call below it, not crossing a nested
@@ -372,14 +324,16 @@ fn ordered_read_after_writer_call(
             && node_bid(resolution, node) == Some(target_bid)
             && !is_write(resolution, node);
     }
-    let mut children = Vec::new();
-    storm_lua_syntax::ast_utils::for_each_child_key(ast, node, &mut |_, child| {
-        children.push(child)
-    });
-    for child in children {
-        if ordered_read_after_writer_call(ast, resolution, analyzer, child, target_bid, tainted) {
-            return true;
+    let mut hit = false;
+    storm_lua_syntax::ast_utils::for_each_child(ast, node, &mut |child| {
+        if !hit
+            && ordered_read_after_writer_call(ast, resolution, analyzer, child, target_bid, tainted)
+        {
+            hit = true;
         }
+    });
+    if hit {
+        return true;
     }
     if matches!(ast.node(node), Node::Call(..))
         && call_may_write_target(ast, resolution, analyzer, node, target_bid)
@@ -511,13 +465,13 @@ fn statement_contains_write(
     {
         return true;
     }
-    let mut children = Vec::new();
-    storm_lua_syntax::ast_utils::for_each_child_key(ast, node, &mut |_, child| {
-        children.push(child);
+    let mut found = false;
+    storm_lua_syntax::ast_utils::for_each_child(ast, node, &mut |child| {
+        if !found && statement_contains_write(ast, resolution, child, bid) {
+            found = true;
+        }
     });
-    children
-        .iter()
-        .any(|&child| statement_contains_write(ast, resolution, child, bid))
+    found
 }
 
 /// True when `bid` appears as the root name of a `function a.b()` /
@@ -602,6 +556,8 @@ fn collect_plans(
     // shared across analyzers or ASTs.
     let mut statement_effects_memo = EffectMemo::default();
     let mut expression_effects_memo = EffectMemo::default();
+    let mut stmt_scoped_reads: Vec<Option<HashMap<BindingId, usize>>> =
+        vec![None; statements.len()];
     for (from, assignment_id) in statements.iter().copied().enumerate() {
         let Node::Assign(targets, expressions) = ast.node(assignment_id) else {
             continue;
@@ -683,7 +639,12 @@ fn collect_plans(
             let mut segment_reads = 0usize;
             let mut multiple_use_statements = false;
             for (to, statement) in statements.iter().copied().enumerate().skip(from + 1) {
-                let use_count = scoped_read_count(ast, resolution, statement, target_bid);
+                let reads_map = stmt_scoped_reads[to].get_or_insert_with(|| {
+                    let mut map = HashMap::default();
+                    collect_scoped_reads(ast, resolution, statement, &mut map);
+                    map
+                });
+                let use_count = reads_map.get(&target_bid).copied().unwrap_or(0);
                 // A control statement can both read and overwrite the target:
                 // a guard read, then an assignment inside its body, then
                 // reads after that assignment. Forwarding the definition
@@ -1030,13 +991,9 @@ fn collect_blocks_postorder(
     if !seen.insert(node) {
         return;
     }
-    let mut children = Vec::new();
-    storm_lua_syntax::ast_utils::for_each_child_key(ast, node, &mut |_, child| {
-        children.push(child)
-    });
-    for child in children {
+    storm_lua_syntax::ast_utils::for_each_child(ast, node, &mut |child| {
         collect_blocks_postorder(ast, child, seen, output);
-    }
+    });
     if matches!(ast.node(node), Node::Block(_)) {
         output.push(node);
     }
@@ -1058,7 +1015,7 @@ pub fn forward_single_use_globals(ast: &mut Ast, root: NodeId) -> PassResult {
             break;
         }
         let mut blocks = Vec::new();
-        collect_blocks_postorder(ast, root, &mut HashSet::new(), &mut blocks);
+        collect_blocks_postorder(ast, root, &mut HashSet::default(), &mut blocks);
         let mut applied = 0usize;
         let mut next = 0;
         // A run of blocks without eligible plans observes exactly the same AST.
@@ -1113,6 +1070,123 @@ pub fn forward_single_use_globals(ast: &mut Ast, root: NodeId) -> PassResult {
         root,
         saved: Some(original_size.saturating_sub(measure_size(ast, root)) as u64),
         details: Some(vec![format!("forwarded={forwarded}")]),
+    }
+}
+
+pub(crate) fn forward_single_use_globals_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if super::has_unstructured_flow(source, root) || dynamic_globals(source, root) {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: None,
+        };
+    }
+    let mut blocks = Vec::new();
+    collect_blocks_postorder(source, root, &mut HashSet::default(), &mut blocks);
+    let Some(first) = blocks
+        .iter()
+        .position(|&block| candidate_shape(source, block))
+    else {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["forwarded=0".to_string()]),
+        };
+    };
+    let resolution = cache.resolution();
+    let analyzer = cache.effects();
+    let mut read_counts: Option<HashMap<BindingId, usize>> = None;
+    let candidate = blocks[first..]
+        .iter()
+        .enumerate()
+        .find_map(|(offset, &block)| {
+            if !candidate_shape(source, block) {
+                return None;
+            }
+            let plans = collect_plans(source, resolution, analyzer, block, root, &mut read_counts);
+            (!plans.is_empty()).then_some((first + offset, block, plans))
+        });
+    let Some((index, block, plans)) = candidate else {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["forwarded=0".to_string()]),
+        };
+    };
+    let original_size = measure_size(source, root);
+    let mut work = source.clone();
+    let mut applied = 0usize;
+    if apply_plans(&mut work, resolution, block, plans) {
+        applied += 1;
+    }
+    let mut next = index + 1;
+    let mut forwarded = 0usize;
+    for round in 0..16 {
+        if round > 0 {
+            if dynamic_globals(&work, root) {
+                break;
+            }
+            blocks.clear();
+            collect_blocks_postorder(&work, root, &mut HashSet::default(), &mut blocks);
+            applied = 0;
+            next = 0;
+        }
+        while let Some(offset_first) = blocks[next..]
+            .iter()
+            .position(|&b| candidate_shape(&work, b))
+        {
+            next += offset_first;
+            let res = resolve(&work, root);
+            let mut counts: Option<HashMap<BindingId, usize>> = None;
+            let next_candidate = {
+                let eff = EffectAnalyzer::new(&work, &res, root, true);
+                blocks[next..].iter().enumerate().find_map(|(offset, &b)| {
+                    if !candidate_shape(&work, b) {
+                        return None;
+                    }
+                    let ps = collect_plans(&work, &res, &eff, b, root, &mut counts);
+                    (!ps.is_empty()).then_some((next + offset, b, ps))
+                })
+            };
+            let Some((idx, b, ps)) = next_candidate else {
+                break;
+            };
+            next = idx + 1;
+            if apply_plans(&mut work, &res, b, ps) {
+                applied += 1;
+            }
+        }
+        if applied == 0 {
+            break;
+        }
+        forwarded += applied;
+    }
+    if forwarded == 0
+        && work.nodes.len() == source.nodes.len()
+        && work.nodes.generation() == source.nodes.generation()
+    {
+        CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["forwarded=0".to_string()]),
+        }
+    } else if forwarded == 0 {
+        CachedPassOutcome::Replaced {
+            ast: work,
+            result: PassResult {
+                root,
+                saved: Some(0),
+                details: Some(vec!["forwarded=0".to_string()]),
+            },
+        }
+    } else {
+        let after = measure_size(&work, root);
+        CachedPassOutcome::Replaced {
+            ast: work,
+            result: PassResult {
+                root,
+                saved: Some(original_size.saturating_sub(after) as u64),
+                details: Some(vec![format!("forwarded={forwarded}")]),
+            },
+        }
     }
 }
 
@@ -1391,7 +1465,7 @@ mod analysis_reuse_tests {
                 break;
             }
             let mut blocks = Vec::new();
-            collect_blocks_postorder(ast, root, &mut HashSet::new(), &mut blocks);
+            collect_blocks_postorder(ast, root, &mut HashSet::default(), &mut blocks);
             let mut applied = 0usize;
             for block in blocks {
                 if reference_block(ast, root, block) {

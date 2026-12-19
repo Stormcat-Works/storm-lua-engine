@@ -116,12 +116,14 @@ impl PartialEq for NodeArena {
 impl Eq for NodeArena {}
 impl Deref for NodeArena {
     type Target = [Node];
+    #[inline]
     fn deref(&self) -> &[Node] {
         &self.values
     }
 }
 impl Index<usize> for NodeArena {
     type Output = Node;
+    #[inline]
     fn index(&self, index: usize) -> &Node {
         &self.values[index]
     }
@@ -268,6 +270,7 @@ impl NodeArena {
     /// Current syntax generation (see the `generation` field). Consumers
     /// keying a cache by (values buffer identity, generation) observe every
     /// syntax change and no provenance-only change.
+    #[inline]
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -286,12 +289,14 @@ impl NodeArena {
     /// `truncate`, `reset_for_reuse`, `rewrite`, `rewrite_with_code`,
     /// `IndexMut`, and the `&mut` iterator. New mutation paths must route
     /// through this helper; the generation unit tests pin the current set.
+    #[inline]
     fn values_mut(&mut self) -> &mut Vec<Node> {
         self.generation = self.generation.wrapping_add(1);
         Arc::make_mut(&mut self.values)
     }
 
     /// Append a node. New nodes have unknown origin until a transformation attributes them.
+    #[inline]
     pub fn push(&mut self, node: Node) {
         self.values_mut().push(node);
         if let Some(origins) = &mut self.origins {
@@ -785,6 +790,10 @@ impl NodeArena {
             // mutable write. Keep its shared origin without another allocation.
             return;
         }
+        if self.origins.is_none() {
+            self.values_mut()[node as usize] = value;
+            return;
+        }
         let old = std::mem::replace(&mut self.values_mut()[node as usize], value);
         let snapshot = self.origins.as_mut().and_then(|origins| {
             Arc::make_mut(&mut origins.slots)[node as usize]
@@ -803,6 +812,10 @@ impl NodeArena {
     /// with one rule should build the code string once and use this.
     pub fn rewrite_with_code(&mut self, node: NodeId, value: Node, code: &Arc<str>) {
         if self.values[node as usize] == value {
+            return;
+        }
+        if self.origins.is_none() {
+            self.values_mut()[node as usize] = value;
             return;
         }
         let old = std::mem::replace(&mut self.values_mut()[node as usize], value);

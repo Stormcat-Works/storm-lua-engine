@@ -6,10 +6,31 @@ use storm_lua_analysis::resolver::{resolve, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId};
 use storm_lua_syntax::numeric::decode_lua_string;
 
+pub(crate) fn remove_write_only_nil_table_fields_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+) -> crate::analysis_cache::CachedPassOutcome {
+    let ast = cache.ast();
+    let root = cache.root();
+    let (new_ast, new_root, removed, mutated) = impl_remove(ast, cache.resolution(), root);
+    if removed == 0 && !mutated {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: new_ast,
+        result: PassResult {
+            root: new_root,
+            saved: Some(removed as u64),
+            details: None,
+        },
+    }
+}
+
 pub fn remove_write_only_nil_table_fields(ast: &mut Ast, root: NodeId) -> PassResult {
     let res = resolve(ast, root);
-    let (new_ast, new_root, removed) = impl_remove(ast, &res, root);
-    ast.nodes = new_ast.nodes;
+    let (new_ast, new_root, removed, mutated) = impl_remove(ast, &res, root);
+    if removed > 0 || mutated {
+        ast.nodes = new_ast.nodes;
+    }
     PassResult {
         root: new_root,
         saved: Some(removed as u64),
@@ -36,11 +57,11 @@ fn bid_of(res: &Resolution, id: NodeId) -> Option<u32> {
     res.node_bid.get(id as usize).copied().flatten()
 }
 
-fn impl_remove(ast: &Ast, res: &Resolution, root: NodeId) -> (Ast, NodeId, usize) {
+fn impl_remove(ast: &Ast, res: &Resolution, root: NodeId) -> (Ast, NodeId, usize, bool) {
     let Node::Block(ss) = &ast.nodes[root as usize] else {
         let mut new_ast = storm_lua_syntax::ast_utils::inherit_ast(ast);
         new_ast.nodes = ast.nodes.clone();
-        return (new_ast, root, 0);
+        return (new_ast, root, 0, false);
     };
     // roots: bid → 初期化 statement index（initializer 文）
     let mut roots: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
@@ -78,7 +99,7 @@ fn impl_remove(ast: &Ast, res: &Resolution, root: NodeId) -> (Ast, NodeId, usize
     if roots.is_empty() {
         let mut new_ast = storm_lua_syntax::ast_utils::inherit_ast(ast);
         new_ast.nodes = ast.nodes.clone();
-        return (new_ast, root, 0);
+        return (new_ast, root, 0, false);
     }
 
     let mut bad: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -208,6 +229,7 @@ fn impl_remove(ast: &Ast, res: &Resolution, root: NodeId) -> (Ast, NodeId, usize
         id: NodeId,
         write_only: &dyn Fn(NodeId) -> bool,
         removed: &mut usize,
+        mutated: &mut bool,
     ) -> NodeId {
         let node = ast.node(id).clone();
         if let Node::Block(ss) = &node {
@@ -222,9 +244,10 @@ fn impl_remove(ast: &Ast, res: &Resolution, root: NodeId) -> (Ast, NodeId, usize
                     _ => false,
                 };
                 if !is_nil_assign {
-                    out.push(transform(new_ast, ast, sid, write_only, removed));
+                    out.push(transform(new_ast, ast, sid, write_only, removed, mutated));
                     continue;
                 }
+                *mutated = true;
                 let types = match &stmt {
                     Node::Assign(vs, _) => vs.clone(),
                     _ => unreachable!(),
@@ -244,7 +267,7 @@ fn impl_remove(ast: &Ast, res: &Resolution, root: NodeId) -> (Ast, NodeId, usize
                 }
                 let new_vs: Vec<NodeId> = kept
                     .iter()
-                    .map(|&t| transform(new_ast, ast, t, write_only, removed))
+                    .map(|&t| transform(new_ast, ast, t, write_only, removed, mutated))
                     .collect();
                 let nil_id = new_ast.push(Node::Nil);
                 let Node::Assign(_, values) = &stmt else {
@@ -267,7 +290,7 @@ fn impl_remove(ast: &Ast, res: &Resolution, root: NodeId) -> (Ast, NodeId, usize
                 .rewrite(id, Node::Block(out), "write-only-field-cleanup");
             id
         } else {
-            let mut rewriter = |c: NodeId| transform(new_ast, ast, c, write_only, removed);
+            let mut rewriter = |c: NodeId| transform(new_ast, ast, c, write_only, removed, mutated);
             let (new_node, _) = storm_lua_syntax::ast_utils::map_children(&node, &mut rewriter);
             new_ast
                 .nodes
@@ -279,8 +302,16 @@ fn impl_remove(ast: &Ast, res: &Resolution, root: NodeId) -> (Ast, NodeId, usize
     let mut new_ast = storm_lua_syntax::ast_utils::inherit_ast(ast);
     new_ast.nodes = ast.nodes.clone();
     let mut removed = 0usize;
-    let new_root = transform(&mut new_ast, ast, root, &write_only_target, &mut removed);
-    (new_ast, new_root, removed)
+    let mut mutated = false;
+    let new_root = transform(
+        &mut new_ast,
+        ast,
+        root,
+        &write_only_target,
+        &mut removed,
+        &mut mutated,
+    );
+    (new_ast, new_root, removed, mutated)
 }
 
 #[cfg(test)]
@@ -296,6 +327,77 @@ mod write_only_field_tests {
         let (mut ast, root) = parse_source(source).expect("parse");
         let out = remove_write_only_nil_table_fields(&mut ast, root);
         assert_eq!(Printer::new(&ast, false).output(out.root), "onoff={}");
+    }
+
+    #[test]
+    fn retained_nil_assign_preserves_provenance_when_tracking_origins() {
+        use crate::analysis_cache::{
+            AnalysisCache, AnalysisEffectsStorage, AnalysisResolutionStorage, CachedPassOutcome,
+        };
+        use storm_lua_syntax::provenance::GeneratedOrigins;
+
+        let source = "data={}\nfunction onTick()\n  for k,v in pairs(data) do\n    data[k]=nil\n  end\nend\n";
+
+        // With origin tracking enabled, a retained `x = nil` assignment still
+        // rewrites the nil/assign/block nodes with `write-only-field-cleanup`
+        // provenance even when `removed == 0`.
+        let (tracked_ast, root) =
+            storm_lua_syntax::parse_source_with_origins("test.lua", source).expect("parse");
+        let mut tracked_direct = tracked_ast.clone();
+
+        let direct_res = remove_write_only_nil_table_fields(&mut tracked_direct, root);
+        assert_eq!(direct_res.saved, Some(0));
+
+        let res_storage = AnalysisResolutionStorage::new();
+        let eff_storage = AnalysisEffectsStorage::new();
+        let cache = AnalysisCache::new(&tracked_ast, root, &res_storage, &eff_storage);
+        let cached_outcome = remove_write_only_nil_table_fields_cached(&cache);
+        let CachedPassOutcome::Replaced {
+            ast: cached_ast,
+            result,
+        } = cached_outcome
+        else {
+            panic!("expected Replaced when tracking origins on retained nil assignment");
+        };
+        assert_eq!(result.saved, Some(0));
+
+        let cached_printed =
+            storm_lua_syntax::Printer::new(&cached_ast, false).output_with_positions(result.root);
+        let direct_printed = storm_lua_syntax::Printer::new(&tracked_direct, false)
+            .output_with_positions(direct_res.root);
+        let cached_origins =
+            GeneratedOrigins::from_print(&cached_ast, &cached_printed).expect("cached origins");
+        let direct_origins =
+            GeneratedOrigins::from_print(&tracked_direct, &direct_printed).expect("direct origins");
+        assert_eq!(cached_printed.code, direct_printed.code);
+        assert_eq!(cached_origins, direct_origins);
+
+        // Without origin tracking, a mutated `= nil` assignment still preserves AST parity.
+        let (untracked_ast, untracked_root) =
+            storm_lua_syntax::parser::parse_source(source).expect("parse");
+        let res_storage2 = AnalysisResolutionStorage::new();
+        let eff_storage2 = AnalysisEffectsStorage::new();
+        let untracked_cache =
+            AnalysisCache::new(&untracked_ast, untracked_root, &res_storage2, &eff_storage2);
+        assert!(matches!(
+            remove_write_only_nil_table_fields_cached(&untracked_cache),
+            CachedPassOutcome::Replaced { .. }
+        ));
+
+        // Even with origin tracking, scripts without any `= nil` assignment stay Unchanged.
+        let (no_nil_ast, no_nil_root) = storm_lua_syntax::parse_source_with_origins(
+            "test.lua",
+            "data={1,2}\nfunction onTick() return data[1] end\n",
+        )
+        .expect("parse");
+        let res_storage3 = AnalysisResolutionStorage::new();
+        let eff_storage3 = AnalysisEffectsStorage::new();
+        let no_nil_cache =
+            AnalysisCache::new(&no_nil_ast, no_nil_root, &res_storage3, &eff_storage3);
+        assert!(matches!(
+            remove_write_only_nil_table_fields_cached(&no_nil_cache),
+            CachedPassOutcome::Unchanged { .. }
+        ));
     }
 }
 
@@ -923,6 +1025,19 @@ fn flatten_immutable_tables_in_block(ast: &mut Ast, root: NodeId, max_rounds: us
     }
 }
 
+fn has_any_table_binding_block(ast: &Ast, node: NodeId) -> bool {
+    if matches!(ast.node(node), Node::Block(_)) && block_has_table_binding(ast, node) {
+        return true;
+    }
+    let mut found = false;
+    storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
+        if !found && has_any_table_binding_block(ast, child) {
+            found = true;
+        }
+    });
+    found
+}
+
 fn process_immutable_blocks(ast: &mut Ast, node: NodeId, max_rounds: usize) {
     let original = ast.node(node).clone();
     let mut children = Vec::new();
@@ -935,7 +1050,43 @@ fn process_immutable_blocks(ast: &mut Ast, node: NodeId, max_rounds: usize) {
     }
 }
 
+pub(crate) fn flatten_immutable_tables_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+    max_rounds: usize,
+) -> crate::analysis_cache::CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if max_rounds == 0 || !has_any_table_binding_block(source, root) {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    let mut candidate = clone_table_ast(source);
+    let original = measure_size(&candidate, root);
+    process_immutable_blocks(&mut candidate, root, max_rounds);
+    let after = measure_size(&candidate, root);
+    if !source.nodes.tracks_origins()
+        && candidate.nodes.generation() == source.nodes.generation()
+        && candidate.nodes == source.nodes
+    {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: candidate,
+        result: PassResult {
+            root,
+            saved: Some(original.saturating_sub(after) as u64),
+            details: None,
+        },
+    }
+}
+
 pub fn flatten_immutable_tables(ast: &mut Ast, root: NodeId, max_rounds: usize) -> PassResult {
+    if max_rounds == 0 || !has_any_table_binding_block(ast, root) {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    }
     let original = measure_size(ast, root);
     process_immutable_blocks(ast, root, max_rounds);
     PassResult {
@@ -1164,371 +1315,416 @@ fn chunk_prefix_skips_initializer(
         .any(|child| chunk_prefix_skips_initializer(ast, *child, init_index, labels))
 }
 
-pub fn scalarize_closed_namespaces(ast: &mut Ast, root: NodeId, max_rounds: usize) -> PassResult {
-    let original_size = measure_size(ast, root);
-    for _ in 0..max_rounds {
-        let source = clone_table_ast(ast);
-        let res = resolve(&source, root);
-        let Node::Block(statements) = source.node(root).clone() else {
-            break;
-        };
-        let mut init = std::collections::HashMap::<u32, ClosedNamespaceInit>::new();
-        for (statement_index, statement) in statements.iter().copied().enumerate() {
-            match source.node(statement) {
-                Node::Local(_names, expressions) => {
-                    let bids = res
-                        .node_bids
-                        .get(statement as usize)
-                        .cloned()
-                        .unwrap_or_default();
-                    for (part, bid) in bids.into_iter().enumerate() {
-                        if let Some(expression) = expressions.get(part).copied() {
-                            if matches!(source.node(expression), Node::Table(_))
-                                && table_literal_pure(&source, expression)
-                                && namespace_table_values_safe(&source, expression)
-                            {
-                                init.insert(
-                                    bid,
-                                    ClosedNamespaceInit {
-                                        statement_index,
-                                        kind_local: true,
-                                        table: expression,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                Node::Assign(targets, expressions)
-                    if targets.len() == 1
-                        && expressions.len() == 1
-                        && matches!(source.node(targets[0]), Node::Name(_)) =>
-                {
-                    let mut table = expressions[0];
-                    if let Node::Bin(operator, left, right) = source.node(table) {
-                        if operator == "or"
-                            && matches!(source.node(*left), Node::Name(_))
-                            && bid_of(&res, *left) == bid_of(&res, targets[0])
-                            && matches!(source.node(*right), Node::Table(_))
+fn scalarize_closed_namespaces_round(source: &Ast, res: &Resolution, root: NodeId) -> Option<Ast> {
+    let Node::Block(statements) = source.node(root).clone() else {
+        return None;
+    };
+    let mut init = std::collections::HashMap::<u32, ClosedNamespaceInit>::new();
+    for (statement_index, statement) in statements.iter().copied().enumerate() {
+        match source.node(statement) {
+            Node::Local(_names, expressions) => {
+                let bids = res
+                    .node_bids
+                    .get(statement as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                for (part, bid) in bids.into_iter().enumerate() {
+                    if let Some(expression) = expressions.get(part).copied() {
+                        if matches!(source.node(expression), Node::Table(_))
+                            && table_literal_pure(source, expression)
+                            && namespace_table_values_safe(source, expression)
                         {
-                            table = *right;
+                            init.insert(
+                                bid,
+                                ClosedNamespaceInit {
+                                    statement_index,
+                                    kind_local: true,
+                                    table: expression,
+                                },
+                            );
                         }
                     }
-                    if matches!(source.node(table), Node::Table(_))
-                        && table_literal_pure(&source, table)
-                        && namespace_table_values_safe(&source, table)
+                }
+            }
+            Node::Assign(targets, expressions)
+                if targets.len() == 1
+                    && expressions.len() == 1
+                    && matches!(source.node(targets[0]), Node::Name(_)) =>
+            {
+                let mut table = expressions[0];
+                if let Node::Bin(operator, left, right) = source.node(table) {
+                    if operator == "or"
+                        && matches!(source.node(*left), Node::Name(_))
+                        && bid_of(res, *left) == bid_of(res, targets[0])
+                        && matches!(source.node(*right), Node::Table(_))
                     {
-                        #[expect(
-                            clippy::unwrap_used,
-                            reason = "This branch selected a resolved plain-name target before constructing its namespace initializer"
-                        )]
-                        let bid = bid_of(&res, targets[0]).unwrap();
-                        init.insert(
-                            bid,
-                            ClosedNamespaceInit {
-                                statement_index,
-                                kind_local: false,
-                                table,
-                            },
-                        );
+                        table = *right;
                     }
                 }
-                _ => {}
-            }
-        }
-        if init.is_empty() {
-            break;
-        }
-        let mut fields = init
-            .keys()
-            .copied()
-            .map(|bid| (bid, Vec::<String>::new()))
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut bad = std::collections::HashSet::new();
-        for (index, statement) in statements.iter().copied().enumerate() {
-            scan_closed_namespace(
-                &source,
-                &res,
-                statement,
-                TableScanCtx::Other,
-                index,
-                &init,
-                &mut fields,
-                &mut bad,
-            );
-        }
-        // A global initializer runs only if chunk execution reaches it. A
-        // `return` in an earlier top-level statement, or a forward `goto`
-        // jumping over it, leaves every field scalar unassigned while later
-        // reads would still be rewritten, so reject such candidates.
-        // Locals are exempt: jumping over a local declaration into its scope
-        // is a parse error, and a later `return` cannot precede a local that
-        // later code reads under the same binding.
-        {
-            let mut labels = std::collections::HashMap::new();
-            for (index, statement) in statements.iter().copied().enumerate() {
-                collect_chunk_labels(&source, statement, index, &mut labels);
-            }
-            for (bid, info) in init.iter() {
-                if info.kind_local || bad.contains(bid) {
-                    continue;
-                }
-                for (index, statement) in statements.iter().copied().enumerate() {
-                    if index >= info.statement_index {
-                        break;
-                    }
-                    if chunk_prefix_skips_initializer(
-                        &source,
-                        statement,
-                        info.statement_index,
-                        &labels,
-                    ) {
-                        bad.insert(*bid);
-                        break;
-                    }
-                }
-            }
-        }
-        // The rewrite below discards every other initializer of a
-        // candidate binding: the part a `local` declaration gives it
-        // and any assignment that is not the recorded initializer.
-        // Discarding is sound only when the discarded expression's
-        // evaluation is unobservable, so a candidate whose other
-        // initializer is not a pure table literal is rejected
-        // (candidate S, w9 cycle 66: a fused function body supplied
-        // the pure initializer while the declaration still held a
-        // constructor whose array part called a nil global, and the
-        // call's error vanished with the declaration).
-        for (index, statement) in statements.iter().copied().enumerate() {
-            match source.node(statement) {
-                Node::Local(_, expressions) => {
-                    let bids = res
-                        .node_bids
-                        .get(statement as usize)
-                        .cloned()
-                        .unwrap_or_default();
-                    for (part, bid) in bids.into_iter().enumerate() {
-                        if init.contains_key(&bid) {
-                            if let Some(expression) = expressions.get(part).copied() {
-                                if !table_literal_pure(&source, expression) {
-                                    bad.insert(bid);
-                                }
-                            }
-                        }
-                    }
-                }
-                Node::Assign(targets, expressions)
-                    if targets.len() == 1
-                        && expressions.len() == 1
-                        && matches!(source.node(targets[0]), Node::Name(_)) =>
+                if matches!(source.node(table), Node::Table(_))
+                    && table_literal_pure(source, table)
+                    && namespace_table_values_safe(source, table)
                 {
-                    if let Some(bid) = bid_of(&res, targets[0]) {
-                        if let Some(info) = init.get(&bid) {
-                            if info.statement_index != index
-                                && !table_literal_pure(&source, expressions[0])
-                            {
+                    #[expect(
+                        clippy::unwrap_used,
+                        reason = "This branch selected a resolved plain-name target before constructing its namespace initializer"
+                    )]
+                    let bid = bid_of(res, targets[0]).unwrap();
+                    init.insert(
+                        bid,
+                        ClosedNamespaceInit {
+                            statement_index,
+                            kind_local: false,
+                            table,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if init.is_empty() {
+        return None;
+    }
+    let mut fields = init
+        .keys()
+        .copied()
+        .map(|bid| (bid, Vec::<String>::new()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut bad = std::collections::HashSet::new();
+    for (index, statement) in statements.iter().copied().enumerate() {
+        scan_closed_namespace(
+            source,
+            res,
+            statement,
+            TableScanCtx::Other,
+            index,
+            &init,
+            &mut fields,
+            &mut bad,
+        );
+    }
+    // A global initializer runs only if chunk execution reaches it. A
+    // `return` in an earlier top-level statement, or a forward `goto`
+    // jumping over it, leaves every field scalar unassigned while later
+    // reads would still be rewritten, so reject such candidates.
+    // Locals are exempt: jumping over a local declaration into its scope
+    // is a parse error, and a later `return` cannot precede a local that
+    // later code reads under the same binding.
+    {
+        let mut labels = std::collections::HashMap::new();
+        for (index, statement) in statements.iter().copied().enumerate() {
+            collect_chunk_labels(source, statement, index, &mut labels);
+        }
+        for (bid, info) in init.iter() {
+            if info.kind_local || bad.contains(bid) {
+                continue;
+            }
+            for (index, statement) in statements.iter().copied().enumerate() {
+                if index >= info.statement_index {
+                    break;
+                }
+                if chunk_prefix_skips_initializer(source, statement, info.statement_index, &labels)
+                {
+                    bad.insert(*bid);
+                    break;
+                }
+            }
+        }
+    }
+    // The rewrite below discards every other initializer of a
+    // candidate binding: the part a `local` declaration gives it
+    // and any assignment that is not the recorded initializer.
+    // Discarding is sound only when the discarded expression's
+    // evaluation is unobservable, so a candidate whose other
+    // initializer is not a pure table literal is rejected
+    // (candidate S, w9 cycle 66: a fused function body supplied
+    // the pure initializer while the declaration still held a
+    // constructor whose array part called a nil global, and the
+    // call's error vanished with the declaration).
+    for (index, statement) in statements.iter().copied().enumerate() {
+        match source.node(statement) {
+            Node::Local(_, expressions) => {
+                let bids = res
+                    .node_bids
+                    .get(statement as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                for (part, bid) in bids.into_iter().enumerate() {
+                    if init.contains_key(&bid) {
+                        if let Some(expression) = expressions.get(part).copied() {
+                            if !table_literal_pure(source, expression) {
                                 bad.insert(bid);
                             }
                         }
                     }
                 }
-                _ => {}
             }
-        }
-        // `self` is never a candidate: the AST does not bind the implicit
-        // method parameter, so occurrences of the name inside a method body
-        // resolve to this binding even though they denote the receiver, not
-        // the namespace table. Scalarizing would rewrite those reads and
-        // writes to the namespace's field scalars (candidate AA, w9
-        // cycle 68; the same phantom resolution as candidate X).
-        let candidates = init
-            .keys()
-            .copied()
-            .filter(|bid| {
-                !bad.contains(bid)
-                    && !fields[bid].is_empty()
-                    && source.strings.get(res.bindings[*bid as usize].name) != "self"
-            })
-            .collect::<std::collections::HashSet<_>>();
-        if candidates.is_empty() {
-            break;
-        }
-        let mut trial = clone_table_ast(&source);
-        let mut field_names = std::collections::HashMap::<(u32, String), SymbolId>::new();
-        for bid in &candidates {
-            for (field_index, field) in fields[bid].iter().enumerate() {
-                // Sanitization is not injective (`a-b` and `a_b`), so retain a
-                // deterministic ordinal to keep distinct members distinct.
-                let name = format!("__sf{bid}_{field_index}_{}", sanitize_field(field));
-                let symbol = trial.strings.fresh(&name);
-                field_names.insert((*bid, field.clone()), symbol);
-            }
-        }
-        // Replace table.field reads/writes with scalar synthetic names.
-        for node in 0..source.nodes.len() as NodeId {
-            if let Node::Index(object, key, _) = source.node(node) {
-                if matches!(source.node(*object), Node::Name(_)) {
-                    if let (Some(bid), Node::Str(value)) =
-                        (bid_of(&res, *object), source.node(*key))
-                    {
-                        let Some(field) = decode_lua_string(value) else {
-                            continue;
-                        };
-                        if candidates.contains(&bid) {
-                            if let Some(symbol) = field_names.get(&(bid, field)).copied() {
-                                trial.nodes.rewrite(
-                                    node,
-                                    Node::Name(symbol),
-                                    "namespace-field-access",
-                                );
-                                trial.nodes.copy_name_from(
-                                    node,
-                                    storm_lua_syntax::NameSite::Reference,
-                                    &source.nodes,
-                                    *key,
-                                    storm_lua_syntax::NameSite::Member,
-                                );
-                            }
+            Node::Assign(targets, expressions)
+                if targets.len() == 1
+                    && expressions.len() == 1
+                    && matches!(source.node(targets[0]), Node::Name(_)) =>
+            {
+                if let Some(bid) = bid_of(res, targets[0]) {
+                    if let Some(info) = init.get(&bid) {
+                        if info.statement_index != index
+                            && !table_literal_pure(source, expressions[0])
+                        {
+                            bad.insert(bid);
                         }
                     }
                 }
             }
+            _ => {}
         }
-        let mut extra = std::collections::HashMap::<
-            usize,
-            Vec<(SymbolId, NodeId, NodeId, u32, Option<NodeId>)>,
-        >::new();
-        for bid in &candidates {
-            let info = &init[bid];
-            let Node::Table(table_fields) = source.node(info.table) else {
-                continue;
-            };
-            let mut values =
-                std::collections::HashMap::<String, (NodeId, u32, Option<NodeId>)>::new();
-            for (field_index, field) in table_fields.iter().enumerate() {
-                match field {
-                    TableField::Name(name, value) => {
-                        values.insert(
-                            source.strings.get(*name).to_string(),
-                            (*value, field_index as u32, None),
-                        );
-                    }
-                    TableField::KVar(key, value) => {
-                        if let Node::Str(raw) = source.node(*key) {
-                            if let Some(key_text) = decode_lua_string(raw) {
-                                values.insert(key_text, (*value, field_index as u32, Some(*key)));
-                            }
-                        }
-                    }
-                    TableField::Arr(_) => {}
-                }
-            }
-            for field in &fields[bid] {
-                if let Some((value, field_index, key)) = values.get(field).copied() {
-                    extra.entry(info.statement_index).or_default().push((
-                        field_names[&(*bid, field.clone())],
-                        value,
-                        info.table,
-                        field_index,
-                        key,
-                    ));
-                }
-            }
+    }
+    // `self` is never a candidate: the AST does not bind the implicit
+    // method parameter, so occurrences of the name inside a method body
+    // resolve to this binding even though they denote the receiver, not
+    // the namespace table. Scalarizing would rewrite those reads and
+    // writes to the namespace's field scalars (candidate AA, w9
+    // cycle 68; the same phantom resolution as candidate X).
+    let candidates = init
+        .keys()
+        .copied()
+        .filter(|bid| {
+            !bad.contains(bid)
+                && !fields[bid].is_empty()
+                && source.strings.get(res.bindings[*bid as usize].name) != "self"
+        })
+        .collect::<std::collections::HashSet<_>>();
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut trial = clone_table_ast(source);
+    let mut field_names = std::collections::HashMap::<(u32, String), SymbolId>::new();
+    for bid in &candidates {
+        for (field_index, field) in fields[bid].iter().enumerate() {
+            // Sanitization is not injective (`a-b` and `a_b`), so retain a
+            // deterministic ordinal to keep distinct members distinct.
+            let name = format!("__sf{bid}_{field_index}_{}", sanitize_field(field));
+            let symbol = trial.strings.fresh(&name);
+            field_names.insert((*bid, field.clone()), symbol);
         }
-        let mut out = Vec::new();
-        for (statement_index, statement) in statements.iter().copied().enumerate() {
-            match source.node(statement).clone() {
-                Node::Local(names, expressions) => {
-                    let bids = res
-                        .node_bids
-                        .get(statement as usize)
-                        .cloned()
-                        .unwrap_or_default();
-                    let keep = bids
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(part, bid)| (!candidates.contains(bid)).then_some(part))
-                        .collect::<Vec<_>>();
-                    if !keep.is_empty() {
-                        trial.nodes.rewrite(
-                            statement,
-                            Node::Local(
-                                keep.iter().map(|part| names[*part]).collect(),
-                                keep.iter()
-                                    .filter_map(|part| expressions.get(*part).copied())
-                                    .collect(),
-                            ),
-                            "namespace-binding-removal",
-                        );
-                        for (new_index, &old_index) in keep.iter().enumerate() {
+    }
+    // Replace table.field reads/writes with scalar synthetic names.
+    for node in 0..source.nodes.len() as NodeId {
+        if let Node::Index(object, key, _) = source.node(node) {
+            if matches!(source.node(*object), Node::Name(_)) {
+                if let (Some(bid), Node::Str(value)) = (bid_of(res, *object), source.node(*key)) {
+                    let Some(field) = decode_lua_string(value) else {
+                        continue;
+                    };
+                    if candidates.contains(&bid) {
+                        if let Some(symbol) = field_names.get(&(bid, field)).copied() {
+                            trial
+                                .nodes
+                                .rewrite(node, Node::Name(symbol), "namespace-field-access");
                             trial.nodes.copy_name_from(
-                                statement,
-                                storm_lua_syntax::NameSite::Binding(new_index as u32),
+                                node,
+                                storm_lua_syntax::NameSite::Reference,
                                 &source.nodes,
-                                statement,
-                                storm_lua_syntax::NameSite::Binding(old_index as u32),
+                                *key,
+                                storm_lua_syntax::NameSite::Member,
                             );
                         }
-                        out.push(statement);
                     }
                 }
-                Node::Assign(targets, _)
-                    if targets.len() == 1
-                        && matches!(source.node(targets[0]), Node::Name(_))
-                        && bid_of(&res, targets[0])
-                            .is_some_and(|bid| candidates.contains(&bid)) => {}
-                _ => out.push(statement),
             }
-            if let Some(values) = extra.get(&statement_index) {
-                if !values.is_empty() {
-                    let targets = values
-                        .iter()
-                        .map(|(symbol, _, table, field_index, key)| {
-                            let target = trial.push(Node::Name(*symbol));
-                            if let Some(key) = key {
-                                trial.nodes.derive_from(
-                                    target,
-                                    &source.nodes,
-                                    *key,
-                                    "namespace-quoted-field-binding",
-                                );
-                            } else {
-                                trial.nodes.copy_name_from(
-                                    target,
-                                    storm_lua_syntax::NameSite::Reference,
-                                    &source.nodes,
-                                    *table,
-                                    storm_lua_syntax::NameSite::Field(*field_index),
-                                );
-                            }
-                            target
-                        })
-                        .collect::<Vec<_>>();
-                    let expressions = values.iter().map(|(_, value, ..)| *value).collect();
-                    let assignment = trial.push(Node::Assign(targets, expressions));
-                    trial.nodes.derive_from(
-                        assignment,
-                        &source.nodes,
-                        statement,
-                        "namespace-initializer",
+        }
+    }
+    let mut extra = std::collections::HashMap::<
+        usize,
+        Vec<(SymbolId, NodeId, NodeId, u32, Option<NodeId>)>,
+    >::new();
+    for bid in &candidates {
+        let info = &init[bid];
+        let Node::Table(table_fields) = source.node(info.table) else {
+            continue;
+        };
+        let mut values = std::collections::HashMap::<String, (NodeId, u32, Option<NodeId>)>::new();
+        for (field_index, field) in table_fields.iter().enumerate() {
+            match field {
+                TableField::Name(name, value) => {
+                    values.insert(
+                        source.strings.get(*name).to_string(),
+                        (*value, field_index as u32, None),
                     );
-                    out.push(assignment);
+                }
+                TableField::KVar(key, value) => {
+                    if let Node::Str(raw) = source.node(*key) {
+                        if let Some(key_text) = decode_lua_string(raw) {
+                            values.insert(key_text, (*value, field_index as u32, Some(*key)));
+                        }
+                    }
+                }
+                TableField::Arr(_) => {}
+            }
+        }
+        for field in &fields[bid] {
+            if let Some((value, field_index, key)) = values.get(field).copied() {
+                extra.entry(info.statement_index).or_default().push((
+                    field_names[&(*bid, field.clone())],
+                    value,
+                    info.table,
+                    field_index,
+                    key,
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (statement_index, statement) in statements.iter().copied().enumerate() {
+        match source.node(statement).clone() {
+            Node::Local(names, expressions) => {
+                let bids = res
+                    .node_bids
+                    .get(statement as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                let keep = bids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(part, bid)| (!candidates.contains(bid)).then_some(part))
+                    .collect::<Vec<_>>();
+                if !keep.is_empty() {
+                    trial.nodes.rewrite(
+                        statement,
+                        Node::Local(
+                            keep.iter().map(|part| names[*part]).collect(),
+                            keep.iter()
+                                .filter_map(|part| expressions.get(*part).copied())
+                                .collect(),
+                        ),
+                        "namespace-binding-removal",
+                    );
+                    for (new_index, &old_index) in keep.iter().enumerate() {
+                        trial.nodes.copy_name_from(
+                            statement,
+                            storm_lua_syntax::NameSite::Binding(new_index as u32),
+                            &source.nodes,
+                            statement,
+                            storm_lua_syntax::NameSite::Binding(old_index as u32),
+                        );
+                    }
+                    out.push(statement);
                 }
             }
+            Node::Assign(targets, _)
+                if targets.len() == 1
+                    && matches!(source.node(targets[0]), Node::Name(_))
+                    && bid_of(res, targets[0]).is_some_and(|bid| candidates.contains(&bid)) => {}
+            _ => out.push(statement),
         }
-        trial
-            .nodes
-            .rewrite(root, Node::Block(out), "table-scalarization");
-        let old_len = renamed_table_size(&source, root);
-        let new_len = renamed_table_size(&trial, root);
-        if new_len >= old_len {
-            break;
+        if let Some(values) = extra.get(&statement_index) {
+            if !values.is_empty() {
+                let targets = values
+                    .iter()
+                    .map(|(symbol, _, table, field_index, key)| {
+                        let target = trial.push(Node::Name(*symbol));
+                        if let Some(key) = key {
+                            trial.nodes.derive_from(
+                                target,
+                                &source.nodes,
+                                *key,
+                                "namespace-quoted-field-binding",
+                            );
+                        } else {
+                            trial.nodes.copy_name_from(
+                                target,
+                                storm_lua_syntax::NameSite::Reference,
+                                &source.nodes,
+                                *table,
+                                storm_lua_syntax::NameSite::Field(*field_index),
+                            );
+                        }
+                        target
+                    })
+                    .collect::<Vec<_>>();
+                let expressions = values.iter().map(|(_, value, ..)| *value).collect();
+                let assignment = trial.push(Node::Assign(targets, expressions));
+                trial.nodes.derive_from(
+                    assignment,
+                    &source.nodes,
+                    statement,
+                    "namespace-initializer",
+                );
+                out.push(assignment);
+            }
         }
-        *ast = trial;
     }
+    trial
+        .nodes
+        .rewrite(root, Node::Block(out), "table-scalarization");
+    let old_len = renamed_table_size(source, root);
+    let new_len = renamed_table_size(&trial, root);
+    if new_len >= old_len {
+        return None;
+    }
+    Some(trial)
+}
+
+pub(crate) fn scalarize_closed_namespaces_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+    max_rounds: usize,
+) -> crate::analysis_cache::CachedPassOutcome {
+    if max_rounds == 0 {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    let source = cache.ast();
+    let root = cache.root();
+    let Some(mut current) = scalarize_closed_namespaces_round(source, cache.resolution(), root)
+    else {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    };
+    let original_size = measure_size(source, root);
+    for _ in 1..max_rounds {
+        let res = resolve(&current, root);
+        let Some(next) = scalarize_closed_namespaces_round(&current, &res, root) else {
+            break;
+        };
+        current = next;
+    }
+    let after = measure_size(&current, root);
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: current,
+        result: PassResult {
+            root,
+            saved: Some(original_size.saturating_sub(after) as u64),
+            details: None,
+        },
+    }
+}
+
+pub fn scalarize_closed_namespaces(ast: &mut Ast, root: NodeId, max_rounds: usize) -> PassResult {
+    if max_rounds == 0 {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    }
+    let res = resolve(ast, root);
+    let Some(mut current) = scalarize_closed_namespaces_round(ast, &res, root) else {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    };
+    let original_size = measure_size(ast, root);
+    for _ in 1..max_rounds {
+        let res = resolve(&current, root);
+        let Some(next) = scalarize_closed_namespaces_round(&current, &res, root) else {
+            break;
+        };
+        current = next;
+    }
+    let after = measure_size(&current, root);
+    *ast = current;
     PassResult {
         root,
-        saved: Some(original_size.saturating_sub(measure_size(ast, root)) as u64),
+        saved: Some(original_size.saturating_sub(after) as u64),
         details: None,
     }
 }
@@ -1721,205 +1917,266 @@ fn rewrite_table_parameter_body(
     }
 }
 
+fn scalarize_table_literal_parameters_round(
+    source: &Ast,
+    res: &Resolution,
+    analyzer: &storm_lua_analysis::effects::EffectAnalyzer<'_>,
+    root: NodeId,
+) -> Option<Ast> {
+    let infos = table_param_functions(source, res);
+    if infos.is_empty() {
+        return None;
+    }
+    let functions = infos
+        .iter()
+        .cloned()
+        .map(|info| (info.bid, info))
+        .collect::<std::collections::HashMap<_, _>>();
+    let (calls, bad_refs) = table_param_call_and_bad_refs(source, root, res, &functions);
+
+    for info in &infos {
+        let Some(function_calls) = calls.get(&info.bid) else {
+            continue;
+        };
+        if function_calls.is_empty() || bad_refs.contains(&info.bid) || info.variadic {
+            continue;
+        }
+        for parameter_index in 0..info.parameters.len() {
+            let all_tables_pure = function_calls.iter().all(|call| {
+                let Node::Call(_, arguments, _) = source.node(*call) else {
+                    return false;
+                };
+                arguments
+                    .get(parameter_index)
+                    .copied()
+                    .is_some_and(|argument| {
+                        matches!(source.node(argument), Node::Table(_)) && {
+                            let effect = analyzer.effects_for_expr(argument);
+                            !effect.calls
+                                && !effect.ordered
+                                && effect.writes.is_empty()
+                                && !effect.may_throw
+                        }
+                    })
+            });
+            if !all_tables_pure {
+                continue;
+            }
+            let Some(parameter_bid) = info.parameter_bids.get(parameter_index).copied() else {
+                continue;
+            };
+            let mut keys = Vec::<StaticTableKey>::new();
+            let mut bad = false;
+            // Inspect the function body, while allowing the root function itself.
+            let Node::Block(body_statements) = source.node(info.body) else {
+                continue;
+            };
+            for statement in body_statements {
+                inspect_table_parameter_uses(
+                    source,
+                    res,
+                    *statement,
+                    parameter_bid,
+                    &mut keys,
+                    &mut bad,
+                );
+            }
+            if bad || keys.is_empty() {
+                continue;
+            }
+            // Local budget: scalarization replaces this parameter
+            // with one parameter per key, and parameters are
+            // locals no later pass can globalize. The widened peak
+            // is the function's whole-function simultaneous-local
+            // maximum (parameters *and* body locals), minus the
+            // removed parameter, plus one parameter per key. Skip
+            // when that peak would exceed the VM's 200
+            // simultaneous-local limit. Counting only the parameter
+            // list undercounts functions whose bodies declare
+            // locals: their scalarized form fails to load whenever
+            // no later pass happens to globalize those locals.
+            // (Method definitions are never candidates here: their
+            // call sites are method calls, which this pass does not
+            // rewrite, so no implicit self is involved.)
+            if super::single_member_cache::max_active_locals(
+                source,
+                info.parameters.len(),
+                info.body,
+            ) - 1
+                + keys.len()
+                > super::single_member_cache::MAX_LOCALS
+            {
+                continue;
+            }
+
+            let mut trial = clone_table_ast(source);
+            let mut replacements = Vec::<(StaticTableKey, SymbolId)>::new();
+            for (index, key) in keys.iter().cloned().enumerate() {
+                let symbol = trial
+                    .strings
+                    .fresh(&format!("__tp{}_{}_{}", info.bid, parameter_index, index));
+                replacements.push((key, symbol));
+            }
+            // Rewrite every call of the candidate function.
+            for call in function_calls {
+                let Node::Call(function, arguments, method) = trial.node(*call).clone() else {
+                    continue;
+                };
+                let table = arguments[parameter_index];
+                let mut expanded = Vec::new();
+                expanded.extend(arguments[..parameter_index].iter().copied());
+                for key in &keys {
+                    let start = trial.nodes.len();
+                    let value = table_get(&trial, table, key).unwrap_or_else(|| trial.nil());
+                    if value as usize >= start {
+                        trial.nodes.derive_from(
+                            value,
+                            &source.nodes,
+                            table,
+                            "table-parameter-missing-key",
+                        );
+                        trial.nodes.relate_from(
+                            value,
+                            &source.nodes,
+                            *call,
+                            "table-parameter-argument",
+                        );
+                    }
+                    expanded.push(value);
+                }
+                expanded.extend(arguments[parameter_index + 1..].iter().copied());
+                trial.nodes.rewrite(
+                    *call,
+                    Node::Call(function, expanded, method),
+                    "table-argument-expansion",
+                );
+            }
+            // Rewrite the function parameter list and indexed uses.
+            let mut parameters = info.parameters.clone();
+            parameters.splice(
+                parameter_index..=parameter_index,
+                replacements.iter().map(|(_, symbol)| *symbol),
+            );
+            trial.nodes.rewrite(
+                info.function,
+                Node::Function(parameters, info.variadic, info.body),
+                "table-parameter-expansion",
+            );
+            if trial.nodes.tracks_origins() {
+                let new_len = info.parameters.len() - 1 + replacements.len();
+                for index in 0..new_len {
+                    let old_index = if index < parameter_index {
+                        index
+                    } else if index < parameter_index + replacements.len() {
+                        parameter_index
+                    } else {
+                        index + 1 - replacements.len()
+                    };
+                    trial.nodes.copy_name_from(
+                        info.function,
+                        storm_lua_syntax::NameSite::Parameter(index as u32),
+                        &source.nodes,
+                        info.function,
+                        storm_lua_syntax::NameSite::Parameter(old_index as u32),
+                    );
+                }
+            }
+            let Node::Block(body_statements) = source.node(info.body) else {
+                continue;
+            };
+            for statement in body_statements {
+                rewrite_table_parameter_body(
+                    &mut trial,
+                    source,
+                    res,
+                    *statement,
+                    parameter_bid,
+                    &replacements,
+                );
+            }
+
+            let old_len = renamed_table_size(source, root);
+            let new_len = renamed_table_size(&trial, root);
+            if new_len < old_len {
+                return Some(trial);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn scalarize_table_literal_parameters_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+    max_rounds: usize,
+) -> crate::analysis_cache::CachedPassOutcome {
+    if max_rounds == 0 {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    let source = cache.ast();
+    let root = cache.root();
+    let Some(mut current) =
+        scalarize_table_literal_parameters_round(source, cache.resolution(), cache.effects(), root)
+    else {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    };
+    let original_size = measure_size(source, root);
+    for _ in 1..max_rounds {
+        let res = resolve(&current, root);
+        let analyzer = storm_lua_analysis::effects::EffectAnalyzer::new(&current, &res, root, true);
+        let Some(next) = scalarize_table_literal_parameters_round(&current, &res, &analyzer, root)
+        else {
+            break;
+        };
+        current = next;
+    }
+    let after = measure_size(&current, root);
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: current,
+        result: PassResult {
+            root,
+            saved: Some(original_size.saturating_sub(after) as u64),
+            details: None,
+        },
+    }
+}
+
 pub fn scalarize_table_literal_parameters(
     ast: &mut Ast,
     root: NodeId,
     max_rounds: usize,
 ) -> PassResult {
-    let original_size = measure_size(ast, root);
-    for _ in 0..max_rounds {
-        let source = clone_table_ast(ast);
-        let res = resolve(&source, root);
-        let analyzer = storm_lua_analysis::effects::EffectAnalyzer::new(&source, &res, root, true);
-        let infos = table_param_functions(&source, &res);
-        let functions = infos
-            .iter()
-            .cloned()
-            .map(|info| (info.bid, info))
-            .collect::<std::collections::HashMap<_, _>>();
-        let (calls, bad_refs) = table_param_call_and_bad_refs(&source, root, &res, &functions);
-        let mut applied = false;
-
-        for info in &infos {
-            let Some(function_calls) = calls.get(&info.bid) else {
-                continue;
-            };
-            if function_calls.is_empty() || bad_refs.contains(&info.bid) || info.variadic {
-                continue;
-            }
-            for parameter_index in 0..info.parameters.len() {
-                let all_tables_pure = function_calls.iter().all(|call| {
-                    let Node::Call(_, arguments, _) = source.node(*call) else {
-                        return false;
-                    };
-                    arguments
-                        .get(parameter_index)
-                        .copied()
-                        .is_some_and(|argument| {
-                            matches!(source.node(argument), Node::Table(_)) && {
-                                let effect = analyzer.effects_for_expr(argument);
-                                !effect.calls
-                                    && !effect.ordered
-                                    && effect.writes.is_empty()
-                                    && !effect.may_throw
-                            }
-                        })
-                });
-                if !all_tables_pure {
-                    continue;
-                }
-                let Some(parameter_bid) = info.parameter_bids.get(parameter_index).copied() else {
-                    continue;
-                };
-                let mut keys = Vec::<StaticTableKey>::new();
-                let mut bad = false;
-                // Inspect the function body, while allowing the root function itself.
-                let Node::Block(body_statements) = source.node(info.body) else {
-                    continue;
-                };
-                for statement in body_statements {
-                    inspect_table_parameter_uses(
-                        &source,
-                        &res,
-                        *statement,
-                        parameter_bid,
-                        &mut keys,
-                        &mut bad,
-                    );
-                }
-                if bad || keys.is_empty() {
-                    continue;
-                }
-                // Local budget: scalarization replaces this parameter
-                // with one parameter per key, and parameters are
-                // locals no later pass can globalize. The widened peak
-                // is the function's whole-function simultaneous-local
-                // maximum (parameters *and* body locals), minus the
-                // removed parameter, plus one parameter per key. Skip
-                // when that peak would exceed the VM's 200
-                // simultaneous-local limit. Counting only the parameter
-                // list undercounts functions whose bodies declare
-                // locals: their scalarized form fails to load whenever
-                // no later pass happens to globalize those locals.
-                // (Method definitions are never candidates here: their
-                // call sites are method calls, which this pass does not
-                // rewrite, so no implicit self is involved.)
-                if super::single_member_cache::max_active_locals(
-                    &source,
-                    info.parameters.len(),
-                    info.body,
-                ) - 1
-                    + keys.len()
-                    > super::single_member_cache::MAX_LOCALS
-                {
-                    continue;
-                }
-
-                let mut trial = clone_table_ast(&source);
-                let mut replacements = Vec::<(StaticTableKey, SymbolId)>::new();
-                for (index, key) in keys.iter().cloned().enumerate() {
-                    let symbol = trial
-                        .strings
-                        .fresh(&format!("__tp{}_{}_{}", info.bid, parameter_index, index));
-                    replacements.push((key, symbol));
-                }
-                // Rewrite every call of the candidate function.
-                for call in function_calls {
-                    let Node::Call(function, arguments, method) = trial.node(*call).clone() else {
-                        continue;
-                    };
-                    let table = arguments[parameter_index];
-                    let mut expanded = Vec::new();
-                    expanded.extend(arguments[..parameter_index].iter().copied());
-                    for key in &keys {
-                        let start = trial.nodes.len();
-                        let value = table_get(&trial, table, key).unwrap_or_else(|| trial.nil());
-                        if value as usize >= start {
-                            trial.nodes.derive_from(
-                                value,
-                                &source.nodes,
-                                table,
-                                "table-parameter-missing-key",
-                            );
-                            trial.nodes.relate_from(
-                                value,
-                                &source.nodes,
-                                *call,
-                                "table-parameter-argument",
-                            );
-                        }
-                        expanded.push(value);
-                    }
-                    expanded.extend(arguments[parameter_index + 1..].iter().copied());
-                    trial.nodes.rewrite(
-                        *call,
-                        Node::Call(function, expanded, method),
-                        "table-argument-expansion",
-                    );
-                }
-                // Rewrite the function parameter list and indexed uses.
-                let mut parameters = info.parameters.clone();
-                parameters.splice(
-                    parameter_index..=parameter_index,
-                    replacements.iter().map(|(_, symbol)| *symbol),
-                );
-                trial.nodes.rewrite(
-                    info.function,
-                    Node::Function(parameters, info.variadic, info.body),
-                    "table-parameter-expansion",
-                );
-                if trial.nodes.tracks_origins() {
-                    let new_len = info.parameters.len() - 1 + replacements.len();
-                    for index in 0..new_len {
-                        let old_index = if index < parameter_index {
-                            index
-                        } else if index < parameter_index + replacements.len() {
-                            parameter_index
-                        } else {
-                            index + 1 - replacements.len()
-                        };
-                        trial.nodes.copy_name_from(
-                            info.function,
-                            storm_lua_syntax::NameSite::Parameter(index as u32),
-                            &source.nodes,
-                            info.function,
-                            storm_lua_syntax::NameSite::Parameter(old_index as u32),
-                        );
-                    }
-                }
-                let Node::Block(body_statements) = source.node(info.body) else {
-                    continue;
-                };
-                for statement in body_statements {
-                    rewrite_table_parameter_body(
-                        &mut trial,
-                        &source,
-                        &res,
-                        *statement,
-                        parameter_bid,
-                        &replacements,
-                    );
-                }
-
-                let old_len = renamed_table_size(&source, root);
-                let new_len = renamed_table_size(&trial, root);
-                if new_len < old_len {
-                    *ast = trial;
-                    applied = true;
-                    break;
-                }
-            }
-            if applied {
-                break;
-            }
-        }
-        if !applied {
-            break;
-        }
+    if max_rounds == 0 {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
     }
+    let res = resolve(ast, root);
+    let analyzer = storm_lua_analysis::effects::EffectAnalyzer::new(ast, &res, root, true);
+    let Some(mut current) = scalarize_table_literal_parameters_round(ast, &res, &analyzer, root)
+    else {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    };
+    let original_size = measure_size(ast, root);
+    for _ in 1..max_rounds {
+        let res = resolve(&current, root);
+        let analyzer = storm_lua_analysis::effects::EffectAnalyzer::new(&current, &res, root, true);
+        let Some(next) = scalarize_table_literal_parameters_round(&current, &res, &analyzer, root)
+        else {
+            break;
+        };
+        current = next;
+    }
+    let after = measure_size(&current, root);
+    *ast = current;
     PassResult {
         root,
-        saved: Some(original_size.saturating_sub(measure_size(ast, root)) as u64),
+        saved: Some(original_size.saturating_sub(after) as u64),
         details: None,
     }
 }

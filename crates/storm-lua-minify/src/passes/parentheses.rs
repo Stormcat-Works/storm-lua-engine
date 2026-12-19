@@ -4,6 +4,7 @@
 //! 内側が function か table の場合は構文保存のため残す。それ以外は外す。
 //! この pass は binding/effect に依存しない（純構文変換）。
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_syntax::ast::{Ast, Node, NodeId};
 use storm_lua_syntax::ast_utils::map_children;
@@ -12,7 +13,47 @@ use storm_lua_syntax::ast_utils::map_children;
 ///
 /// TS の `rewrite(node, parent, parentKey)` に相当。括弧ノードの子は
 /// 括弧自身と同じコンテキスト（親・parentKey）を引き継ぐ。
+fn has_any_paren(ast: &Ast, root: NodeId) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |id| {
+        if matches!(ast.node(id), Node::Paren(_)) {
+            found = true;
+        }
+    });
+    found
+}
+
+pub(crate) fn remove_redundant_parentheses_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !has_any_paren(source, root) {
+        return CachedPassOutcome::unchanged();
+    }
+    let mut target = source.clone();
+    let mut removed = 0u64;
+    let new_root = rewrite(&mut target, root, Role::Normal, &mut removed);
+    if removed == 0 && new_root == root {
+        CachedPassOutcome::unchanged()
+    } else {
+        CachedPassOutcome::Replaced {
+            ast: target,
+            result: PassResult {
+                root: new_root,
+                saved: Some(removed),
+                details: None,
+            },
+        }
+    }
+}
+
 pub fn remove_redundant_parentheses(ast: &mut Ast, root: NodeId) -> PassResult {
+    if !has_any_paren(ast, root) {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    }
     let mut removed = 0u64;
     let new_root = rewrite(ast, root, Role::Normal, &mut removed);
     PassResult {

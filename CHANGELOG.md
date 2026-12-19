@@ -1,10 +1,21 @@
 # Changelog
 
+## 0.6.1 — 2026-12-19
+
+### パフォーマンス改善
+
+- コンパイラ基盤4クレート（`storm-lua-syntax` / `storm-lua-analysis` / `storm-lua-build` / `storm-lua-minify`）の内部データ構造・探索キャッシュ・パス実行を全面最適化。公開 API、生成 Lua、AST ノード構造、候補順序、`PassRecord`、診断、Source Map（`v3` + `x_storm.schemaVersion:2`）の外部契約は `v0.6.0` とバイト単位で完全一致を維持。
+  - **字句・構文・印刷・サイズ計測（`storm-lua-syntax`）**: `FxHash` 導入による識別子・テーブル検索高速化、AST 走査・子ノード展開のゼロアロケーション化、`print.rs` / `size.rs` / `numeric.rs` のホットパス最適化。
+  - **解析・リント（`storm-lua-analysis`）**: 名前解決（`resolver.rs`）・副作用解析（`effects.rs`）・環境／`require`／Stormworks 制約検査（`environment_checks.rs` / `require_scan.rs` / `sw_restrict.rs`）のテーブル走査とハッシュ探索を高速化。
+  - **ビルド・Source Map（`storm-lua-build`）**: `canonical_map.rs` / `optimized_source_map.rs` / `source_map.rs` / `link.rs` のマッピング生成・座標変換・VLQ エンコードの割り当て削減。
+  - **最適化・ミニファイア（`storm-lua-minify`）**: 共有解析キャッシュ（`analysis_cache.rs`）、未変更 AST での最終レイアウト解析（`Resolution` / `closed_key_space`）共有、`temporary_globals.rs` のインクリメンタル DSATUR 彩色、`scope_rename.rs` / `api_aliases.rs` の試行コスト計算高速化、および各最適化パスの早期リターン・不要クローン削減。
+- 実コーパス 4,469 件 × 6 モード（8 スレッド、`--release`）で総実行時間を **666.47s → 275.07s（2.42× 高速化、-58.7%）** に短縮（`smallest-nomap` 2.67× / `smallest-map` 2.21× / `target8192-nomap` 2.67× / `target8192-map` 2.28× / `analyze` 1.45× / `build` 1.62×、全 26,814 検証行のハッシュ完全一致を確認）。
+
 ## 0.6.0 — 2026-12-18
 
 ### 非互換・厳格化を伴う変更
 
-- コンパイラ／解析器の環境カタログを実ゲームバイナリ検証結果に合わせ、`GAME_UNAVAILABLE` へ `utf8` / `_VERSION` / `setfenv` / `getfenv` / `bit32` を追加し、Vehicle / Addon / Component 間のクロス環境利用不可グローバル（例: Vehicle での `server` / `matrix` / `g_savedata` / `parser` / `component` 等）を検出対象とした（`packages/lua-engine/src/environment-catalog.ts`・`fixtures/environment-catalog.json` 同期済み）。
+- コンパイラ／解析器の環境カタログを実ゲームの挙動確認結果に合わせ、`GAME_UNAVAILABLE` へ `utf8` / `_VERSION` / `setfenv` / `getfenv` / `bit32` を追加し、Vehicle / Addon / Component 間のクロス環境利用不可グローバル（例: Vehicle での `server` / `matrix` / `g_savedata` / `parser` / `component` 等）を検出対象とした（`packages/lua-engine/src/environment-catalog.ts`・`fixtures/environment-catalog.json` 同期済み）。
 - 単一ファイル `compile()`（`EnvironmentProfile::Game`）および複数モジュール `compile_project()` / `compile_lifeboat()` で、`output.*` / `screen.*` / `input.*` のフェーズ違反（エイリアス・返却テーブル・フィールド代入・エスケープクロージャ経由を含む）を厳格にエラー化するよう統一した。従来暗黙に通過していたフェーズ違反コードは `Game` プロファイルでエラーとなる（検証用途では `EnvironmentProfile::Extended` を使用）。
 - `ApiCompileOptions` の `search_beam_width`（非有限値：`NaN`・`±Infinity`、有限な範囲外値は従来どおり `1..=16` へ丸め）および `numeric_tolerance`（負値・非有限値）の不正値を検証時に診断コード `invalid-options` のエラーとして拒否するよう変更した。
 - WASM ABI の Addon `MenuProperty::Slider` ワイヤ表現を拡張し、`minBits` / `maxBits` / `incrementBits` / `defaultBits`（16桁 IEEE 754 hex bits）を追加して `NaN` / `±Infinity` / `-0.0` を欠損なく往復できるよう改善した。有限値に限り ABI v1 後方互換の数値フィールド `min` / `max` / `increment` / `default` も併記し、非有限値では省略する（TS アダプタは旧来の有限値フィールドへのフォールバックを維持、`docs/specs/wasm-abi.md` 更新済み）。

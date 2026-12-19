@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::{mutated_builtin_roots, EffectAnalyzer};
 use storm_lua_analysis::resolver::{resolve, BindingId, BindingKind, Resolution};
@@ -80,24 +81,17 @@ fn remove_definition(ast: &mut Ast, declaration: NodeId) {
         .retain_block_statements(|id| id != declaration, "color-unpack-declaration-removal");
 }
 
-pub fn specialize_color_unpack_helpers(ast: &mut Ast, root: NodeId) -> PassResult {
-    let original_size = measure_size(ast, root);
-    let source = clone_ast(ast);
-    let res = resolve(&source, root);
-    let mutated = mutated_builtin_roots(&source, &res, root);
-    if mutated.contains("screen") || mutated.contains("table") {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
-    }
-    let analyzer = EffectAnalyzer::new(&source, &res, root, true);
-    let infos = functions(&source, &res);
+fn specialize_color_unpack_with_analysis(
+    source: &Ast,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
+) -> CachedPassOutcome {
+    let infos = functions(source, res);
 
     let mut table_bindings = HashMap::<BindingId, NodeId>::new();
     let mut nodes = Vec::new();
-    storm_lua_analysis::effects::walk(&source, root, &mut nodes);
+    storm_lua_analysis::effects::walk(source, root, &mut nodes);
     for node in &nodes {
         if let Node::Local(names, expressions) = source.node(*node) {
             if names.len() != expressions.len() {
@@ -115,7 +109,7 @@ pub fn specialize_color_unpack_helpers(ast: &mut Ast, root: NodeId) -> PassResul
                 let Node::Table(fields) = source.node(expression) else {
                     continue;
                 };
-                if valid_color_array_fields(&source, fields) {
+                if valid_color_array_fields(source, fields) {
                     table_bindings.insert(bid, expression);
                 }
             }
@@ -189,7 +183,7 @@ pub fn specialize_color_unpack_helpers(ast: &mut Ast, root: NodeId) -> PassResul
             Node::Call(function, arguments, None) => {
                 if arguments.len() == 1 && matches!(source.node(arguments[0]), Node::Name(_)) {
                     let is_helper = matches!(source.node(*function), Node::Name(_))
-                        && bid_of(&res, *function).is_some_and(|bid| helpers.contains_key(&bid));
+                        && bid_of(res, *function).is_some_and(|bid| helpers.contains_key(&bid));
                     if is_helper {
                         safe_name_nodes.insert(arguments[0]);
                     }
@@ -221,7 +215,7 @@ pub fn specialize_color_unpack_helpers(ast: &mut Ast, root: NodeId) -> PassResul
         if !matches!(source.node(*node), Node::Name(_)) {
             continue;
         }
-        let Some(bid) = bid_of(&res, *node) else {
+        let Some(bid) = bid_of(res, *node) else {
             continue;
         };
         if !table_bindings.contains_key(&bid) {
@@ -235,11 +229,7 @@ pub fn specialize_color_unpack_helpers(ast: &mut Ast, root: NodeId) -> PassResul
     }
     table_bindings.retain(|bid, _| !mutable_tables.contains(bid));
     if helpers.is_empty() {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
+        return CachedPassOutcome::unchanged();
     }
 
     let mut calls = HashMap::<BindingId, usize>::new();
@@ -280,9 +270,12 @@ pub fn specialize_color_unpack_helpers(ast: &mut Ast, root: NodeId) -> PassResul
         }
     }
 
+    if helpers.is_empty() {
+        return CachedPassOutcome::unchanged();
+    }
     // Probe which call sites resolve a synthesized `screen` identifier to the
     // unmutated global `screen` binding (rejecting sites shadowed by `local screen`).
-    let mut probe = clone_ast(&source);
+    let mut probe = clone_ast(source);
     let probe_screen_sym = probe.strings.intern("screen");
     let mut site_probes = Vec::<(NodeId, NodeId)>::new();
     for node in &nodes {
@@ -327,7 +320,7 @@ pub fn specialize_color_unpack_helpers(ast: &mut Ast, root: NodeId) -> PassResul
             .collect()
     };
 
-    let mut candidate = clone_ast(&source);
+    let mut candidate = clone_ast(source);
     let mut replaced = HashMap::<BindingId, usize>::new();
     for node in &nodes {
         if !unshadowed_sites.contains(node) {
@@ -350,7 +343,7 @@ pub fn specialize_color_unpack_helpers(ast: &mut Ast, root: NodeId) -> PassResul
         }
         let argument = arguments[0];
         let table = match source.node(argument) {
-            Node::Table(fields) if valid_color_array_fields(&source, fields) => Some(argument),
+            Node::Table(fields) if valid_color_array_fields(source, fields) => Some(argument),
             Node::Name(_) => res
                 .node_bid
                 .get(argument as usize)
@@ -441,23 +434,61 @@ pub fn specialize_color_unpack_helpers(ast: &mut Ast, root: NodeId) -> PassResul
         }
     }
     super::locals::eliminate_dead_locals(&mut candidate, root);
+
+    let original_size = measure_size(source, root);
     let new_size = measure_size(&candidate, root);
     if new_size < original_size {
-        *ast = candidate;
-        PassResult {
-            root,
-            saved: Some((original_size - new_size) as u64),
-            details: None,
+        CachedPassOutcome::Replaced {
+            ast: candidate,
+            result: PassResult {
+                root,
+                saved: Some((original_size - new_size) as u64),
+                details: None,
+            },
         }
     } else {
-        PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        }
+        CachedPassOutcome::unchanged()
     }
 }
 
+pub(crate) fn specialize_color_unpack_helpers_cached(
+    cache: &AnalysisCache<'_>,
+) -> CachedPassOutcome {
+    let mutated = cache.mutated_builtin_roots();
+    if mutated.contains("screen") || mutated.contains("table") {
+        return CachedPassOutcome::unchanged();
+    }
+    specialize_color_unpack_with_analysis(
+        cache.ast(),
+        cache.resolution(),
+        cache.effects(),
+        cache.root(),
+    )
+}
+
+pub fn specialize_color_unpack_helpers(ast: &mut Ast, root: NodeId) -> PassResult {
+    let res = resolve(ast, root);
+    let mutated = mutated_builtin_roots(ast, &res, root);
+    if mutated.contains("screen") || mutated.contains("table") {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    }
+    let analyzer = EffectAnalyzer::new(ast, &res, root, true);
+    match specialize_color_unpack_with_analysis(ast, &res, &analyzer, root) {
+        CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
+        }
+        CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
+        },
+    }
+}
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

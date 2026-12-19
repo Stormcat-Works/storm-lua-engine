@@ -1,5 +1,7 @@
 //! Local binding cleanup passes (`passes/locals.ts`).
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::{count_binding_uses, EffectAnalyzer};
 use storm_lua_analysis::resolver::{resolve, Resolution};
@@ -128,6 +130,120 @@ fn rewrite_dead_block(
     block
 }
 
+fn has_any_dead_local(
+    source: &Ast,
+    res: &Resolution,
+    effects: &EffectAnalyzer<'_>,
+    reads: &std::collections::HashMap<u32, u32>,
+    writes: &std::collections::HashMap<u32, u32>,
+    root: NodeId,
+) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(source, root, &mut |id| {
+        if found {
+            return;
+        }
+        let Node::Local(names, expressions) = source.node(id) else {
+            return;
+        };
+        let bids = res
+            .node_bids
+            .get(id as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if names.len() != expressions.len() || bids.len() != names.len() {
+            return;
+        }
+        if names.is_empty() {
+            found = true;
+            return;
+        }
+        for (index, bid) in bids.iter().enumerate() {
+            if reads.get(bid).copied().unwrap_or(0) == 0
+                && writes.get(bid).copied().unwrap_or(0) == 0
+                && effects.is_droppable(expressions[index])
+            {
+                found = true;
+                return;
+            }
+        }
+    });
+    found
+}
+
+pub(crate) fn eliminate_dead_locals_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    let res = cache.resolution();
+    let effects = cache.effects();
+    let (reads, writes) = count_binding_uses(source, res, root);
+    if !has_any_dead_local(source, res, effects, &reads, &writes, root) {
+        return CachedPassOutcome::unchanged();
+    }
+    let mut target = storm_lua_syntax::ast_utils::inherit_ast(source);
+    target.nodes = source.nodes.clone();
+    let mut changed = false;
+    rewrite_dead_block(
+        &mut target,
+        source,
+        res,
+        effects,
+        &reads,
+        &writes,
+        root,
+        &mut changed,
+    );
+    if !changed
+        && target.nodes.len() == source.nodes.len()
+        && target.nodes.generation() == source.nodes.generation()
+    {
+        return CachedPassOutcome::unchanged();
+    }
+    if !changed {
+        let original = measure_size(source, root);
+        let after = measure_size(&target, root);
+        return CachedPassOutcome::Replaced {
+            ast: target,
+            result: PassResult {
+                root,
+                saved: Some(original.saturating_sub(after) as u64),
+                details: None,
+            },
+        };
+    }
+    let original = measure_size(source, root);
+    for _ in 1..20 {
+        let mut round_source = storm_lua_syntax::ast_utils::inherit_ast(&target);
+        round_source.nodes = target.nodes.clone();
+        let res = resolve(&round_source, root);
+        let effects = EffectAnalyzer::new(&round_source, &res, root, true);
+        let (reads, writes) = count_binding_uses(&round_source, &res, root);
+        let mut round_changed = false;
+        rewrite_dead_block(
+            &mut target,
+            &round_source,
+            &res,
+            &effects,
+            &reads,
+            &writes,
+            root,
+            &mut round_changed,
+        );
+        if !round_changed {
+            break;
+        }
+    }
+    let after = measure_size(&target, root);
+    CachedPassOutcome::Replaced {
+        ast: target,
+        result: PassResult {
+            root,
+            saved: Some(original.saturating_sub(after) as u64),
+            details: None,
+        },
+    }
+}
+
 pub fn eliminate_dead_locals(ast: &mut Ast, root: NodeId) -> PassResult {
     let original = measure_size(ast, root);
     for _ in 0..20 {
@@ -240,7 +356,48 @@ fn flatten_block(target: &mut Ast, source: &Ast, block: NodeId) -> NodeId {
     block
 }
 
+fn has_any_do_block(ast: &Ast, root: NodeId) -> bool {
+    let mut found = false;
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |id| {
+        if matches!(ast.node(id), Node::Do(_)) {
+            found = true;
+        }
+    });
+    found
+}
+
+pub(crate) fn flatten_terminal_do_blocks_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !has_any_do_block(source, root) {
+        return CachedPassOutcome::unchanged();
+    }
+    let mut target = storm_lua_syntax::ast_utils::inherit_ast(source);
+    target.nodes = source.nodes.clone();
+    let out = flatten_block(&mut target, source, root);
+    if !source.nodes.tracks_origins() && out == root && target == *source {
+        return CachedPassOutcome::unchanged();
+    }
+    let original = measure_size(source, root);
+    let after = measure_size(&target, out);
+    CachedPassOutcome::Replaced {
+        ast: target,
+        result: PassResult {
+            root: out,
+            saved: Some(original.saturating_sub(after) as u64),
+            details: None,
+        },
+    }
+}
+
 pub fn flatten_terminal_do_blocks(ast: &mut Ast, root: NodeId) -> PassResult {
+    if !has_any_do_block(ast, root) {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    }
     let original = measure_size(ast, root);
     let mut source = storm_lua_syntax::ast_utils::inherit_ast(ast);
     source.nodes = ast.nodes.clone();
@@ -376,11 +533,6 @@ fn clone_ast(source: &Ast) -> Ast {
     ast
 }
 
-fn remove_statement_from_blocks(ast: &mut Ast, statement: NodeId) {
-    ast.nodes
-        .retain_block_statements(|id| id != statement, "unused-local-declaration-removal");
-}
-
 fn remove_statement_from_blocks_with_code(
     ast: &mut Ast,
     statement: NodeId,
@@ -390,53 +542,6 @@ fn remove_statement_from_blocks_with_code(
         .retain_block_statements_with_code(|id| id != statement, code);
 }
 
-fn remove_local_binding(ast: &mut Ast, source: &Ast, res: &Resolution, bid: u32) -> bool {
-    let Some(statement) = res.binding(bid).decl_node else {
-        return false;
-    };
-    let bids = res
-        .node_bids
-        .get(statement as usize)
-        .cloned()
-        .unwrap_or_default();
-    let Some(index) = bids.iter().position(|candidate| *candidate == bid) else {
-        return false;
-    };
-    let Node::Local(names, expressions) = ast.node(statement).clone() else {
-        return false;
-    };
-    let mut names = names;
-    let mut expressions = expressions;
-    names.remove(index);
-    if index < expressions.len() {
-        expressions.remove(index);
-    }
-    if names.is_empty() {
-        remove_statement_from_blocks(ast, statement);
-    } else {
-        ast.nodes.rewrite(
-            statement,
-            Node::Local(names, expressions),
-            "tiny-literal-binding-removal",
-        );
-        for new_index in 0..bids.len() - 1 {
-            let old_index = if new_index < index {
-                new_index
-            } else {
-                new_index + 1
-            };
-            ast.nodes.copy_name_from(
-                statement,
-                storm_lua_syntax::NameSite::Binding(new_index as u32),
-                &source.nodes,
-                statement,
-                storm_lua_syntax::NameSite::Binding(old_index as u32),
-            );
-        }
-    }
-    true
-}
-
 /// Node ids of `self` occurrences inside a method body. At run
 /// time they denote the method's implicit receiver parameter, not
 /// the enclosing `self` binding the resolver attached them to (the
@@ -444,13 +549,11 @@ fn remove_local_binding(ast: &mut Ast, source: &Ast, res: &Resolution, bid: u32)
 /// must never rewrite them (candidate S1, sibling of the phantom
 /// implicit-self binding fixed for scalarization / flattening /
 /// renaming in R277).
-fn phantom_self_nodes(ast: &Ast, root: NodeId) -> std::collections::HashSet<NodeId> {
-    fn collect(
-        ast: &Ast,
-        node: NodeId,
-        method_depth: usize,
-        out: &mut std::collections::HashSet<NodeId>,
-    ) {
+fn phantom_self_nodes(ast: &Ast, root: NodeId) -> FxHashSet<NodeId> {
+    if !ast.strings.contains("self") {
+        return FxHashSet::default();
+    }
+    fn collect(ast: &Ast, node: NodeId, method_depth: usize, out: &mut FxHashSet<NodeId>) {
         if method_depth > 0 {
             if let Node::Name(symbol) = ast.node(node) {
                 if ast.strings.get(*symbol) == "self" {
@@ -472,38 +575,9 @@ fn phantom_self_nodes(ast: &Ast, root: NodeId) -> std::collections::HashSet<Node
             collect(ast, child, method_depth, out);
         });
     }
-    let mut out = std::collections::HashSet::new();
+    let mut out = FxHashSet::default();
     collect(ast, root, 0, &mut out);
     out
-}
-
-fn replace_binding_with_literal(
-    ast: &mut Ast,
-    source: &Ast,
-    res: &Resolution,
-    bid: u32,
-    literal: NodeId,
-    phantom_self: &std::collections::HashSet<NodeId>,
-) {
-    let replacement = ast.node(literal).clone();
-    let ids = (0..ast.nodes.len() as NodeId).collect::<Vec<_>>();
-    for id in ids {
-        if matches!(ast.node(id), Node::Name(_))
-            && !phantom_self.contains(&id)
-            && res.node_bid.get(id as usize).copied().flatten() == Some(bid)
-        {
-            ast.nodes[id as usize] = replacement.clone();
-            ast.nodes
-                .derive_from(id, &source.nodes, literal, "tiny-literal-copy");
-            ast.nodes.relate_from_role(
-                id,
-                &source.nodes,
-                id,
-                "tiny-literal-use",
-                storm_lua_syntax::explanation::RelationRole::UseSite,
-            );
-        }
-    }
 }
 
 /// Binding ids that appear as the root name of a `function a.b()` /
@@ -513,17 +587,11 @@ fn replace_binding_with_literal(
 /// for its root name produces a target the printer renders unparenthesized
 /// (`function 0.run()`), which no longer parses. Value-substitution passes
 /// must therefore never replace these bindings' names (candidate K).
-fn funcstat_target_root_bids(
-    ast: &Ast,
-    res: &Resolution,
-    root: NodeId,
-) -> std::collections::HashSet<u32> {
-    let mut out = std::collections::HashSet::new();
-    let mut nodes = Vec::new();
-    storm_lua_syntax::ast_utils::walk(ast, root, &mut |id| nodes.push(id));
-    for id in nodes {
+fn funcstat_target_root_bids(ast: &Ast, res: &Resolution, root: NodeId) -> FxHashSet<u32> {
+    let mut out = FxHashSet::default();
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |id| {
         let Node::Funcstat(target, _) = ast.node(id) else {
-            continue;
+            return;
         };
         let mut node = *target;
         loop {
@@ -538,137 +606,356 @@ fn funcstat_target_root_bids(
                 out.insert(bid);
             }
         }
-    }
+    });
     out
 }
 
-pub fn inline_tiny_literal_bindings(ast: &mut Ast, root: NodeId) -> PassResult {
-    let original = measure_size(ast, root);
-    for _ in 0..64 {
-        let source = clone_ast(ast);
-        let res = resolve(&source, root);
-        let (reads, writes) = count_binding_uses(&source, &res, root);
-        let funcstat_roots = funcstat_target_root_bids(&source, &res, root);
-        let phantom_self = phantom_self_nodes(&source, root);
-        let before = measure_size(&source, root);
-        // Candidate enumeration is unchanged (same walk,
-        // same order, same filters); only trial evaluation changes.
-        let mut candidates: Vec<(u32, NodeId)> = Vec::new();
-        let mut nodes = Vec::new();
-        storm_lua_syntax::ast_utils::walk(&source, root, &mut |id| nodes.push(id));
-        for statement in nodes {
-            let Node::Local(names, expressions) = source.node(statement) else {
-                continue;
-            };
-            let bids = res
-                .node_bids
-                .get(statement as usize)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            if names.len() != expressions.len() || bids.len() != names.len() {
-                continue;
-            }
-            for (index, bid) in bids.iter().enumerate() {
-                let literal = expressions[index];
-                if funcstat_roots.contains(bid)
-                    || writes.get(bid).copied().unwrap_or(0) != 0
-                    || !matches!(
-                        source.node(literal),
-                        Node::Num(_) | Node::Bool(_) | Node::Nil | Node::Str(_)
-                    )
-                    || storm_lua_syntax::size::measure_expr(&source, literal) > 2
-                    || reads.get(bid).copied().unwrap_or(0) == 0
-                {
-                    continue;
+struct TinyLiteralWin {
+    ast: Ast,
+    before: usize,
+    after: usize,
+    bid: u32,
+    decl_statement: NodeId,
+    decl_index: usize,
+    replaced_nodes: Vec<NodeId>,
+    needs_re_resolve: bool,
+}
+
+fn replace_sites_with_literal(
+    ast: &mut Ast,
+    source: &Ast,
+    sites: &[NodeId],
+    literal: NodeId,
+    track_origins: bool,
+) {
+    let replacement = source.node(literal).clone();
+    for &id in sites {
+        ast.nodes[id as usize] = replacement.clone();
+        if track_origins {
+            ast.nodes
+                .derive_from(id, &source.nodes, literal, "tiny-literal-copy");
+            ast.nodes.relate_from_role(
+                id,
+                &source.nodes,
+                id,
+                "tiny-literal-use",
+                storm_lua_syntax::explanation::RelationRole::UseSite,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_local_binding_at_blocks(
+    ast: &mut Ast,
+    source: &Ast,
+    statement: NodeId,
+    index: usize,
+    bids_len: usize,
+    blocks: &[NodeId],
+    track_origins: bool,
+    commit_all_blocks: bool,
+) -> bool {
+    let Node::Local(names, expressions) = source.node(statement) else {
+        return false;
+    };
+    if names.len() == 1 {
+        if track_origins || commit_all_blocks {
+            ast.nodes
+                .retain_block_statements(|id| id != statement, "unused-local-declaration-removal");
+        } else {
+            for &block_id in blocks {
+                if let Node::Block(stmts) = source.node(block_id) {
+                    let filtered: Vec<NodeId> = stmts
+                        .iter()
+                        .copied()
+                        .filter(|&id| id != statement)
+                        .collect();
+                    ast.nodes[block_id as usize] = Node::Block(filtered);
                 }
-                candidates.push((*bid, literal));
             }
         }
-        if candidates.is_empty() {
-            break;
+    } else {
+        let mut new_names = names.clone();
+        let mut new_expressions = expressions.clone();
+        new_names.remove(index);
+        if index < new_expressions.len() {
+            new_expressions.remove(index);
         }
-        // One recycled trial arena for the whole round. A
-        // trial is applied in place, measured, then every slot it wrote
-        // is restored from the pristine round source (node values only;
-        // the trial arena is never committed, so its provenance history
-        // is irrelevant -- the winner is replayed onto `ast` below).
-        let mut work = clone_ast(&source);
-        let mut best: Option<(usize, u32, NodeId)> = None;
-        for (bid, literal) in candidates {
-            let touched = tiny_trial_touched_slots(&source, &res, root, bid, &phantom_self);
-            replace_binding_with_literal(&mut work, &source, &res, bid, literal, &phantom_self);
-            if !remove_local_binding(&mut work, &source, &res, bid) {
-                restore_tiny_trial(&mut work, &source, &touched);
+        if track_origins {
+            ast.nodes.rewrite(
+                statement,
+                Node::Local(new_names, new_expressions),
+                "tiny-literal-binding-removal",
+            );
+            for new_index in 0..bids_len.saturating_sub(1) {
+                let old_index = if new_index < index {
+                    new_index
+                } else {
+                    new_index + 1
+                };
+                ast.nodes.copy_name_from(
+                    statement,
+                    storm_lua_syntax::NameSite::Binding(new_index as u32),
+                    &source.nodes,
+                    statement,
+                    storm_lua_syntax::NameSite::Binding(old_index as u32),
+                );
+            }
+        } else {
+            ast.nodes[statement as usize] = Node::Local(new_names, new_expressions);
+        }
+    }
+    true
+}
+
+fn inline_tiny_literal_round(
+    source: &Ast,
+    res: &Resolution,
+    root: NodeId,
+    known_before: Option<usize>,
+) -> Option<TinyLiteralWin> {
+    let (reads, writes) = count_binding_uses(source, res, root);
+    let funcstat_roots = funcstat_target_root_bids(source, res, root);
+    let mut candidates: Vec<(u32, NodeId, NodeId, usize, usize)> = Vec::new();
+    let mut candidate_bids = FxHashSet::default();
+    let mut candidate_decls = FxHashSet::default();
+    storm_lua_syntax::ast_utils::walk(source, root, &mut |statement| {
+        let Node::Local(names, expressions) = source.node(statement) else {
+            return;
+        };
+        let bids = res
+            .node_bids
+            .get(statement as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if names.len() != expressions.len() || bids.len() != names.len() {
+            return;
+        }
+        for (index, &bid) in bids.iter().enumerate() {
+            let literal = expressions[index];
+            if funcstat_roots.contains(&bid)
+                || writes.get(&bid).copied().unwrap_or(0) != 0
+                || !matches!(
+                    source.node(literal),
+                    Node::Num(_) | Node::Bool(_) | Node::Nil | Node::Str(_)
+                )
+                || storm_lua_syntax::size::measure_expr(source, literal) > 2
+                || reads.get(&bid).copied().unwrap_or(0) == 0
+            {
                 continue;
             }
-            let after = measure_size(&work, root);
-            restore_tiny_trial(&mut work, &source, &touched);
-            let gain = before.saturating_sub(after);
-            if gain > 0 && best.as_ref().is_none_or(|(current, _, _)| gain > *current) {
-                best = Some((gain, bid, literal));
+            if let Some(decl_stmt) = res.binding(bid).decl_node {
+                if let Some(decl_bids) = res.node_bids.get(decl_stmt as usize) {
+                    if let Some(decl_index) = decl_bids.iter().position(|&c| c == bid) {
+                        candidates.push((bid, literal, decl_stmt, decl_index, decl_bids.len()));
+                        candidate_bids.insert(bid);
+                        candidate_decls.insert(decl_stmt);
+                    }
+                }
             }
         }
-        let Some((_, bid, literal)) = best else {
+    });
+    if candidates.is_empty() {
+        return None;
+    }
+    let phantom_self = phantom_self_nodes(source, root);
+    // Precompute read sites and enclosing blocks for all candidates in one pass.
+    let mut read_sites: FxHashMap<u32, Vec<NodeId>> = FxHashMap::default();
+    for id in 0..source.nodes.len() as NodeId {
+        if matches!(source.node(id), Node::Name(_)) && !phantom_self.contains(&id) {
+            if let Some(bid) = res.node_bid.get(id as usize).copied().flatten() {
+                if candidate_bids.contains(&bid) {
+                    read_sites.entry(bid).or_default().push(id);
+                }
+            }
+        }
+    }
+    let mut stmt_blocks: FxHashMap<NodeId, Vec<NodeId>> = FxHashMap::default();
+    storm_lua_syntax::ast_utils::walk(source, root, &mut |id| {
+        if let Node::Block(statements) = source.node(id) {
+            for &stmt in statements {
+                if candidate_decls.contains(&stmt) {
+                    stmt_blocks.entry(stmt).or_default().push(id);
+                }
+            }
+        }
+    });
+
+    let before = known_before.unwrap_or_else(|| measure_size(source, root));
+    // Trial arena is discarded after measurement, so skip origin tracking overhead.
+    let mut work = storm_lua_syntax::ast_utils::clone_without_origins(source);
+    let mut best: Option<(usize, usize, u32, NodeId, NodeId, usize, usize)> = None;
+    for &(bid, literal, decl_stmt, decl_index, decl_bids_len) in &candidates {
+        let sites = read_sites.get(&bid).map(Vec::as_slice).unwrap_or(&[]);
+        let blocks = stmt_blocks
+            .get(&decl_stmt)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        replace_sites_with_literal(&mut work, source, sites, literal, false);
+        if !remove_local_binding_at_blocks(
+            &mut work,
+            source,
+            decl_stmt,
+            decl_index,
+            decl_bids_len,
+            blocks,
+            false,
+            false,
+        ) {
+            restore_tiny_trial_parts(&mut work, source, sites, decl_stmt, blocks);
+            continue;
+        }
+        let after = measure_size(&work, root);
+        restore_tiny_trial_parts(&mut work, source, sites, decl_stmt, blocks);
+        let gain = before.saturating_sub(after);
+        if gain > 0
+            && best
+                .as_ref()
+                .is_none_or(|(current, _, _, _, _, _, _)| gain > *current)
+        {
+            best = Some((
+                gain,
+                after,
+                bid,
+                literal,
+                decl_stmt,
+                decl_index,
+                decl_bids_len,
+            ));
+        }
+    }
+    let (_, after, bid, literal, decl_stmt, decl_index, decl_bids_len) = best?;
+    let sites = read_sites.remove(&bid).unwrap_or_default();
+    let blocks = stmt_blocks
+        .get(&decl_stmt)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let tracking = source.nodes.tracks_origins();
+    let mut next = clone_ast(source);
+    replace_sites_with_literal(&mut next, source, &sites, literal, tracking);
+    remove_local_binding_at_blocks(
+        &mut next,
+        source,
+        decl_stmt,
+        decl_index,
+        decl_bids_len,
+        blocks,
+        tracking,
+        true,
+    );
+    let needs_re_resolve = blocks.len() != 1
+        || (!phantom_self.is_empty() && source.strings.get(res.binding(bid).name) == "self");
+    Some(TinyLiteralWin {
+        ast: next,
+        before,
+        after,
+        bid,
+        decl_statement: decl_stmt,
+        decl_index,
+        replaced_nodes: sites,
+        needs_re_resolve,
+    })
+}
+
+fn apply_tiny_win_to_resolution(res: &mut Resolution, win: &TinyLiteralWin) {
+    for &id in &win.replaced_nodes {
+        if let Some(slot) = res.node_bid.get_mut(id as usize) {
+            *slot = None;
+        }
+    }
+    if let Some(bids) = res.node_bids.get_mut(win.decl_statement as usize) {
+        if win.decl_index < bids.len() && bids[win.decl_index] == win.bid {
+            bids.remove(win.decl_index);
+        }
+    }
+}
+
+pub(crate) fn inline_tiny_literal_bindings_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+) -> crate::analysis_cache::CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    let Some(first_win) = inline_tiny_literal_round(source, cache.resolution(), root, None) else {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    };
+    let original = first_win.before;
+    let mut current_size = first_win.after;
+    let mut res = resolve(&first_win.ast, root);
+    let mut current = first_win.ast;
+    for _ in 1..64 {
+        let Some(win) = inline_tiny_literal_round(&current, &res, root, Some(current_size)) else {
             break;
         };
-        // Replay the winning trial onto the live arena.
-        // The edit functions are deterministic in (arena values, source,
-        // res), and `ast` holds exactly the round source values, so the
-        // committed arena -- nodes and provenance alike -- equals the
-        // fresh-clone trial the unmodified pass would have committed.
-        replace_binding_with_literal(ast, &source, &res, bid, literal, &phantom_self);
-        remove_local_binding(ast, &source, &res, bid);
+        current_size = win.after;
+        if win.needs_re_resolve {
+            res = resolve(&win.ast, root);
+        } else {
+            apply_tiny_win_to_resolution(&mut res, &win);
+        }
+        current = win.ast;
     }
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: current,
+        result: PassResult {
+            root,
+            saved: Some(original.saturating_sub(current_size) as u64),
+            details: None,
+        },
+    }
+}
+
+pub fn inline_tiny_literal_bindings(ast: &mut Ast, root: NodeId) -> PassResult {
+    let mut res = resolve(ast, root);
+    let Some(first_win) = inline_tiny_literal_round(ast, &res, root, None) else {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    };
+    let original = first_win.before;
+    let mut current_size = first_win.after;
+    if first_win.needs_re_resolve {
+        res = resolve(&first_win.ast, root);
+    } else {
+        apply_tiny_win_to_resolution(&mut res, &first_win);
+    }
+    let mut current = first_win.ast;
+    for _ in 1..64 {
+        let Some(win) = inline_tiny_literal_round(&current, &res, root, Some(current_size)) else {
+            break;
+        };
+        current_size = win.after;
+        if win.needs_re_resolve {
+            res = resolve(&win.ast, root);
+        } else {
+            apply_tiny_win_to_resolution(&mut res, &win);
+        }
+        current = win.ast;
+    }
+    *ast = current;
     PassResult {
         root,
-        saved: Some(original.saturating_sub(measure_size(ast, root)) as u64),
+        saved: Some(original.saturating_sub(current_size) as u64),
         details: None,
     }
 }
 
-/// Every arena slot a tiny-literal trial for `bid` can
-/// write, computed on the pristine round source: the read sites
-/// `replace_binding_with_literal` rewrites (same predicate it uses),
-/// the declaration statement `remove_local_binding` rewrites, and the
-/// block(s) whose statement list contains the declaration (rewritten
-/// by `retain_block_statements` when the declaration is removed
-/// outright). Provenance-only writes (derive / relate / copy_name)
-/// need no entry: the trial arena is discarded.
-fn tiny_trial_touched_slots(
-    source: &Ast,
-    res: &Resolution,
-    root: NodeId,
-    bid: u32,
-    phantom_self: &std::collections::HashSet<NodeId>,
-) -> Vec<NodeId> {
-    let mut touched: Vec<NodeId> = Vec::new();
-    for id in 0..source.nodes.len() as NodeId {
-        if matches!(source.node(id), Node::Name(_))
-            && !phantom_self.contains(&id)
-            && res.node_bid.get(id as usize).copied().flatten() == Some(bid)
-        {
-            touched.push(id);
-        }
-    }
-    if let Some(statement) = res.binding(bid).decl_node {
-        touched.push(statement);
-        let mut all = Vec::new();
-        storm_lua_syntax::ast_utils::walk(source, root, &mut |id| all.push(id));
-        for id in all {
-            if let Node::Block(statements) = source.node(id) {
-                if statements.contains(&statement) {
-                    touched.push(id);
-                }
-            }
-        }
-    }
-    touched
-}
-
 /// Restore trial-written slots from the pristine source.
-fn restore_tiny_trial(work: &mut Ast, source: &Ast, touched: &[NodeId]) {
-    for id in touched {
-        work.nodes[*id as usize] = source.node(*id).clone();
+fn restore_tiny_trial_parts(
+    work: &mut Ast,
+    source: &Ast,
+    sites: &[NodeId],
+    decl_stmt: NodeId,
+    blocks: &[NodeId],
+) {
+    for &id in sites {
+        work.nodes[id as usize] = source.node(id).clone();
+    }
+    work.nodes[decl_stmt as usize] = source.node(decl_stmt).clone();
+    for &block_id in blocks {
+        work.nodes[block_id as usize] = source.node(block_id).clone();
     }
 }
 
@@ -831,8 +1118,8 @@ fn collect_single_use_replacements(
     writes: &std::collections::HashMap<u32, u32>,
     block: NodeId,
     aggressive: bool,
-    replacements: &mut std::collections::HashMap<u32, NodeId>,
-    remove: &mut std::collections::HashSet<u32>,
+    replacements: &mut FxHashMap<u32, NodeId>,
+    remove: &mut FxHashSet<u32>,
 ) {
     let Node::Block(statements) = ast.node(block) else {
         return;
@@ -1111,9 +1398,9 @@ fn clone_expanded(
     target: &mut Ast,
     source: &Ast,
     res: &Resolution,
-    replacements: &std::collections::HashMap<u32, NodeId>,
+    replacements: &FxHashMap<u32, NodeId>,
     id: NodeId,
-    seen: &std::collections::HashSet<u32>,
+    seen: &FxHashSet<u32>,
     expanding: bool,
     read_code: &std::sync::Arc<str>,
 ) -> NodeId {
@@ -1178,7 +1465,7 @@ fn expand_tree(
     target: &mut Ast,
     source: &Ast,
     res: &Resolution,
-    replacements: &std::collections::HashMap<u32, NodeId>,
+    replacements: &FxHashMap<u32, NodeId>,
     id: NodeId,
     expanding: bool,
     substitution_code: &std::sync::Arc<str>,
@@ -1193,7 +1480,7 @@ fn expand_tree(
                     res,
                     replacements,
                     *replacement,
-                    &std::collections::HashSet::from([bid]),
+                    &FxHashSet::from_iter([bid]),
                     expanding,
                     read_code,
                 );
@@ -1232,7 +1519,7 @@ fn strip_removed_locals(
     ast: &mut Ast,
     source: &Ast,
     res: &Resolution,
-    remove: &std::collections::HashSet<u32>,
+    remove: &FxHashSet<u32>,
     removal_code: &std::sync::Arc<str>,
 ) {
     let ids = (0..source.nodes.len() as NodeId).collect::<Vec<_>>();
@@ -1282,67 +1569,156 @@ fn strip_removed_locals(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn single_use_round(
+    source: &Ast,
+    res: &Resolution,
+    effects: &EffectAnalyzer<'_>,
+    root: NodeId,
+    aggressive: bool,
+    substitution_code: &std::sync::Arc<str>,
+    read_code: &std::sync::Arc<str>,
+    removal_code: &std::sync::Arc<str>,
+) -> Option<(Ast, usize, usize)> {
+    let (reads, writes) = count_binding_uses(source, res, root);
+    let mut replacements = FxHashMap::default();
+    let mut remove = FxHashSet::default();
+    collect_single_use_replacements(
+        source,
+        res,
+        effects,
+        &reads,
+        &writes,
+        root,
+        aggressive,
+        &mut replacements,
+        &mut remove,
+    );
+    if replacements.is_empty() {
+        return None;
+    }
+    let before = measure_size(source, root);
+    let mut trial = clone_ast(source);
+    expand_tree(
+        &mut trial,
+        source,
+        res,
+        &replacements,
+        root,
+        false,
+        substitution_code,
+        read_code,
+    );
+    strip_removed_locals(&mut trial, source, res, &remove, removal_code);
+    let after = measure_size(&trial, root);
+    if after >= before {
+        return None;
+    }
+    Some((trial, before, after))
+}
+
+pub(crate) fn inline_single_use_locals_with_options_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+    max_rounds: usize,
+) -> CachedPassOutcome {
+    if max_rounds == 0 {
+        return CachedPassOutcome::unchanged();
+    }
+    let substitution_code: std::sync::Arc<str> =
+        std::sync::Arc::from("single-use-local-substitution");
+    let read_code: std::sync::Arc<str> = std::sync::Arc::from("single-use-local-read");
+    let removal_code: std::sync::Arc<str> =
+        std::sync::Arc::from("unused-local-declaration-removal");
+    let root = cache.root();
+    let Some((mut current, original, mut last_after)) = single_use_round(
+        cache.ast(),
+        cache.resolution(),
+        cache.effects(),
+        root,
+        aggressive,
+        &substitution_code,
+        &read_code,
+        &removal_code,
+    ) else {
+        return CachedPassOutcome::unchanged();
+    };
+    for _ in 1..max_rounds {
+        let res = resolve(&current, root);
+        let effects = EffectAnalyzer::new(&current, &res, root, true);
+        let Some((trial, _, after)) = single_use_round(
+            &current,
+            &res,
+            &effects,
+            root,
+            aggressive,
+            &substitution_code,
+            &read_code,
+            &removal_code,
+        ) else {
+            break;
+        };
+        current = trial;
+        last_after = after;
+    }
+    CachedPassOutcome::Replaced {
+        ast: current,
+        result: PassResult {
+            root,
+            saved: Some(original.saturating_sub(last_after) as u64),
+            details: None,
+        },
+    }
+}
+
 pub fn inline_single_use_locals_with_options(
     ast: &mut Ast,
     root: NodeId,
     aggressive: bool,
     max_rounds: usize,
 ) -> PassResult {
-    let original = measure_size(ast, root);
-    // One shared code string per rule for the whole pass: the recorded
-    // origins are identical by string content; only the per-node fresh
-    // `Arc<str>` allocations are removed (same pattern as the
-    // root-local-globalization reason sharing).
+    if max_rounds == 0 {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        };
+    }
     let substitution_code: std::sync::Arc<str> =
         std::sync::Arc::from("single-use-local-substitution");
     let read_code: std::sync::Arc<str> = std::sync::Arc::from("single-use-local-read");
-    // Shared with every strip call in this pass (same pattern as the two
-    // codes above): the removal reason string is identical by content.
     let removal_code: std::sync::Arc<str> =
         std::sync::Arc::from("unused-local-declaration-removal");
+    let mut original: Option<usize> = None;
+    let mut last_after: Option<usize> = None;
     for _ in 0..max_rounds {
-        let source = clone_ast(ast);
-        let res = resolve(&source, root);
-        let effects = EffectAnalyzer::new(&source, &res, root, true);
-        let (reads, writes) = count_binding_uses(&source, &res, root);
-        let mut replacements = std::collections::HashMap::new();
-        let mut remove = std::collections::HashSet::new();
-        collect_single_use_replacements(
-            &source,
+        let res = resolve(ast, root);
+        let effects = EffectAnalyzer::new(ast, &res, root, true);
+        let Some((trial, before, after)) = single_use_round(
+            ast,
             &res,
             &effects,
-            &reads,
-            &writes,
             root,
             aggressive,
-            &mut replacements,
-            &mut remove,
-        );
-        if replacements.is_empty() {
-            break;
-        }
-        let before = measure_size(&source, root);
-        let mut trial = clone_ast(&source);
-        expand_tree(
-            &mut trial,
-            &source,
-            &res,
-            &replacements,
-            root,
-            false,
             &substitution_code,
             &read_code,
-        );
-        strip_removed_locals(&mut trial, &source, &res, &remove, &removal_code);
-        let after = measure_size(&trial, root);
-        if after >= before {
+            &removal_code,
+        ) else {
             break;
+        };
+        if original.is_none() {
+            original = Some(before);
         }
         ast.nodes = trial.nodes;
+        last_after = Some(after);
     }
+    let saved = match (original, last_after) {
+        (Some(orig), Some(after)) => orig.saturating_sub(after) as u64,
+        _ => 0,
+    };
     PassResult {
         root,
-        saved: Some(original.saturating_sub(measure_size(ast, root)) as u64),
+        saved: Some(saved),
         details: None,
     }
 }
@@ -1654,5 +2030,31 @@ mod local_origin_tests {
             assert!(copies.iter().any(|o| o.primary.unwrap().start == definition
                 && o.related.iter().any(|s| &source[s.start..s.end] == "value")));
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tiny_literal_provenance_tests {
+    use super::inline_tiny_literal_bindings;
+    use storm_lua_syntax::provenance::GeneratedOrigins;
+    use storm_lua_syntax::{parse_source_with_origins, Printer};
+
+    #[test]
+    fn tiny_literal_removal_records_removal_origin() {
+        let source =
+            "local INPUT_IDX = 5\nfunction onTick()\n  output.setNumber(INPUT_IDX, 1)\nend\n";
+        let (mut ast, root) = parse_source_with_origins("tiny.lua", source).unwrap();
+        let res = inline_tiny_literal_bindings(&mut ast, root);
+        assert!(res.saved.unwrap_or(0) > 0);
+        let printed = Printer::new(&ast, false).output_with_positions(root);
+        let generated = GeneratedOrigins::from_print(&ast, &printed).unwrap();
+        assert!(
+            generated
+                .dispositions
+                .iter()
+                .any(|d| d.reason.code.as_ref() == "unused-local-declaration-removal"),
+            "inline_tiny_literal_bindings must record unused-local-declaration-removal provenance"
+        );
     }
 }

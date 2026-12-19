@@ -6,8 +6,9 @@
 //! collide. Expressions containing table or function literals are rejected
 //! because they allocate fresh references on each evaluation.
 
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::pass::PassResult;
-use crate::scope_rename::measure_renamed_size;
+use crate::scope_rename::measure_renamed_size_with_resolution;
 use storm_lua_analysis::effects::EffectAnalyzer;
 use storm_lua_analysis::resolver::{resolve, BindingId, BindingKind, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId, TableField};
@@ -16,6 +17,7 @@ use storm_lua_syntax::ast::{Ast, Node, NodeId, TableField};
 struct Carrier {
     bid: BindingId,
     key: String,
+    key_hash: u64,
     expression: NodeId,
     /// Root statement index that binds a global carrier; `None` for local
     /// carriers, whose lexical scope already keeps replacement sites from
@@ -27,10 +29,6 @@ fn clone_ast(source: &Ast) -> Ast {
     let mut ast = storm_lua_syntax::ast_utils::inherit_ast(source);
     ast.nodes = source.nodes.clone();
     ast
-}
-
-fn measured(ast: &Ast, root: NodeId) -> usize {
-    measure_renamed_size(ast, root)
 }
 
 fn is_atom(node: &Node) -> bool {
@@ -310,6 +308,7 @@ struct KeyHasher {
 impl KeyHasher {
     const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
 
+    #[inline(always)]
     fn new() -> Self {
         Self {
             state: 0,
@@ -318,10 +317,12 @@ impl KeyHasher {
         }
     }
 
+    #[inline(always)]
     fn add(&mut self, value: u64) {
         self.state = (self.state.rotate_left(5) ^ value).wrapping_mul(Self::SEED);
     }
 
+    #[inline(always)]
     fn write(&mut self, mut bytes: &[u8]) {
         if self.len > 0 {
             let take = (8 - self.len).min(bytes.len());
@@ -348,7 +349,18 @@ impl KeyHasher {
 
     /// Decimal ASCII, byte-identical to the `to_string()` the key builder
     /// appends for lengths, counts, and binding ids.
+    #[inline(always)]
     fn write_count(&mut self, value: usize) {
+        if value < 10 {
+            let b = [b'0' + value as u8];
+            self.write(&b);
+            return;
+        }
+        if value < 100 {
+            let b = [b'0' + (value / 10) as u8, b'0' + (value % 10) as u8];
+            self.write(&b);
+            return;
+        }
         let mut buf = [0u8; 20];
         let mut n = value as u64;
         let mut i = buf.len();
@@ -364,6 +376,7 @@ impl KeyHasher {
     }
 
     /// Same encoding as `push_text`: `<len>:<text>;`.
+    #[inline(always)]
     fn write_text(&mut self, text: &str) {
         self.write_count(text.len());
         self.write(b":");
@@ -371,6 +384,7 @@ impl KeyHasher {
         self.write(b";");
     }
 
+    #[inline(always)]
     fn finish(mut self) -> u64 {
         if self.len > 0 {
             let mut tail = [0u8; 8];
@@ -718,7 +732,7 @@ fn reuse_gate_possible(ast: &Ast, root: NodeId) -> bool {
     let Node::Block(statements) = ast.node(root) else {
         return false;
     };
-    let mut candidates: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut candidates: FxHashSet<String> = FxHashSet::default();
     for statement in statements {
         match ast.node(*statement) {
             Node::Local(_, expressions) => {
@@ -746,7 +760,7 @@ fn reuse_gate_possible(ast: &Ast, root: NodeId) -> bool {
         ast: &Ast,
         node: NodeId,
         in_function: bool,
-        candidates: &std::collections::HashSet<String>,
+        candidates: &FxHashSet<String>,
         hit: &mut bool,
     ) {
         if *hit {
@@ -955,6 +969,7 @@ fn collect_carriers(
                         carriers.push(Carrier {
                             bid,
                             key: expression_key(ast, resolution, expression),
+                            key_hash: expression_key_hash(ast, resolution, expression),
                             expression,
                             root_index: None,
                         });
@@ -992,6 +1007,7 @@ fn collect_carriers(
                         carriers.push(Carrier {
                             bid,
                             key: expression_key(ast, resolution, expression),
+                            key_hash: expression_key_hash(ast, resolution, expression),
                             expression,
                             root_index: Some(statement_index),
                         });
@@ -1031,7 +1047,7 @@ fn collect_carriers(
 /// function bindings, roots that do not end at a plain name) is rejected.
 struct MemberReadGuard {
     mutated_builtins: std::collections::HashSet<String>,
-    closed_tables: std::collections::HashSet<BindingId>,
+    closed_tables: FxHashSet<BindingId>,
     escaped: EscapedChains,
 }
 
@@ -1080,10 +1096,10 @@ fn chain_root_bids(ast: &Ast, resolution: &Resolution, node: NodeId, out: &mut V
 #[derive(Default)]
 struct EscapedChains {
     /// Root binding -> escaped full chains (their step lists).
-    by_root: std::collections::HashMap<BindingId, std::collections::HashSet<Vec<String>>>,
+    by_root: FxHashMap<BindingId, FxHashSet<Vec<String>>>,
     /// Roots with an escape whose chain could not be decomposed; any
     /// member read through them is unprovable.
-    whole_root: std::collections::HashSet<BindingId>,
+    whole_root: FxHashSet<BindingId>,
 }
 
 fn record_chain_escape(
@@ -1120,8 +1136,8 @@ fn scan_member_uses(
     resolution: &Resolution,
     node: NodeId,
     ctx: UseCtx,
-    write_roots: &mut std::collections::HashSet<BindingId>,
-    value_uses: &mut std::collections::HashSet<BindingId>,
+    write_roots: &mut FxHashSet<BindingId>,
+    value_uses: &mut FxHashSet<BindingId>,
     escaped: &mut EscapedChains,
 ) {
     match ast.node(node) {
@@ -1282,8 +1298,8 @@ impl MemberReadGuard {
     fn analyze(ast: &Ast, resolution: &Resolution, root: NodeId) -> Self {
         let mutated_builtins =
             storm_lua_analysis::effects::mutated_builtin_roots(ast, resolution, root);
-        let mut write_roots = std::collections::HashSet::new();
-        let mut value_uses = std::collections::HashSet::new();
+        let mut write_roots = FxHashSet::default();
+        let mut value_uses = FxHashSet::default();
         let mut escaped = EscapedChains::default();
         scan_member_uses(
             ast,
@@ -1294,7 +1310,7 @@ impl MemberReadGuard {
             &mut value_uses,
             &mut escaped,
         );
-        let mut closed_tables = std::collections::HashSet::new();
+        let mut closed_tables = FxHashSet::default();
         for (bid, binding) in resolution.bindings.iter().enumerate() {
             let bid = bid as BindingId;
             if binding.kind != BindingKind::Local
@@ -1441,7 +1457,7 @@ fn expression_contains_index(ast: &Ast, expression: NodeId) -> bool {
 /// observing set is therefore computed here by a fixpoint over the chunk's
 /// function-literal bindings.
 struct TickScopedReads {
-    observing: std::collections::HashSet<BindingId>,
+    observing: FxHashSet<BindingId>,
 }
 
 /// Whether the subtree rooted at `node` evaluates a tick-scoped host read,
@@ -1454,7 +1470,7 @@ fn subtree_observes_tick_scoped(
     resolution: &Resolution,
     analyzer: &EffectAnalyzer<'_>,
     node: NodeId,
-    observing: &std::collections::HashSet<BindingId>,
+    observing: &FxHashSet<BindingId>,
 ) -> bool {
     if matches!(ast.node(node), Node::Function(..)) {
         return false;
@@ -1560,7 +1576,7 @@ impl TickScopedReads {
                 _ => {}
             }
         }
-        let mut observing = std::collections::HashSet::new();
+        let mut observing = FxHashSet::default();
         loop {
             let mut grew = false;
             for (bid, body) in &bodies {
@@ -1605,7 +1621,7 @@ enum FnKey {
 /// call may invoke any function already bound at that point.
 #[derive(Default, Clone)]
 struct FnRefs {
-    keys: std::collections::HashSet<FnKey>,
+    keys: FxHashSet<FnKey>,
     dynamic: bool,
 }
 
@@ -1624,11 +1640,11 @@ struct FnRefs {
 struct LoadOrderGuard {
     /// Function literal node -> its site scope, for name- and field-bound
     /// functions (unrecorded literals are unnamed; see SiteScope).
-    fn_scope: std::collections::HashMap<NodeId, SiteScope>,
-    named_root: std::collections::HashMap<BindingId, usize>,
-    chain_root: std::collections::HashMap<String, usize>,
+    fn_scope: FxHashMap<NodeId, SiteScope>,
+    named_root: FxHashMap<BindingId, usize>,
+    chain_root: FxHashMap<String, usize>,
     stmt_refs: Vec<FnRefs>,
-    body_refs: std::collections::HashMap<FnKey, FnRefs>,
+    body_refs: FxHashMap<FnKey, FnRefs>,
 }
 
 /// Dotted chain key for a member target or callee (`T`, `T.m`,
@@ -1664,8 +1680,8 @@ fn classify_callee(
     ast: &Ast,
     resolution: &Resolution,
     analyzer: &EffectAnalyzer<'_>,
-    named: &std::collections::HashSet<BindingId>,
-    chains: &std::collections::HashSet<String>,
+    named: &FxHashSet<BindingId>,
+    chains: &FxHashSet<String>,
     callee: NodeId,
     refs: &mut FnRefs,
 ) {
@@ -1710,8 +1726,8 @@ fn scan_refs(
     ast: &Ast,
     resolution: &Resolution,
     analyzer: &EffectAnalyzer<'_>,
-    named: &std::collections::HashSet<BindingId>,
-    chains: &std::collections::HashSet<String>,
+    named: &FxHashSet<BindingId>,
+    chains: &FxHashSet<String>,
     node: NodeId,
     refs: &mut FnRefs,
 ) {
@@ -1779,19 +1795,16 @@ impl LoadOrderGuard {
         analyzer: &EffectAnalyzer<'_>,
         root: NodeId,
     ) -> Self {
-        let mut fn_scope: std::collections::HashMap<NodeId, SiteScope> =
-            std::collections::HashMap::new();
-        let mut named_root: std::collections::HashMap<BindingId, usize> =
-            std::collections::HashMap::new();
-        let mut chain_root: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
+        let mut fn_scope: FxHashMap<NodeId, SiteScope> = FxHashMap::default();
+        let mut named_root: FxHashMap<BindingId, usize> = FxHashMap::default();
+        let mut chain_root: FxHashMap<String, usize> = FxHashMap::default();
         let mut bodies: Vec<(FnKey, NodeId)> = Vec::new();
 
         #[allow(clippy::too_many_arguments)]
         fn record(
-            fn_scope: &mut std::collections::HashMap<NodeId, SiteScope>,
-            named_root: &mut std::collections::HashMap<BindingId, usize>,
-            chain_root: &mut std::collections::HashMap<String, usize>,
+            fn_scope: &mut FxHashMap<NodeId, SiteScope>,
+            named_root: &mut FxHashMap<BindingId, usize>,
+            chain_root: &mut FxHashMap<String, usize>,
             bodies: &mut Vec<(FnKey, NodeId)>,
             function: NodeId,
             key: FnKey,
@@ -1823,9 +1836,9 @@ impl LoadOrderGuard {
             resolution: &Resolution,
             node: NodeId,
             root_index: usize,
-            fn_scope: &mut std::collections::HashMap<NodeId, SiteScope>,
-            named_root: &mut std::collections::HashMap<BindingId, usize>,
-            chain_root: &mut std::collections::HashMap<String, usize>,
+            fn_scope: &mut FxHashMap<NodeId, SiteScope>,
+            named_root: &mut FxHashMap<BindingId, usize>,
+            chain_root: &mut FxHashMap<String, usize>,
             bodies: &mut Vec<(FnKey, NodeId)>,
         ) {
             match ast.node(node) {
@@ -1939,8 +1952,8 @@ impl LoadOrderGuard {
             );
         }
 
-        let named: std::collections::HashSet<BindingId> = named_root.keys().copied().collect();
-        let chains: std::collections::HashSet<String> = chain_root.keys().cloned().collect();
+        let named: FxHashSet<BindingId> = named_root.keys().copied().collect();
+        let chains: FxHashSet<String> = chain_root.keys().cloned().collect();
         let stmt_refs = stmt_nodes
             .iter()
             .map(|statement| {
@@ -1951,8 +1964,7 @@ impl LoadOrderGuard {
                 refs
             })
             .collect();
-        let mut body_refs: std::collections::HashMap<FnKey, FnRefs> =
-            std::collections::HashMap::new();
+        let mut body_refs: FxHashMap<FnKey, FnRefs> = FxHashMap::default();
         for (key, body) in &bodies {
             let entry = body_refs.entry(key.clone()).or_default();
             scan_refs(ast, resolution, analyzer, &named, &chains, *body, entry);
@@ -1970,7 +1982,7 @@ impl LoadOrderGuard {
     /// `carrier_index`: functions that may execute during the load
     /// prefix up to and including that statement.
     fn filter_for(&self, carrier_index: usize) -> SiteFilter<'_> {
-        let mut blocked: std::collections::HashSet<FnKey> = std::collections::HashSet::new();
+        let mut blocked: FxHashSet<FnKey> = FxHashSet::default();
         let mut queue: Vec<FnKey> = Vec::new();
         let mut dynamic = false;
         let mut expanded = false;
@@ -2036,8 +2048,8 @@ enum SiteScope {
 }
 
 struct SiteFilter<'a> {
-    fn_scope: &'a std::collections::HashMap<NodeId, SiteScope>,
-    blocked_keys: std::collections::HashSet<FnKey>,
+    fn_scope: &'a FxHashMap<NodeId, SiteScope>,
+    blocked_keys: FxHashSet<FnKey>,
     carrier_index: usize,
 }
 
@@ -2055,6 +2067,34 @@ impl SiteFilter<'_> {
     }
 }
 
+/// Precompute `expression_key_hash` once per round for expression nodes inside
+/// functions, so multi-carrier replacement scans check a single u64 instead of
+/// re-hashing or allocating `expression_key` strings for every node per carrier.
+fn precompute_function_expr_hashes(
+    ast: &Ast,
+    resolution: &Resolution,
+    root: NodeId,
+) -> Vec<Option<u64>> {
+    fn walk(
+        ast: &Ast,
+        resolution: &Resolution,
+        node: NodeId,
+        in_function: bool,
+        hashes: &mut [Option<u64>],
+    ) {
+        if in_function && is_expression_type(ast.node(node)) {
+            hashes[node as usize] = Some(expression_key_hash(ast, resolution, node));
+        }
+        let next_in_fn = in_function || matches!(ast.node(node), Node::Function(..));
+        storm_lua_analysis::resolver::for_each_child(ast, node, &mut |child| {
+            walk(ast, resolution, child, next_in_fn, hashes);
+        });
+    }
+    let mut hashes = vec![None; ast.nodes.len()];
+    walk(ast, resolution, root, false, &mut hashes);
+    hashes
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_replacements(
     ast: &Ast,
@@ -2064,8 +2104,16 @@ fn collect_replacements(
     root_stmt: usize,
     filter: Option<&SiteFilter<'_>>,
     key: &str,
+    key_hash: u64,
+    node_hashes: &[Option<u64>],
     output: &mut Vec<NodeId>,
 ) {
+    let in_function = !matches!(scope, SiteScope::Root);
+    // Once inside an outermost function, `scope` never changes for descendants.
+    // If `filter` rejects this scope, skip the entire function subtree.
+    if in_function && !filter.is_none_or(|site_filter| site_filter.allows(scope)) {
+        return;
+    }
     // An assignment or function-statement target must never itself be
     // replaced: the target node can be syntactically equal to the carrier
     // expression (a member chain such as `t.x`), and rewriting it would
@@ -2079,7 +2127,16 @@ fn collect_replacements(
             for target in targets {
                 storm_lua_analysis::resolver::for_each_child(ast, *target, &mut |child| {
                     collect_replacements(
-                        ast, resolution, child, scope, root_stmt, filter, key, output,
+                        ast,
+                        resolution,
+                        child,
+                        scope,
+                        root_stmt,
+                        filter,
+                        key,
+                        key_hash,
+                        node_hashes,
+                        output,
                     );
                 });
             }
@@ -2092,6 +2149,8 @@ fn collect_replacements(
                     root_stmt,
                     filter,
                     key,
+                    key_hash,
+                    node_hashes,
                     output,
                 );
             }
@@ -2100,21 +2159,37 @@ fn collect_replacements(
         Node::Funcstat(target, function) => {
             storm_lua_analysis::resolver::for_each_child(ast, *target, &mut |child| {
                 collect_replacements(
-                    ast, resolution, child, scope, root_stmt, filter, key, output,
+                    ast,
+                    resolution,
+                    child,
+                    scope,
+                    root_stmt,
+                    filter,
+                    key,
+                    key_hash,
+                    node_hashes,
+                    output,
                 );
             });
             collect_replacements(
-                ast, resolution, *function, scope, root_stmt, filter, key, output,
+                ast,
+                resolution,
+                *function,
+                scope,
+                root_stmt,
+                filter,
+                key,
+                key_hash,
+                node_hashes,
+                output,
             );
             return;
         }
         _ => {}
     }
-    let in_function = !matches!(scope, SiteScope::Root);
     if in_function
-        && is_expression_type(ast.node(node))
+        && node_hashes[node as usize] == Some(key_hash)
         && expression_key(ast, resolution, node) == key
-        && filter.is_none_or(|site_filter| site_filter.allows(scope))
     {
         output.push(node);
         return;
@@ -2141,18 +2216,21 @@ fn collect_replacements(
             root_stmt,
             filter,
             key,
+            key_hash,
+            node_hashes,
             output,
         );
     });
 }
 
-fn candidate_for_carrier(
+fn collect_carrier_replacements(
     source: &Ast,
     root: NodeId,
     resolution: &Resolution,
     carrier: &Carrier,
     filter: Option<&SiteFilter<'_>>,
-) -> Option<(Ast, usize)> {
+    node_hashes: &[Option<u64>],
+) -> Vec<NodeId> {
     let mut replacements = Vec::new();
     match source.node(root) {
         Node::Block(statements) => {
@@ -2165,6 +2243,8 @@ fn candidate_for_carrier(
                     index,
                     filter,
                     &carrier.key,
+                    carrier.key_hash,
+                    node_hashes,
                     &mut replacements,
                 );
             }
@@ -2178,52 +2258,217 @@ fn candidate_for_carrier(
                 0,
                 filter,
                 &carrier.key,
+                carrier.key_hash,
+                node_hashes,
                 &mut replacements,
             );
         }
     }
-    if replacements.is_empty() {
-        return None;
-    }
+    replacements
+}
+
+fn apply_carrier_tracked(
+    source: &Ast,
+    resolution: &Resolution,
+    carrier: &Carrier,
+    replacements: &[NodeId],
+) -> Ast {
     let mut candidate = clone_ast(source);
     let carrier_symbol = resolution.bindings[carrier.bid as usize].name;
-    for replacement in &replacements {
+    for &replacement in replacements {
         candidate.nodes.rewrite(
-            *replacement,
+            replacement,
             Node::Name(carrier_symbol),
             "immutable-global-expression-reuse",
         );
         super::origins::derive(
             &mut candidate,
-            *replacement,
+            replacement,
             source,
-            &[*replacement],
+            &[replacement],
             "immutable-global-expression-reuse",
         );
         candidate.nodes.relate_from(
-            *replacement,
+            replacement,
             &source.nodes,
             carrier.expression,
             "immutable-value-definition",
         );
     }
-    // Resolve at the insertion sites, where a local with the same spelling can
-    // shadow the carrier. Binding IDs can be renumbered by eliminated globals;
-    // compare the declaration identity rather than raw IDs across resolutions.
-    let resolved = resolve(&candidate, root);
-    let expected = resolution.binding(carrier.bid);
-    if replacements.iter().any(|node| {
-        resolved.node_bid[*node as usize].is_none_or(|bid| {
-            let actual = resolved.binding(bid);
-            actual.name != expected.name
-                || actual.kind != expected.kind
-                || actual.scope != expected.scope
-                || actual.decl_node != expected.decl_node
-        })
-    }) {
+    candidate
+}
+
+struct ImmutableRoundWin {
+    ast: Ast,
+    baseline_size: usize,
+    size: usize,
+    replacements: usize,
+    resolution: Resolution,
+}
+
+fn reuse_immutable_values_round(
+    source: &Ast,
+    resolution: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
+    known_baseline: Option<usize>,
+) -> Option<ImmutableRoundWin> {
+    let carriers = collect_carriers(source, root, resolution, analyzer);
+    if carriers.is_empty() {
         return None;
     }
-    Some((candidate, replacements.len()))
+    let tick_scoped = TickScopedReads::analyze(source, resolution, analyzer, root);
+    let carriers: Vec<_> = carriers
+        .into_iter()
+        .filter(|carrier| {
+            !tick_scoped.expression_observes(source, resolution, analyzer, carrier.expression)
+        })
+        .collect();
+    if carriers.is_empty() {
+        return None;
+    }
+    let carriers: Vec<_> = if carriers
+        .iter()
+        .any(|carrier| expression_contains_index(source, carrier.expression))
+    {
+        let guard = MemberReadGuard::analyze(source, resolution, root);
+        carriers
+            .into_iter()
+            .filter(|carrier| {
+                !expression_contains_index(source, carrier.expression)
+                    || guard.expression_is_time_invariant(source, resolution, carrier.expression)
+            })
+            .collect()
+    } else {
+        carriers
+    };
+    if carriers.is_empty() {
+        return None;
+    }
+    let load_order = if carriers.iter().any(|carrier| carrier.root_index.is_some()) {
+        Some(LoadOrderGuard::analyze(source, resolution, analyzer, root))
+    } else {
+        None
+    };
+    let node_hashes = precompute_function_expr_hashes(source, resolution, root);
+    let mut baseline = known_baseline;
+    let mut trial: Option<Ast> = None;
+    let mut best: Option<(Carrier, Vec<NodeId>, usize, Resolution)> = None;
+
+    for carrier in carriers {
+        let filter = match (&load_order, carrier.root_index) {
+            (Some(guard), Some(index)) => Some(guard.filter_for(index)),
+            _ => None,
+        };
+        let replacements = collect_carrier_replacements(
+            source,
+            root,
+            resolution,
+            &carrier,
+            filter.as_ref(),
+            &node_hashes,
+        );
+        if replacements.is_empty() {
+            continue;
+        }
+        let work =
+            trial.get_or_insert_with(|| storm_lua_syntax::ast_utils::clone_without_origins(source));
+        let carrier_symbol = resolution.bindings[carrier.bid as usize].name;
+        for &replacement in &replacements {
+            work.nodes[replacement as usize] = Node::Name(carrier_symbol);
+        }
+        // Resolve at the insertion sites, where a local with the same spelling can
+        // shadow the carrier. Binding IDs can be renumbered by eliminated globals;
+        // compare the declaration identity rather than raw IDs across resolutions.
+        let resolved = resolve(work, root);
+        let expected = resolution.binding(carrier.bid);
+        let shadowed = replacements.iter().any(|node| {
+            resolved.node_bid[*node as usize].is_none_or(|bid| {
+                let actual = resolved.binding(bid);
+                actual.name != expected.name
+                    || actual.kind != expected.kind
+                    || actual.scope != expected.scope
+                    || actual.decl_node != expected.decl_node
+            })
+        });
+        let size = if shadowed {
+            usize::MAX
+        } else {
+            measure_renamed_size_with_resolution(work, &resolved, root)
+        };
+        for &replacement in &replacements {
+            work.nodes[replacement as usize] = source.node(replacement).clone();
+        }
+        if shadowed {
+            continue;
+        }
+        let base_size = *baseline
+            .get_or_insert_with(|| measure_renamed_size_with_resolution(source, resolution, root));
+        if size < base_size && best.as_ref().is_none_or(|entry| size < entry.2) {
+            best = Some((carrier, replacements, size, resolved));
+        }
+    }
+    let (carrier, replacements, size, resolved) = best?;
+    let baseline_size = baseline.unwrap_or(size);
+    let ast = apply_carrier_tracked(source, resolution, &carrier, &replacements);
+    Some(ImmutableRoundWin {
+        ast,
+        baseline_size,
+        size,
+        replacements: replacements.len(),
+        resolution: resolved,
+    })
+}
+
+pub(crate) fn reuse_immutable_values_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+    max_rounds: usize,
+) -> crate::analysis_cache::CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if max_rounds == 0 || !reuse_gate_possible(source, root) {
+        return crate::analysis_cache::CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["reused=0".to_string()]),
+        };
+    }
+    let Some(first_win) =
+        reuse_immutable_values_round(source, cache.resolution(), cache.effects(), root, None)
+    else {
+        return crate::analysis_cache::CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["reused=0".to_string()]),
+        };
+    };
+    let original_size = first_win.baseline_size;
+    let mut current = first_win.ast;
+    let mut current_size = first_win.size;
+    let mut resolution = first_win.resolution;
+    let mut reused = first_win.replacements;
+    for _ in 1..max_rounds {
+        let analyzer = EffectAnalyzer::new(&current, &resolution, root, true);
+        let Some(win) = reuse_immutable_values_round(
+            &current,
+            &resolution,
+            &analyzer,
+            root,
+            Some(current_size),
+        ) else {
+            break;
+        };
+        current = win.ast;
+        current_size = win.size;
+        resolution = win.resolution;
+        reused += win.replacements;
+    }
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: current,
+        result: PassResult {
+            root,
+            saved: Some(original_size.saturating_sub(current_size) as u64),
+            details: Some(vec![format!("reused={reused}")]),
+        },
+    }
 }
 
 pub fn reuse_immutable_values_with_options(
@@ -2231,112 +2476,48 @@ pub fn reuse_immutable_values_with_options(
     root: NodeId,
     max_rounds: usize,
 ) -> PassResult {
-    // Cheap necessary-condition gate: when no top-level expression can repeat
-    // inside a function body, the pass provably fires nothing, so skip the
-    // clone/resolve/analyzer/measure round entirely. The skipped round would
-    // have returned saved=0 with the AST unchanged, which this return matches.
-    if !reuse_gate_possible(ast, root) {
+    if max_rounds == 0 || !reuse_gate_possible(ast, root) {
         return PassResult {
             root,
             saved: Some(0),
             details: Some(vec!["reused=0".to_string()]),
         };
     }
-    let original_size = measured(ast, root);
-    let mut reused = 0usize;
-
-    for _ in 0..max_rounds {
-        let source = clone_ast(ast);
-        let resolution = resolve(&source, root);
-        let analyzer = EffectAnalyzer::new(&source, &resolution, root, true);
-        let carriers = collect_carriers(&source, root, &resolution, &analyzer);
-        // A carrier is bound once, when the chunk loads, but replacement
-        // sites run at arbitrary later times: drop carriers whose
-        // evaluation observes tick-scoped host state (`input.*`), whose
-        // certified stability does not reach across tick boundaries
-        // (see TickScopedReads).
-        let carriers = if carriers.is_empty() {
-            carriers
-        } else {
-            let tick_scoped = TickScopedReads::analyze(&source, &resolution, &analyzer, root);
-            carriers
-                .into_iter()
-                .filter(|carrier| {
-                    !tick_scoped.expression_observes(
-                        &source,
-                        &resolution,
-                        &analyzer,
-                        carrier.expression,
-                    )
-                })
-                .collect()
+    let resolution = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &resolution, root, true);
+    let Some(first_win) = reuse_immutable_values_round(ast, &resolution, &analyzer, root, None)
+    else {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: Some(vec!["reused=0".to_string()]),
         };
-        // Member reads need a stronger guarantee than the binding-level
-        // effects provide (see MemberReadGuard): drop carriers whose
-        // expression reads members through a base that may change value.
-        let carriers = if carriers
-            .iter()
-            .any(|carrier| expression_contains_index(&source, carrier.expression))
-        {
-            let guard = MemberReadGuard::analyze(&source, &resolution, root);
-            carriers
-                .into_iter()
-                .filter(|carrier| {
-                    !expression_contains_index(&source, carrier.expression)
-                        || guard.expression_is_time_invariant(
-                            &source,
-                            &resolution,
-                            carrier.expression,
-                        )
-                })
-                .collect()
-        } else {
-            carriers
-        };
-        // Load order (candidate S9): a global carrier is bound by one
-        // root statement, but a function holding a replacement site may
-        // execute at load before that statement runs, reading the
-        // carrier while it is still nil. Suppress sites inside any
-        // function the guard proves load-reachable (see LoadOrderGuard).
-        let load_order = if carriers.iter().any(|carrier| carrier.root_index.is_some()) {
-            Some(LoadOrderGuard::analyze(
-                &source,
-                &resolution,
-                &analyzer,
-                root,
-            ))
-        } else {
-            None
-        };
-        let baseline = measured(&source, root);
-        let mut best: Option<(Ast, usize, usize)> = None;
-
-        for carrier in carriers {
-            let filter = match (&load_order, carrier.root_index) {
-                (Some(guard), Some(index)) => Some(guard.filter_for(index)),
-                _ => None,
-            };
-            let Some((candidate, replacements)) =
-                candidate_for_carrier(&source, root, &resolution, &carrier, filter.as_ref())
-            else {
-                continue;
-            };
-            let size = measured(&candidate, root);
-            if size < baseline && best.as_ref().is_none_or(|entry| size < entry.1) {
-                best = Some((candidate, size, replacements));
-            }
-        }
-
-        let Some((candidate, _, replacements)) = best else {
+    };
+    let original_size = first_win.baseline_size;
+    let mut current = first_win.ast;
+    let mut current_size = first_win.size;
+    let mut resolution = first_win.resolution;
+    let mut reused = first_win.replacements;
+    for _ in 1..max_rounds {
+        let analyzer = EffectAnalyzer::new(&current, &resolution, root, true);
+        let Some(win) = reuse_immutable_values_round(
+            &current,
+            &resolution,
+            &analyzer,
+            root,
+            Some(current_size),
+        ) else {
             break;
         };
-        *ast = candidate;
-        reused += replacements;
+        current = win.ast;
+        current_size = win.size;
+        resolution = win.resolution;
+        reused += win.replacements;
     }
-
+    *ast = current;
     PassResult {
         root,
-        saved: Some(original_size.saturating_sub(measured(ast, root)) as u64),
+        saved: Some(original_size.saturating_sub(current_size) as u64),
         details: Some(vec![format!("reused={reused}")]),
     }
 }
@@ -2393,7 +2574,7 @@ mod tests {
         let source = "local t={x=3} local a=t.x+t[\"x\"]+math.max(1,2) local b=t.x+math.max(1,2)";
         let (ast, root) = parse_source(source).expect("parse");
         let resolution = resolve(&ast, root);
-        let mut by_key: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut by_key: FxHashMap<String, u64> = FxHashMap::default();
         for id in 0..ast.nodes.len() {
             let node = id as NodeId;
             let key = expression_key(&ast, &resolution, node);
@@ -2596,6 +2777,8 @@ mod tests {
             panic!("carrier declaration");
         };
         let key = expression_key(&ast, &resolution, expressions[0]);
+        let key_hash = expression_key_hash(&ast, &resolution, expressions[0]);
+        let node_hashes = precompute_function_expr_hashes(&ast, &resolution, root);
         let mut replacements = Vec::new();
         collect_replacements(
             &ast,
@@ -2605,6 +2788,8 @@ mod tests {
             0,
             None,
             &key,
+            key_hash,
+            &node_hashes,
             &mut replacements,
         );
         // Only the read in the `return` may be replaced, never the
@@ -2624,6 +2809,8 @@ mod tests {
             panic!("carrier declaration");
         };
         let key = expression_key(&ast, &resolution, expressions[0]);
+        let key_hash = expression_key_hash(&ast, &resolution, expressions[0]);
+        let node_hashes = precompute_function_expr_hashes(&ast, &resolution, root);
         let mut replacements = Vec::new();
         collect_replacements(
             &ast,
@@ -2633,6 +2820,8 @@ mod tests {
             0,
             None,
             &key,
+            key_hash,
+            &node_hashes,
             &mut replacements,
         );
         // Only the read inside `f` may be replaced, never the function

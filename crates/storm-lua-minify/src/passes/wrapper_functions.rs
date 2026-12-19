@@ -1,9 +1,9 @@
 //! Numeric constant wrapper merging (`passes/wrapper-functions.ts`).
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::pass::PassResult;
-use crate::scope_rename::measure_renamed_size;
+use crate::scope_rename::{measure_renamed_size, measure_renamed_size_with_resolution};
 use storm_lua_analysis::resolver::{resolve, BindingId, BindingKind, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId, SymbolId};
 use storm_lua_syntax::numeric::{num_val, short_num};
@@ -84,8 +84,8 @@ fn wrapper_references(
     res: &Resolution,
     wrapper_bids: &HashSet<BindingId>,
 ) -> (HashMap<BindingId, usize>, HashSet<BindingId>) {
-    let mut direct_calls = HashMap::<BindingId, usize>::new();
-    let mut allowed_names = HashSet::<NodeId>::new();
+    let mut direct_calls = HashMap::<BindingId, usize>::default();
+    let mut allowed_names = HashSet::<NodeId>::default();
     let mut nodes = Vec::new();
     storm_lua_analysis::effects::walk(ast, root, &mut nodes);
     for node in &nodes {
@@ -114,7 +114,7 @@ fn wrapper_references(
             _ => {}
         }
     }
-    let mut invalid = HashSet::new();
+    let mut invalid = HashSet::default();
     for node in nodes {
         if allowed_names.contains(&node) || !matches!(ast.node(node), Node::Name(_)) {
             continue;
@@ -128,16 +128,14 @@ fn wrapper_references(
     (direct_calls, invalid)
 }
 
-fn all_name_strings(ast: &Ast, root: NodeId) -> HashSet<String> {
-    let mut nodes = Vec::new();
-    storm_lua_analysis::effects::walk(ast, root, &mut nodes);
-    nodes
-        .into_iter()
-        .filter_map(|node| match ast.node(node) {
-            Node::Name(symbol) => Some(ast.strings.get(*symbol).to_string()),
-            _ => None,
-        })
-        .collect()
+fn all_name_strings(ast: &Ast, root: NodeId) -> HashSet<&str> {
+    let mut names = HashSet::default();
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |node| {
+        if let Node::Name(symbol) = ast.node(node) {
+            names.insert(ast.strings.get(*symbol));
+        }
+    });
+    names
 }
 
 fn remove_declaration(ast: &mut Ast, declaration: NodeId) {
@@ -573,33 +571,31 @@ fn can_keep_wrapper_for_calls(
     true
 }
 
-pub fn merge_translated_constant_wrappers(ast: &mut Ast, root: NodeId) -> PassResult {
-    let source = clone_ast(ast);
+fn merge_translated_constant_wrappers_with_analysis(
+    source: &Ast,
+    res: &Resolution,
+    root: NodeId,
+) -> crate::analysis_cache::CachedPassOutcome {
+    let wrappers = collect_wrappers(source, res);
+    if wrappers.len() < 2 {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
     let trial_source_storage = source
         .nodes
         .tracks_origins()
-        .then(|| storm_lua_syntax::ast_utils::clone_without_origins(&source));
-    let trial_source = trial_source_storage.as_ref().unwrap_or(&source);
-    let res = resolve(&source, root);
-    let wrappers = collect_wrappers(&source, &res);
-    if wrappers.len() < 2 {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
-    }
+        .then(|| storm_lua_syntax::ast_utils::clone_without_origins(source));
+    let trial_source = trial_source_storage.as_ref().unwrap_or(source);
     let wrapper_bids = wrappers
         .iter()
         .map(|wrapper| wrapper.bid)
         .collect::<HashSet<_>>();
-    let (calls, invalid) = wrapper_references(&source, root, &res, &wrapper_bids);
-    let original = renamed_size(trial_source, root);
-    let names = all_name_strings(&source, root);
+    let (calls, invalid) = wrapper_references(source, root, res, &wrapper_bids);
+    let original = measure_renamed_size_with_resolution(trial_source, res, root);
+    let names = all_name_strings(source, root);
     let mut serial = 0usize;
     let parameter = loop {
         let value = format!("__stormmin_wrapper_{serial}");
-        if !names.contains(&value) {
+        if !names.contains(value.as_str()) {
             break value;
         }
         serial += 1;
@@ -614,9 +610,9 @@ pub fn merge_translated_constant_wrappers(ast: &mut Ast, root: NodeId) -> PassRe
                 || invalid.contains(&b.bid)
                 || calls.get(&a.bid).copied().unwrap_or(0) == 0
                 || calls.get(&b.bid).copied().unwrap_or(0) == 0
-                || !same_callee(trial_source, &res, a.callee, b.callee)
+                || !same_callee(trial_source, res, a.callee, b.callee)
                 || a.values.len() != b.values.len()
-                || !can_keep_wrapper_for_calls(trial_source, root, &res, a, b)
+                || !can_keep_wrapper_for_calls(trial_source, root, res, a, b)
             {
                 continue;
             }
@@ -637,15 +633,8 @@ pub fn merge_translated_constant_wrappers(ast: &mut Ast, root: NodeId) -> PassRe
                 {
                     continue;
                 }
-                let candidate = construct_translated_candidate(
-                    trial_source,
-                    root,
-                    &res,
-                    a,
-                    b,
-                    base,
-                    &parameter,
-                );
+                let candidate =
+                    construct_translated_candidate(trial_source, root, res, a, b, base, &parameter);
                 let size = renamed_size(&candidate, root);
                 if size < original
                     && best
@@ -658,51 +647,82 @@ pub fn merge_translated_constant_wrappers(ast: &mut Ast, root: NodeId) -> PassRe
         }
     }
     if let Some((candidate, size, left, right, base)) = best {
-        *ast = candidate.unwrap_or_else(|| {
+        let out = candidate.unwrap_or_else(|| {
             construct_translated_candidate(
-                &source,
+                source,
                 root,
-                &res,
+                res,
                 &wrappers[left],
                 &wrappers[right],
                 base,
                 &parameter,
             )
         });
-        PassResult {
-            root,
-            saved: Some((original - size) as u64),
-            details: Some(vec!["merged=1".to_string()]),
+        crate::analysis_cache::CachedPassOutcome::Replaced {
+            ast: out,
+            result: PassResult {
+                root,
+                saved: Some((original - size) as u64),
+                details: Some(vec!["merged=1".to_string()]),
+            },
         }
     } else {
-        PassResult {
-            root,
+        crate::analysis_cache::CachedPassOutcome::Unchanged {
             saved: Some(0),
             details: Some(vec!["merged=0".to_string()]),
         }
     }
 }
 
-pub fn merge_affine_constant_wrappers(ast: &mut Ast, root: NodeId) -> PassResult {
-    let source = clone_ast(ast);
+pub(crate) fn merge_translated_constant_wrappers_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+) -> crate::analysis_cache::CachedPassOutcome {
+    merge_translated_constant_wrappers_with_analysis(cache.ast(), cache.resolution(), cache.root())
+}
+
+pub fn merge_translated_constant_wrappers(ast: &mut Ast, root: NodeId) -> PassResult {
+    let res = resolve(ast, root);
+    match merge_translated_constant_wrappers_with_analysis(ast, &res, root) {
+        crate::analysis_cache::CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
+        }
+        crate::analysis_cache::CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
+        },
+    }
+}
+
+fn merge_affine_constant_wrappers_with_analysis(
+    source: &Ast,
+    res: &Resolution,
+    root: NodeId,
+) -> crate::analysis_cache::CachedPassOutcome {
+    let wrappers = collect_wrappers(source, res);
+    if wrappers.len() < 2 {
+        return crate::analysis_cache::CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["merged=0".to_string()]),
+        };
+    }
     let trial_source_storage = source
         .nodes
         .tracks_origins()
-        .then(|| storm_lua_syntax::ast_utils::clone_without_origins(&source));
-    let trial_source = trial_source_storage.as_ref().unwrap_or(&source);
-    let res = resolve(&source, root);
-    let wrappers = collect_wrappers(&source, &res);
+        .then(|| storm_lua_syntax::ast_utils::clone_without_origins(source));
+    let trial_source = trial_source_storage.as_ref().unwrap_or(source);
     let wrapper_bids = wrappers
         .iter()
         .map(|wrapper| wrapper.bid)
         .collect::<HashSet<_>>();
-    let (calls, invalid) = wrapper_references(&source, root, &res, &wrapper_bids);
-    let original = renamed_size(trial_source, root);
-    let names = all_name_strings(&source, root);
+    let (calls, invalid) = wrapper_references(source, root, res, &wrapper_bids);
+    let original = measure_renamed_size_with_resolution(trial_source, res, root);
+    let names = all_name_strings(source, root);
     let mut serial = 0usize;
     let parameter = loop {
         let value = format!("__stormmin_affine_wrapper_{serial}");
-        if !names.contains(&value) {
+        if !names.contains(value.as_str()) {
             break value;
         }
         serial += 1;
@@ -718,14 +738,14 @@ pub fn merge_affine_constant_wrappers(ast: &mut Ast, root: NodeId) -> PassResult
                     || invalid.contains(&b.bid)
                     || calls.get(&a.bid).copied().unwrap_or(0) == 0
                     || calls.get(&b.bid).copied().unwrap_or(0) == 0
-                    || !same_callee(trial_source, &res, a.callee, b.callee)
+                    || !same_callee(trial_source, res, a.callee, b.callee)
                     || a.values.len() != b.values.len()
-                    || !can_keep_wrapper_for_calls(trial_source, root, &res, a, b)
+                    || !can_keep_wrapper_for_calls(trial_source, root, res, a, b)
                 {
                     continue;
                 }
                 let candidate =
-                    construct_affine_candidate(trial_source, root, &res, a, b, &parameter);
+                    construct_affine_candidate(trial_source, root, res, a, b, &parameter);
                 let size = renamed_size(&candidate, root);
                 if size < original
                     && best
@@ -738,27 +758,50 @@ pub fn merge_affine_constant_wrappers(ast: &mut Ast, root: NodeId) -> PassResult
         }
     }
     if let Some((candidate, size, a_index, b_index)) = best {
-        *ast = candidate.unwrap_or_else(|| {
+        let out = candidate.unwrap_or_else(|| {
             construct_affine_candidate(
-                &source,
+                source,
                 root,
-                &res,
+                res,
                 &wrappers[a_index],
                 &wrappers[b_index],
                 &parameter,
             )
         });
-        PassResult {
-            root,
-            saved: Some((original - size) as u64),
-            details: Some(vec!["merged=1".to_string()]),
+        crate::analysis_cache::CachedPassOutcome::Replaced {
+            ast: out,
+            result: PassResult {
+                root,
+                saved: Some((original - size) as u64),
+                details: Some(vec!["merged=1".to_string()]),
+            },
         }
     } else {
-        PassResult {
-            root,
+        crate::analysis_cache::CachedPassOutcome::Unchanged {
             saved: Some(0),
             details: Some(vec!["merged=0".to_string()]),
         }
+    }
+}
+
+pub(crate) fn merge_affine_constant_wrappers_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+) -> crate::analysis_cache::CachedPassOutcome {
+    merge_affine_constant_wrappers_with_analysis(cache.ast(), cache.resolution(), cache.root())
+}
+
+pub fn merge_affine_constant_wrappers(ast: &mut Ast, root: NodeId) -> PassResult {
+    let res = resolve(ast, root);
+    match merge_affine_constant_wrappers_with_analysis(ast, &res, root) {
+        crate::analysis_cache::CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
+        }
+        crate::analysis_cache::CachedPassOutcome::Unchanged { saved, details } => PassResult {
+            root,
+            saved,
+            details,
+        },
     }
 }
 

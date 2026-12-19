@@ -6,11 +6,14 @@ use crate::optimized_source_map::{
     BufferIdentity, FastMap, FastSet, MapDisposition, MapExtension, MapOrigin, MapProducer,
     SCHEMA_VERSION,
 };
+#[cfg(test)]
 use serde::Serialize;
 #[cfg(test)]
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use storm_lua_syntax::explanation::{InlineContext, OptimizationReason, SourceRelation};
+use storm_lua_syntax::explanation::{
+    InlineContext, OptimizationReason, ReasonFact, ReasonOperation, RelationRole, SourceRelation,
+};
 use storm_lua_syntax::provenance::{
     CopiedToken, GeneratedConstruct, LexicalCopiedOrigins, Origin, OriginMapping, SourceSpan,
 };
@@ -29,90 +32,191 @@ type SimpleCopyTokenTable = (Vec<std::sync::Arc<str>>, Vec<CompactTokenRecord>);
 pub(crate) struct Writer {
     pub(crate) bytes: Vec<u8>,
 }
+const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
 impl Writer {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             bytes: Vec::with_capacity(capacity),
         }
     }
+    #[inline]
+    pub(crate) fn push_byte(&mut self, byte: u8) {
+        self.bytes.push(byte);
+    }
+    #[inline]
     pub(crate) fn literal(&mut self, text: &'static [u8]) {
         self.bytes.extend_from_slice(text);
     }
+    #[cfg(test)]
     pub(crate) fn value<T: Serialize + ?Sized>(&mut self, value: &T) -> JsonResult {
         serde_json::to_writer(&mut self.bytes, value)
+    }
+    #[inline]
+    pub(crate) fn json_str(&mut self, value: &str) {
+        let bytes = value.as_bytes();
+        self.bytes.push(b'"');
+        let mut start = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b < 0x20 || b == b'"' || b == b'\\' {
+                if start < i {
+                    self.bytes.extend_from_slice(&bytes[start..i]);
+                }
+                match b {
+                    b'"' => self.bytes.extend_from_slice(b"\\\""),
+                    b'\\' => self.bytes.extend_from_slice(b"\\\\"),
+                    0x08 => self.bytes.extend_from_slice(b"\\b"),
+                    0x09 => self.bytes.extend_from_slice(b"\\t"),
+                    0x0a => self.bytes.extend_from_slice(b"\\n"),
+                    0x0c => self.bytes.extend_from_slice(b"\\f"),
+                    0x0d => self.bytes.extend_from_slice(b"\\r"),
+                    _ => {
+                        const HEX: &[u8; 16] = b"0123456789abcdef";
+                        self.bytes.extend_from_slice(&[
+                            b'\\',
+                            b'u',
+                            b'0',
+                            b'0',
+                            HEX[(b >> 4) as usize],
+                            HEX[(b & 0x0f) as usize],
+                        ]);
+                    }
+                }
+                start = i + 1;
+            }
+        }
+        if start < bytes.len() {
+            self.bytes.extend_from_slice(&bytes[start..]);
+        }
+        self.bytes.push(b'"');
+    }
+    #[inline]
+    fn buffer_identity(&mut self, value: &BufferIdentity) {
+        self.literal(b"{\"bytes\":");
+        self.usize_value(value.bytes);
+        self.literal(b",\"sha256\":");
+        self.json_str(&value.sha256);
+        self.push_byte(b'}');
+    }
+    fn buffer_identities(&mut self, items: &[BufferIdentity]) {
+        self.push_byte(b'[');
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                self.push_byte(b',');
+            }
+            self.buffer_identity(item);
+        }
+        self.push_byte(b']');
+    }
+    #[inline]
+    fn producer_fields(&mut self, producer: &MapProducer) {
+        self.literal(match producer.dirty {
+            None => b"null",
+            Some(true) => b"true",
+            Some(false) => b"false",
+        });
+        self.literal(b",\"name\":");
+        self.json_str(&producer.name);
+        self.literal(b",\"revision\":");
+        self.json_str(&producer.revision);
+        self.literal(b",\"version\":");
+        self.json_str(&producer.version);
     }
     fn compilation<C: CompilationJson + ?Sized>(&mut self, value: &C) -> JsonResult {
         value.write_compilation_json(&mut self.bytes)
     }
+    #[inline]
     fn usize_value(&mut self, mut value: usize) {
+        if value < 10 {
+            self.bytes.push(b'0' + value as u8);
+            return;
+        }
+        if value < 100 {
+            let idx = value * 2;
+            self.bytes
+                .extend_from_slice(&[DEC_DIGITS_LUT[idx], DEC_DIGITS_LUT[idx + 1]]);
+            return;
+        }
         let mut digits = [0u8; 20];
         let mut cursor = digits.len();
-        loop {
+        while value >= 100 {
+            let rem = (value % 100) * 2;
+            value /= 100;
+            cursor -= 2;
+            digits[cursor] = DEC_DIGITS_LUT[rem];
+            digits[cursor + 1] = DEC_DIGITS_LUT[rem + 1];
+        }
+        if value < 10 {
             cursor -= 1;
-            digits[cursor] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
+            digits[cursor] = b'0' + value as u8;
+        } else {
+            let rem = value * 2;
+            cursor -= 2;
+            digits[cursor] = DEC_DIGITS_LUT[rem];
+            digits[cursor + 1] = DEC_DIGITS_LUT[rem + 1];
         }
         self.bytes.extend_from_slice(&digits[cursor..]);
     }
+    #[inline]
     fn u32_value(&mut self, value: u32) {
         self.usize_value(value as usize);
     }
+    #[inline]
     fn i64_value(&mut self, value: i64) {
         if value == -1 {
             self.literal(b"-1");
         } else if value < 0 {
-            self.literal(b"-");
+            self.push_byte(b'-');
             self.usize_value(value.unsigned_abs() as usize);
         } else {
             self.usize_value(value as usize);
         }
     }
     fn u32_array(&mut self, items: &[u32]) {
-        self.literal(b"[");
+        self.push_byte(b'[');
         for (index, &item) in items.iter().enumerate() {
             if index > 0 {
-                self.literal(b",");
+                self.push_byte(b',');
             }
             self.u32_value(item);
         }
-        self.literal(b"]");
+        self.push_byte(b']');
     }
     fn compact_tokens_array(&mut self, items: &[CompactTokenRecord]) {
-        self.literal(b"[");
+        self.bytes.reserve(items.len().saturating_mul(22) + 2);
+        self.push_byte(b'[');
         for (index, record) in items.iter().enumerate() {
             if index > 0 {
-                self.literal(b",");
+                self.push_byte(b',');
             }
-            self.literal(b"[");
+            self.push_byte(b'[');
             for (pos, &val) in record.values[..record.len as usize].iter().enumerate() {
                 if pos > 0 {
-                    self.literal(b",");
+                    self.push_byte(b',');
                 }
                 self.i64_value(val);
             }
-            self.literal(b"]");
+            self.push_byte(b']');
         }
-        self.literal(b"]");
+        self.push_byte(b']');
     }
     fn vec_tokens_array(&mut self, items: &[Vec<i64>]) {
-        self.literal(b"[");
+        self.bytes.reserve(items.len().saturating_mul(22) + 2);
+        self.push_byte(b'[');
         for (index, record) in items.iter().enumerate() {
             if index > 0 {
-                self.literal(b",");
+                self.push_byte(b',');
             }
-            self.literal(b"[");
+            self.push_byte(b'[');
             for (pos, &val) in record.iter().enumerate() {
                 if pos > 0 {
-                    self.literal(b",");
+                    self.push_byte(b',');
                 }
                 self.i64_value(val);
             }
-            self.literal(b"]");
+            self.push_byte(b']');
         }
-        self.literal(b"]");
+        self.push_byte(b']');
     }
     fn simple_span(&mut self, value: &SourceSpan) {
         self.literal(b"{\"end\":");
@@ -154,7 +258,10 @@ impl Writer {
         debug_assert!(value.reasons.is_empty());
         debug_assert!(value.transformation.is_none());
         self.literal(b"{\"kind\":\"source\",\"name\":");
-        self.value(&value.name)?;
+        match value.name.as_deref() {
+            None => self.literal(b"null"),
+            Some(name) => self.json_str(name),
+        }
         self.literal(b",\"precision\":");
         match value.precision {
             storm_lua_syntax::provenance::OriginPrecision::Name => self.literal(b"\"name\""),
@@ -201,9 +308,9 @@ impl Writer {
             storm_lua_syntax::provenance::OriginKind::Synthetic => b"\"synthetic\"",
         });
         self.literal(b",\"name\":");
-        match value.name.as_ref() {
+        match value.name.as_deref() {
             None => self.literal(b"null"),
-            Some(name) => self.value(name)?,
+            Some(name) => self.json_str(name),
         }
         self.literal(b",\"precision\":");
         self.literal(match value.precision {
@@ -220,9 +327,9 @@ impl Writer {
         self.literal(b",\"related\":");
         self.u32_array(&value.related);
         self.literal(b",\"transformation\":");
-        match value.transformation.as_ref() {
+        match value.transformation.as_deref() {
             None => self.literal(b"null"),
-            Some(transformation) => self.value(transformation)?,
+            Some(transformation) => self.json_str(transformation),
         }
         self.literal(b"}");
         Ok(())
@@ -259,10 +366,17 @@ impl Writer {
     }
     fn relation(&mut self, value: &SourceRelation) -> JsonResult {
         self.literal(b"{\"role\":");
-        self.value(&value.role)?;
+        self.literal(match value.role {
+            RelationRole::Contribution => b"\"contribution\"",
+            RelationRole::Definition => b"\"definition\"",
+            RelationRole::CallSite => b"\"callSite\"",
+            RelationRole::Argument => b"\"argument\"",
+            RelationRole::ParameterUse => b"\"parameterUse\"",
+            RelationRole::UseSite => b"\"useSite\"",
+        });
         self.literal(b",\"span\":");
-        self.span(&value.span)?;
-        self.literal(b"}");
+        self.simple_span(&value.span);
+        self.push_byte(b'}');
         Ok(())
     }
     fn context(&mut self, value: &InlineContext) -> JsonResult {
@@ -273,29 +387,47 @@ impl Writer {
         self.literal(b"}");
         Ok(())
     }
+    fn reason_fact(&mut self, fact: &ReasonFact) {
+        self.literal(b"{\"key\":");
+        self.json_str(&fact.key);
+        self.literal(b",\"value\":");
+        self.json_str(&fact.value);
+        self.push_byte(b'}');
+    }
     fn reason(&mut self, value: &OptimizationReason) -> JsonResult {
         self.literal(b"{\"after\":");
-        match value.after.as_ref() {
+        match value.after.as_deref() {
             None => self.literal(b"null"),
-            Some(after) => self.value(after)?,
+            Some(after) => self.json_str(after),
         }
         self.literal(b",\"basis\":");
-        match value.basis.as_ref() {
+        match value.basis.as_deref() {
             None => self.literal(b"null"),
-            Some(basis) => self.value(basis)?,
+            Some(basis) => self.json_str(basis),
         }
         self.literal(b",\"before\":");
-        match value.before.as_ref() {
+        match value.before.as_deref() {
             None => self.literal(b"null"),
-            Some(before) => self.value(before)?,
+            Some(before) => self.json_str(before),
         }
         self.literal(b",\"code\":");
-        self.value(&value.code)?;
-        self.literal(b",\"facts\":");
-        self.value(&value.facts)?;
-        self.literal(b",\"operation\":");
-        self.value(&value.operation)?;
-        self.literal(b"}");
+        self.json_str(&value.code);
+        self.literal(b",\"facts\":[");
+        for (index, fact) in value.facts.iter().enumerate() {
+            if index > 0 {
+                self.push_byte(b',');
+            }
+            self.reason_fact(fact);
+        }
+        self.literal(b"],\"operation\":");
+        self.literal(match value.operation {
+            ReasonOperation::Rewrite => b"\"rewrite\"",
+            ReasonOperation::Rename => b"\"rename\"",
+            ReasonOperation::Relate => b"\"relate\"",
+            ReasonOperation::Synthesize => b"\"synthesize\"",
+            ReasonOperation::Remove => b"\"remove\"",
+        });
+        self.push_byte(b'}');
         Ok(())
     }
     fn disposition(&mut self, value: &MapDisposition) -> JsonResult {
@@ -321,11 +453,11 @@ impl Writer {
         self.literal(b",\"contexts\":");
         self.array(&value.contexts, Self::context)?;
         self.literal(b",\"coordinateUnit\":");
-        self.value(&value.coordinate_unit)?;
+        self.json_str(&value.coordinate_unit);
         self.literal(b",\"dispositions\":");
         self.array(&value.dispositions, Self::disposition)?;
         self.literal(b",\"generated\":");
-        self.value(&value.generated)?;
+        self.buffer_identity(&value.generated);
         self.literal(b",\"integrity\":\"");
         // Record the structural string position, never search source text for a
         // key. Reserve digest bytes now to avoid shifting the large suffix later.
@@ -336,14 +468,8 @@ impl Writer {
         self.literal(b",\"origins\":");
         self.array(&value.origins, Self::origin)?;
         self.literal(b",\"producer\":{\"dirty\":");
-        self.value(&value.producer.dirty)?;
-        self.literal(b",\"name\":");
-        self.value(&value.producer.name)?;
-        self.literal(b",\"revision\":");
-        self.value(&value.producer.revision)?;
-        self.literal(b",\"version\":");
-        self.value(&value.producer.version)?;
-        self.literal(b"}");
+        self.producer_fields(&value.producer);
+        self.push_byte(b'}');
         self.literal(b",\"reasons\":");
         self.array(&value.reasons, Self::reason)?;
         self.literal(b",\"relations\":");
@@ -351,9 +477,15 @@ impl Writer {
         self.literal(b",\"schemaVersion\":");
         self.u32_value(value.schema_version);
         self.literal(b",\"sources\":");
-        self.value(&value.sources)?;
-        self.literal(b",\"tokenNames\":");
-        self.value(&value.token_names)?;
+        self.buffer_identities(&value.sources);
+        self.literal(b",\"tokenNames\":[");
+        for (index, name) in value.token_names.iter().enumerate() {
+            if index > 0 {
+                self.push_byte(b',');
+            }
+            self.json_str(name);
+        }
+        self.push_byte(b']');
         self.literal(b",\"tokens\":");
         match compact_tokens {
             Some(tokens) => self.compact_tokens_array(tokens),
@@ -378,7 +510,7 @@ impl Writer {
         self.literal(b"{\"compilation\":");
         self.compilation(compilation)?;
         self.literal(b",\"constructs\":[],\"contexts\":[],\"coordinateUnit\":\"utf8-bytes\",\"dispositions\":[],\"generated\":");
-        self.value(generated)?;
+        self.buffer_identity(generated);
         self.literal(b",\"integrity\":\"");
         let digest_at = self.bytes.len();
         self.bytes.extend_from_slice(&[b'0'; 64]);
@@ -397,13 +529,7 @@ impl Writer {
             self.literal(b"]");
         }
         self.literal(b",\"producer\":{\"dirty\":");
-        self.value(&producer.dirty)?;
-        self.literal(b",\"name\":");
-        self.value(&producer.name)?;
-        self.literal(b",\"revision\":");
-        self.value(&producer.revision)?;
-        self.literal(b",\"version\":");
-        self.value(&producer.version)?;
+        self.producer_fields(producer);
         if residual_origin_count == 0 {
             self.literal(b"},\"reasons\":[],\"relations\":[],\"schemaVersion\":");
         } else {
@@ -411,13 +537,13 @@ impl Writer {
         }
         self.u32_value(SCHEMA_VERSION);
         self.literal(b",\"sources\":");
-        self.value(sources)?;
+        self.buffer_identities(sources);
         self.literal(b",\"tokenNames\":[");
         for (index, name) in token_names.iter().enumerate() {
             if index > 0 {
-                self.literal(b",");
+                self.push_byte(b',');
             }
-            self.value(name)?;
+            self.json_str(name);
         }
         self.literal(b"],\"tokens\":");
         self.compact_tokens_array(compact_tokens);
@@ -474,7 +600,7 @@ impl Writer {
             self.literal(b"{\"compilation\":");
             self.compilation(compilation)?;
             self.literal(b",\"constructs\":[],\"contexts\":[],\"coordinateUnit\":\"utf8-bytes\",\"dispositions\":[],\"generated\":");
-            self.value(generated)?;
+            self.buffer_identity(generated);
             self.literal(b",\"integrity\":\"");
             let digest_at = self.bytes.len();
             self.bytes.extend_from_slice(&[b'0'; 64]);
@@ -503,17 +629,11 @@ impl Writer {
                 self.lexical_copy_mapping_unknown(cursor, lexical.generated_len);
             }
             self.literal(b"],\"origins\":[],\"producer\":{\"dirty\":");
-            self.value(&producer.dirty)?;
-            self.literal(b",\"name\":");
-            self.value(&producer.name)?;
-            self.literal(b",\"revision\":");
-            self.value(&producer.revision)?;
-            self.literal(b",\"version\":");
-            self.value(&producer.version)?;
+            self.producer_fields(producer);
             self.literal(b"},\"reasons\":[],\"relations\":[],\"schemaVersion\":");
             self.u32_value(SCHEMA_VERSION);
             self.literal(b",\"sources\":");
-            self.value(sources)?;
+            self.buffer_identities(sources);
             self.literal(b",\"tokenNames\":[],\"tokens\":[]}");
             return Ok(digest_at);
         }
@@ -522,28 +642,22 @@ impl Writer {
         self.literal(b"{\"compilation\":");
         self.compilation(compilation)?;
         self.literal(b",\"constructs\":[],\"contexts\":[],\"coordinateUnit\":\"utf8-bytes\",\"dispositions\":[],\"generated\":");
-        self.value(generated)?;
+        self.buffer_identity(generated);
         self.literal(b",\"integrity\":\"");
         let digest_at = self.bytes.len();
         self.bytes.extend_from_slice(&[b'0'; 64]);
         self.literal(b"\",\"mappings\":[],\"origins\":[],\"producer\":{\"dirty\":");
-        self.value(&producer.dirty)?;
-        self.literal(b",\"name\":");
-        self.value(&producer.name)?;
-        self.literal(b",\"revision\":");
-        self.value(&producer.revision)?;
-        self.literal(b",\"version\":");
-        self.value(&producer.version)?;
+        self.producer_fields(producer);
         self.literal(b"},\"reasons\":[],\"relations\":[],\"schemaVersion\":");
         self.u32_value(SCHEMA_VERSION);
         self.literal(b",\"sources\":");
-        self.value(sources)?;
+        self.buffer_identities(sources);
         self.literal(b",\"tokenNames\":[");
         for (index, name) in token_names.iter().enumerate() {
             if index > 0 {
-                self.literal(b",");
+                self.push_byte(b',');
             }
-            self.value(name)?;
+            self.json_str(name);
         }
         self.literal(b"],\"tokens\":[");
         for (index, token) in lexical.tokens.iter().enumerate() {
@@ -773,7 +887,7 @@ impl Writer {
         self.literal(b"{\"compilation\":");
         self.compilation(compilation)?;
         self.literal(b",\"constructs\":[],\"contexts\":[],\"coordinateUnit\":\"utf8-bytes\",\"dispositions\":[],\"generated\":");
-        self.value(generated)?;
+        self.buffer_identity(generated);
         self.literal(b",\"integrity\":\"");
         let digest_at = self.bytes.len();
         self.bytes.extend_from_slice(&[b'0'; 64]);
@@ -786,21 +900,21 @@ impl Writer {
             self.array(origins, Self::simple_copy_origin)?;
         }
         self.literal(b",\"producer\":{\"dirty\":");
-        self.value(&producer.dirty)?;
-        self.literal(b",\"name\":");
-        self.value(&producer.name)?;
-        self.literal(b",\"revision\":");
-        self.value(&producer.revision)?;
-        self.literal(b",\"version\":");
-        self.value(&producer.version)?;
+        self.producer_fields(producer);
         self.literal(b"},\"reasons\":[],\"relations\":[],\"schemaVersion\":");
         self.u32_value(SCHEMA_VERSION);
         self.literal(b",\"sources\":");
-        self.value(sources)?;
+        self.buffer_identities(sources);
         match &token_table {
             Some((token_names, tokens)) => {
-                self.literal(b",\"tokenNames\":");
-                self.value(token_names)?;
+                self.literal(b",\"tokenNames\":[");
+                for (index, name) in token_names.iter().enumerate() {
+                    if index > 0 {
+                        self.push_byte(b',');
+                    }
+                    self.json_str(name);
+                }
+                self.push_byte(b']');
                 self.literal(b",\"tokens\":");
                 self.compact_tokens_array(tokens);
             }
@@ -1045,5 +1159,28 @@ mod canonical_tests {
         let actual = encode(&standard, extension).unwrap();
         assert_eq!(actual, expected);
         validate(&code, &actual).unwrap();
+    }
+
+    #[test]
+    fn json_str_matches_serde_json_byte_for_byte() {
+        let mut all_ctrl = String::new();
+        for b in 0u8..=0x7f {
+            all_ctrl.push(b as char);
+        }
+        let samples = [
+            "",
+            "simple_identifier_123",
+            "path/to/module.lua",
+            "line1\nline2\r\n\t\"quoted\"\\slash\u{0008}\u{000c}\u{0000}\u{001f}",
+            "日本語と絵文字🚀\"\\",
+            all_ctrl.as_str(),
+        ];
+        for sample in samples {
+            let mut writer = Writer::default();
+            writer.json_str(sample);
+            let actual = String::from_utf8(writer.bytes).unwrap();
+            let expected = serde_json::to_string(sample).unwrap();
+            assert_eq!(actual, expected, "mismatch for {:?}", sample);
+        }
     }
 }

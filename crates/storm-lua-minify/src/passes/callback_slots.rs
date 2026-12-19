@@ -8,9 +8,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use crate::scope_rename::measure_renamed_size;
-use storm_lua_analysis::resolver::{resolve, BindingId};
+use storm_lua_analysis::resolver::{resolve, BindingId, Resolution};
 use storm_lua_syntax::ast::{Ast, Node, NodeId, SymbolId};
 
 #[derive(Clone)]
@@ -338,16 +339,22 @@ fn can_relocate_into_callback(
     ok
 }
 
-pub fn slot_callback_exclusive_functions(ast: &mut Ast, root: NodeId) -> PassResult {
-    let Node::Block(statements) = ast.node(root) else {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
+struct SlottedCandidate {
+    ast: Ast,
+    root: NodeId,
+    baseline: usize,
+    size: usize,
+    count: usize,
+}
+
+fn slot_callback_exclusive_functions_with_resolution(
+    source: &Ast,
+    root: NodeId,
+    res: &Resolution,
+) -> (Option<SlottedCandidate>, Option<usize>) {
+    let Node::Block(statements) = source.node(root) else {
+        return (None, None);
     };
-    let source = clone_ast(ast);
-    let res = resolve(&source, root);
     let mut definitions = HashMap::new();
     let mut tick_bid = None;
     let mut draw_bid = None;
@@ -420,18 +427,10 @@ pub fn slot_callback_exclusive_functions(ast: &mut Ast, root: NodeId) -> PassRes
         }
     }
     let (Some(tick_bid), Some(draw_bid)) = (tick_bid, draw_bid) else {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
+        return (None, None);
     };
     if definitions.is_empty() {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
+        return (None, None);
     }
 
     let mut definition_ids = definitions.keys().copied().collect::<HashSet<_>>();
@@ -449,8 +448,8 @@ pub fn slot_callback_exclusive_functions(ast: &mut Ast, root: NodeId) -> PassRes
                     .unwrap_or(0);
                 if let Node::Function(_, _, body) = source.node(*function) {
                     scan_calls(
-                        &source,
-                        &res,
+                        source,
+                        res,
                         &definition_ids,
                         *body,
                         owner,
@@ -465,8 +464,8 @@ pub fn slot_callback_exclusive_functions(ast: &mut Ast, root: NodeId) -> PassRes
             _ => 0,
         };
         scan_calls(
-            &source,
-            &res,
+            source,
+            res,
             &definition_ids,
             *statement,
             owner,
@@ -492,8 +491,8 @@ pub fn slot_callback_exclusive_functions(ast: &mut Ast, root: NodeId) -> PassRes
         if tick && !draw {
             if tick_orders.iter().all(|&order| {
                 can_relocate_into_callback(
-                    &source,
-                    &res,
+                    source,
+                    res,
                     entry,
                     order,
                     &tick_params,
@@ -507,8 +506,8 @@ pub fn slot_callback_exclusive_functions(ast: &mut Ast, root: NodeId) -> PassRes
             && !tick
             && draw_orders.iter().all(|&order| {
                 can_relocate_into_callback(
-                    &source,
-                    &res,
+                    source,
+                    res,
                     entry,
                     order,
                     &draw_params,
@@ -532,39 +531,95 @@ pub fn slot_callback_exclusive_functions(ast: &mut Ast, root: NodeId) -> PassRes
     rank(&mut draw_only);
     let pair_count = tick_only.len().min(draw_only.len());
     if pair_count == 0 {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
+        return (None, None);
     }
 
-    let baseline = measured(&source, root);
+    let baseline = measured(source, root);
     let mut best: Option<(Ast, NodeId, usize, usize)> = None;
     for count in 1..=pair_count {
         let (candidate, candidate_root) = candidate_for_count(
-            &source, root, &res, tick_bid, draw_bid, &tick_only, &draw_only, count,
+            source, root, res, tick_bid, draw_bid, &tick_only, &draw_only, count,
         );
         let size = measured(&candidate, candidate_root);
         if size < baseline && best.as_ref().is_none_or(|entry| size < entry.2) {
             best = Some((candidate, candidate_root, size, count));
         }
     }
-    if let Some((candidate, candidate_root, size, count)) = best {
+    (
+        best.map(|(ast, root, size, count)| SlottedCandidate {
+            ast,
+            root,
+            baseline,
+            size,
+            count,
+        }),
+        Some(pair_count),
+    )
+}
+
+pub fn slot_callback_exclusive_functions(ast: &mut Ast, root: NodeId) -> PassResult {
+    let source = clone_ast(ast);
+    let res = resolve(&source, root);
+    let (best, considered) = slot_callback_exclusive_functions_with_resolution(&source, root, &res);
+    if let Some(SlottedCandidate {
+        ast: candidate,
+        root: candidate_root,
+        baseline,
+        size,
+        count,
+    }) = best
+    {
         *ast = candidate;
         PassResult {
             root: candidate_root,
             saved: Some(baseline.saturating_sub(size) as u64),
             details: Some(vec![
                 format!("slotted={count}"),
-                format!("considered={pair_count}"),
+                format!("considered={}", considered.unwrap_or(0)),
             ]),
         }
     } else {
         PassResult {
             root,
             saved: Some(0),
-            details: Some(vec![format!("considered={pair_count}")]),
+            details: considered.map(|pair_count| vec![format!("considered={pair_count}")]),
+        }
+    }
+}
+
+pub(crate) fn slot_callback_exclusive_functions_cached(
+    cache: &AnalysisCache<'_>,
+) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !matches!(source.node(root), Node::Block(_)) {
+        return CachedPassOutcome::unchanged();
+    }
+    let (best, considered) =
+        slot_callback_exclusive_functions_with_resolution(source, root, cache.resolution());
+    if let Some(SlottedCandidate {
+        ast: candidate,
+        root: candidate_root,
+        baseline,
+        size,
+        count,
+    }) = best
+    {
+        CachedPassOutcome::Replaced {
+            ast: candidate,
+            result: PassResult {
+                root: candidate_root,
+                saved: Some(baseline.saturating_sub(size) as u64),
+                details: Some(vec![
+                    format!("slotted={count}"),
+                    format!("considered={}", considered.unwrap_or(0)),
+                ]),
+            },
+        }
+    } else {
+        CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: considered.map(|pair_count| vec![format!("considered={pair_count}")]),
         }
     }
 }

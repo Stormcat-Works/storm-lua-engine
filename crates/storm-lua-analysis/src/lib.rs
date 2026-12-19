@@ -39,3 +39,5 @@ pub enum CompilerTarget {
 
 /// Shared environment checks and conservative-compilation requirements.
 pub mod environment_checks;
+
+mod fxhash;

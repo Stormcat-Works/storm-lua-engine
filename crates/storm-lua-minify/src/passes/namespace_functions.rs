@@ -400,14 +400,32 @@ fn remove_vacuous_scopes(ast: &mut Ast, node: NodeId) {
 }
 
 pub fn devirtualize_closed_namespaces(ast: &mut Ast, root: NodeId, rename: bool) -> PassResult {
+    let mut cached_res = None;
+    let mut cached_closed = None;
+    devirtualize_closed_namespaces_with_cache(
+        ast,
+        root,
+        rename,
+        &mut cached_res,
+        &mut cached_closed,
+    )
+}
+
+pub(crate) fn devirtualize_closed_namespaces_with_cache(
+    ast: &mut Ast,
+    root: NodeId,
+    rename: bool,
+    cached_res: &mut Option<Resolution>,
+    cached_closed_key_space: &mut Option<bool>,
+) -> PassResult {
     let unchanged = || PassResult {
         root,
         saved: Some(0),
         details: None,
     };
-    let res = resolve(ast, root);
+    let res = cached_res.get_or_insert_with(|| resolve(ast, root));
     let mut inventory = Inventory::new();
-    inventory.visit(ast, &res, root, true, 0);
+    inventory.visit(ast, res, root, true, 0);
     if inventory.unsupported_control || inventory.definitions.is_empty() {
         return unchanged();
     }
@@ -447,7 +465,7 @@ pub fn devirtualize_closed_namespaces(ast: &mut Ast, root: NodeId, rename: bool)
     }
     let mut uses = Uses {
         ast,
-        res: &res,
+        res,
         inventory: &inventory,
         owners: &owners,
         definition_sites: inventory
@@ -466,7 +484,13 @@ pub fn devirtualize_closed_namespaces(ast: &mut Ast, root: NodeId, rename: bool)
         .copied()
         .filter(|b| !uses.bad.contains(b))
         .collect::<BTreeSet<_>>();
-    if eligible.is_empty() || !super::closed_fields::has_closed_key_space(ast, root) {
+    if eligible.is_empty() {
+        return unchanged();
+    }
+    let is_closed = *cached_closed_key_space.get_or_insert_with(|| {
+        super::closed_fields::has_closed_key_space_with_resolution(ast, res, root)
+    });
+    if !is_closed {
         return unchanged();
     }
     let retained = live_fields(ast, root, &eligible, &uses.sites, &uses.stores)

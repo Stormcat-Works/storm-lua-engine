@@ -553,8 +553,11 @@ impl Scan<'_> {
     }
 }
 
-fn plan(ast: &Ast, root: NodeId) -> Result<BTreeMap<String, String>, &'static str> {
-    let res = resolve(ast, root);
+fn scan_closed_fields<'a>(
+    ast: &'a Ast,
+    res: &'a Resolution,
+    root: NodeId,
+) -> Result<Scan<'a>, &'static str> {
     let mut numeric_for = HashSet::new();
     storm_lua_syntax::ast_utils::walk(ast, root, &mut |node| {
         if matches!(ast.node(node), Node::Fornum(..)) {
@@ -567,8 +570,8 @@ fn plan(ast: &Ast, root: NodeId) -> Result<BTreeMap<String, String>, &'static st
     });
     let mut scan = Scan {
         ast,
-        res: &res,
-        aliases: api_aliases(ast, &res, root),
+        res,
+        aliases: api_aliases(ast, res, root),
         counts: BTreeMap::new(),
         preserved: HashSet::new(),
         vocabulary: HashSet::new(),
@@ -597,6 +600,15 @@ fn plan(ast: &Ast, root: NodeId) -> Result<BTreeMap<String, String>, &'static st
     if scan.dynamic_keys && scan.produces_strings {
         return Err("unbounded dynamic string keys");
     }
+    Ok(scan)
+}
+
+fn plan_with_resolution(
+    ast: &Ast,
+    res: &Resolution,
+    root: NodeId,
+) -> Result<BTreeMap<String, String>, &'static str> {
+    let mut scan = scan_closed_fields(ast, res, root)?;
     let mut keys = scan
         .counts
         .into_iter()
@@ -636,26 +648,51 @@ fn plan(ast: &Ast, root: NodeId) -> Result<BTreeMap<String, String>, &'static st
 }
 
 /// Shared conservative gate for transformations that cannot tolerate reflection.
+pub(crate) fn has_closed_key_space_with_resolution(
+    ast: &Ast,
+    res: &Resolution,
+    root: NodeId,
+) -> bool {
+    scan_closed_fields(ast, res, root).is_ok()
+}
+
+/// Shared conservative gate for transformations that cannot tolerate reflection.
 pub(crate) fn has_closed_key_space(ast: &Ast, root: NodeId) -> bool {
-    plan(ast, root).is_ok()
+    let res = resolve(ast, root);
+    has_closed_key_space_with_resolution(ast, &res, root)
 }
 
 pub fn rename_closed_fields(ast: &mut Ast, root: NodeId) -> PassResult {
-    let mapping = match plan(ast, root) {
+    let res = resolve(ast, root);
+    rename_closed_fields_with_resolution(ast, root, &res).0
+}
+
+pub(crate) fn rename_closed_fields_with_resolution(
+    ast: &mut Ast,
+    root: NodeId,
+    res: &Resolution,
+) -> (PassResult, bool) {
+    let mapping = match plan_with_resolution(ast, res, root) {
         Ok(mapping) if !mapping.is_empty() => mapping,
         Ok(_) => {
-            return PassResult {
-                root,
-                saved: Some(0),
-                details: None,
-            }
+            return (
+                PassResult {
+                    root,
+                    saved: Some(0),
+                    details: None,
+                },
+                true,
+            )
         }
         Err(reason) => {
-            return PassResult {
-                root,
-                saved: Some(0),
-                details: Some(vec![format!("skipped={reason}")]),
-            }
+            return (
+                PassResult {
+                    root,
+                    saved: Some(0),
+                    details: Some(vec![format!("skipped={reason}")]),
+                },
+                false,
+            )
         }
     };
     let before = measure_size(ast, root);
@@ -747,16 +784,22 @@ pub fn rename_closed_fields(ast: &mut Ast, root: NodeId) -> PassResult {
     }
     let after = measure_size(&trial, root);
     if after >= before {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: None,
-        };
+        return (
+            PassResult {
+                root,
+                saved: Some(0),
+                details: None,
+            },
+            true,
+        );
     }
     *ast = trial;
-    PassResult {
-        root,
-        saved: Some((before - after) as u64),
-        details: Some(vec![format!("fields={}", mapping.len())]),
-    }
+    (
+        PassResult {
+            root,
+            saved: Some((before - after) as u64),
+            details: Some(vec![format!("fields={}", mapping.len())]),
+        },
+        true,
+    )
 }

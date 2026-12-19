@@ -1,6 +1,7 @@
 //! Shared environment diagnostics. Reflection is valid Lua, not permission to change its meaning.
 use crate::{
     diagnostic::{codes, Diagnostic, Range, Severity},
+    fxhash::FxHashSet,
     resolver::{resolve, BindingKind},
 };
 use std::collections::HashSet;
@@ -24,9 +25,11 @@ fn node_references_or_binds_env(ast: &Ast, node: &Node) -> bool {
 }
 
 fn ast_references_or_binds_env(ast: &Ast) -> bool {
-    ast.nodes
-        .iter()
-        .any(|node| node_references_or_binds_env(ast, node))
+    ast.strings.contains("_ENV")
+        && ast
+            .nodes
+            .iter()
+            .any(|node| node_references_or_binds_env(ast, node))
 }
 
 fn unwrap_parens(ast: &Ast, mut id: NodeId) -> NodeId {
@@ -43,25 +46,28 @@ fn collect_env_rebound_nodes(
     ast: &Ast,
     resolution: &crate::resolver::Resolution,
     root: NodeId,
-) -> HashSet<NodeId> {
-    let mut rebound = HashSet::new();
+) -> Option<Vec<bool>> {
+    if !ast.strings.contains("_ENV") {
+        return None;
+    }
+    let mut rebound = vec![false; ast.nodes.len()];
 
     fn visit_node(
         ast: &Ast,
         res: &crate::resolver::Resolution,
         id: NodeId,
         env_rebound: bool,
-        rebound: &mut HashSet<NodeId>,
+        rebound: &mut [bool],
     ) -> bool {
         if env_rebound {
-            rebound.insert(id);
+            rebound[id as usize] = true;
         }
         match ast.node(id) {
             Node::Block(stmts) => {
                 let mut cur_rebound = env_rebound;
                 for &stmt in stmts {
                     if cur_rebound {
-                        rebound.insert(stmt);
+                        rebound[stmt as usize] = true;
                     }
                     match ast.node(stmt) {
                         Node::Local(names, exprs) => {
@@ -160,7 +166,7 @@ fn collect_env_rebound_nodes(
                 > 0
     });
     visit_node(ast, resolution, root, global_env_mutated, &mut rebound);
-    rebound
+    Some(rebound)
 }
 
 /// Why only exact-token compaction is valid for this input/environment.
@@ -246,6 +252,32 @@ pub fn component_diagnostics(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn diagnostics_with_resolution(
+    ast: &Ast,
+    root: NodeId,
+    resolution: &crate::resolver::Resolution,
+    positions: Option<&NodePositions>,
+    environment: EnvironmentProfile,
+    host_bindings: &[String],
+    written_globals: &HashSet<String>,
+    severity: Severity,
+    module: Option<&str>,
+) -> Vec<Diagnostic> {
+    diagnostics_for_with_resolution(
+        ast,
+        root,
+        resolution,
+        positions,
+        environment,
+        host_bindings,
+        written_globals,
+        severity,
+        module,
+        EnvironmentProfile::is_vehicle_unavailable,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn diagnostics_for(
     ast: &Ast,
     root: NodeId,
@@ -258,178 +290,217 @@ fn diagnostics_for(
     unavailable: fn(EnvironmentProfile, &str) -> bool,
 ) -> Vec<Diagnostic> {
     let resolution = resolve(ast, root);
-    let env_rebound_nodes = collect_env_rebound_nodes(ast, &resolution, root);
-    let mut probes = HashSet::new();
+    diagnostics_for_with_resolution(
+        ast,
+        root,
+        &resolution,
+        positions,
+        environment,
+        host_bindings,
+        written_globals,
+        severity,
+        module,
+        unavailable,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnostics_for_with_resolution(
+    ast: &Ast,
+    root: NodeId,
+    resolution: &crate::resolver::Resolution,
+    positions: Option<&NodePositions>,
+    environment: EnvironmentProfile,
+    host_bindings: &[String],
+    written_globals: &HashSet<String>,
+    severity: Severity,
+    module: Option<&str>,
+    unavailable: fn(EnvironmentProfile, &str) -> bool,
+) -> Vec<Diagnostic> {
+    let env_rebound_nodes = collect_env_rebound_nodes(ast, resolution, root);
+    let has_env = env_rebound_nodes.is_some();
+    let is_env_rebound = |id: NodeId| -> bool {
+        env_rebound_nodes
+            .as_ref()
+            .is_some_and(|nodes| nodes[id as usize])
+    };
     let unwrap = |mut id: NodeId| {
         while let Node::Paren(inner) = ast.node(id) {
             id = *inner;
         }
         id
     };
-    walk(ast, root, &mut |id| match ast.node(id) {
-        Node::Bin(op, a, b) if op == "==" || op == "~=" => {
-            if matches!(ast.node(unwrap(*a)), Node::Nil) {
-                probes.insert(unwrap(*b));
-            }
-            if matches!(ast.node(unwrap(*b)), Node::Nil) {
-                probes.insert(unwrap(*a));
-            }
-        }
-        Node::Call(f, args, None) if args.len() == 1 => {
-            if matches!(ast.node(unwrap(*f)), Node::Name(n) if ast.strings.get(*n) == "type") {
-                let bid = resolution.node_bid[unwrap(*f) as usize];
-                if bid.is_some_and(|b| {
-                    resolution.binding(b).kind == BindingKind::Global
-                        && resolution.binding_write_counts[b as usize] == 0
-                }) {
-                    probes.insert(unwrap(args[0]));
-                }
-            }
-        }
-        _ => {}
-    });
-    let external_roots: HashSet<_> = host_bindings
+    let external_roots: FxHashSet<&str> = host_bindings
         .iter()
         .filter_map(|p| p.split('.').next())
         .collect();
-    let local_written_globals: HashSet<&str> = resolution
+    let local_written_globals: FxHashSet<&str> = resolution
         .globals
         .iter()
         .filter(|&&(_, bid)| resolution.binding_write_counts[bid as usize] != 0)
         .map(|&(sym, _)| ast.strings.get(sym))
         .collect();
-    let mut write_index_nodes = HashSet::new();
+    let is_unrebound_env = |expr_id: NodeId| -> bool {
+        if !has_env {
+            return false;
+        }
+        let u = unwrap(expr_id);
+        matches!(ast.node(u), Node::Name(sym) if ast.strings.get(*sym) == "_ENV")
+            && !is_env_rebound(expr_id)
+            && !is_env_rebound(u)
+    };
+    let debug_suppressed = (!has_env && !ast.strings.contains("debug"))
+        || written_globals.contains("debug")
+        || external_roots.contains("debug")
+        || local_written_globals.contains("debug");
+
+    // Pre-order walk visits every parent (`Bin`, `Call`, `Assign`, `Funcstat`)
+    // strictly before its descendants, so `is_probe` and `is_write_index` are
+    // populated before any child `Name` or `Index` is checked. Bucket outputs
+    // by original pass to preserve exact diagnostic ordering.
+    let mut is_probe = vec![false; ast.nodes.len()];
+    let mut is_write_index = vec![false; ast.nodes.len()];
+    let mut result: Vec<(NodeId, Diagnostic)> = Vec::new();
+    let mut env_diags: Vec<(NodeId, Diagnostic)> = Vec::new();
+    let mut debug_diags: Vec<(NodeId, Diagnostic)> = Vec::new();
+
     walk(ast, root, &mut |id| match ast.node(id) {
+        Node::Bin(op, a, b) if op == "==" || op == "~=" => {
+            if matches!(ast.node(unwrap(*a)), Node::Nil) {
+                is_probe[unwrap(*b) as usize] = true;
+            }
+            if matches!(ast.node(unwrap(*b)), Node::Nil) {
+                is_probe[unwrap(*a) as usize] = true;
+            }
+        }
+        Node::Call(f, args, None) if args.len() == 1 => {
+            let fu = unwrap(*f);
+            if matches!(ast.node(fu), Node::Name(n) if ast.strings.get(*n) == "type") {
+                let bid = resolution.node_bid[fu as usize];
+                if bid.is_some_and(|b| {
+                    resolution.binding(b).kind == BindingKind::Global
+                        && resolution.binding_write_counts[b as usize] == 0
+                }) {
+                    is_probe[unwrap(args[0]) as usize] = true;
+                }
+            }
+        }
         Node::Assign(vs, _) => {
             for &v in vs {
                 let vu = unwrap(v);
                 if matches!(ast.node(vu), Node::Index(..)) {
-                    write_index_nodes.insert(vu);
+                    is_write_index[vu as usize] = true;
                 }
             }
         }
         Node::Funcstat(target, _) => {
             let tu = unwrap(*target);
             if matches!(ast.node(tu), Node::Index(..)) {
-                write_index_nodes.insert(tu);
+                is_write_index[tu as usize] = true;
+            }
+        }
+        Node::Name(_) => {
+            let Some(bid) = resolution.node_bid.get(id as usize).copied().flatten() else {
+                return;
+            };
+            let binding = resolution.binding(bid);
+            if binding.kind != BindingKind::Global || resolution.node_write[id as usize] {
+                return;
+            }
+            let name = ast.strings.get(binding.name);
+            if written_globals.contains(name)
+                || resolution.binding_write_counts[bid as usize] != 0
+                || external_roots.contains(name)
+                || is_env_rebound(id)
+            {
+                return;
+            }
+            if unavailable(environment, name) {
+                result.push((id, Diagnostic {
+                    code: codes::SW_UNAVAILABLE_GLOBAL,
+                    severity,
+                    message: format!("{name} is absent from the {} environment; use an explicit extended environment or define your own binding.", environment.as_str()),
+                    module: module.map(str::to_owned),
+                    range: positions.and_then(|p| p.get(id)).map(|(line, col)| Range::point(line, col)),
+                }));
+            }
+        }
+        Node::Index(object, key, _) => {
+            if is_env_rebound(id) {
+                return;
+            }
+            // `_ENV.<unavailable>` / `_ENV["<unavailable>"]` when `_ENV` is not rebound/shadowed.
+            if has_env && is_unrebound_env(*object) {
+                if let Node::Str(raw_key) = ast.node(unwrap(*key)) {
+                    if let Some(name) = storm_lua_syntax::numeric::decode_lua_string(raw_key) {
+                        if !written_globals.contains(&name)
+                            && !local_written_globals.contains(name.as_str())
+                            && !external_roots.contains(name.as_str())
+                            && unavailable(environment, &name)
+                        {
+                            env_diags.push((id, Diagnostic {
+                                code: codes::SW_UNAVAILABLE_GLOBAL,
+                                severity,
+                                message: format!("{name} is absent from the {} environment; use an explicit extended environment or define your own binding.", environment.as_str()),
+                                module: module.map(str::to_owned),
+                                range: positions.and_then(|p| p.get(id)).map(|(line, col)| Range::point(line, col)),
+                            }));
+                        }
+                    }
+                }
+            }
+            // debug is a real logging-only table, not the Lua standard debug library.
+            if !debug_suppressed {
+                let key_u = unwrap(*key);
+                if let Node::Str(raw_key) = ast.node(key_u) {
+                    let obj = unwrap(*object);
+                    let is_global_debug = match ast.node(obj) {
+                        Node::Name(name) if ast.strings.get(*name) == "debug" => {
+                            resolution.node_bid[obj as usize].is_some_and(|bid| {
+                                resolution.binding(bid).kind == BindingKind::Global
+                                    && resolution.binding_write_counts[bid as usize] == 0
+                            })
+                        }
+                        Node::Index(env_obj, env_key, _) if is_unrebound_env(*env_obj) => {
+                            matches!(ast.node(unwrap(*env_key)), Node::Str(raw) if storm_lua_syntax::numeric::decode_lua_string(raw).as_deref() == Some("debug"))
+                        }
+                        _ => false,
+                    };
+                    if is_global_debug {
+                        let field = storm_lua_syntax::numeric::decode_lua_string(raw_key)
+                            .unwrap_or_else(|| format!("[non-UTF-8 key: {raw_key}]"));
+                        if field != "log" {
+                            debug_diags.push((id, Diagnostic {
+                                code: codes::SW_UNAVAILABLE_GLOBAL,
+                                severity,
+                                message: format!("debug.{field} is absent; scripts can use debug.log only. Host debugging uses the SDK debugger API."),
+                                module: module.map(str::to_owned),
+                                range: positions.and_then(|p| p.get(id)).map(|(line, col)| Range::point(line, col)),
+                            }));
+                        }
+                    }
+                }
             }
         }
         _ => {}
     });
-    let is_unrebound_env = |expr_id: NodeId| -> bool {
-        let u = unwrap(expr_id);
-        matches!(ast.node(u), Node::Name(sym) if ast.strings.get(*sym) == "_ENV")
-            && !env_rebound_nodes.contains(&expr_id)
-            && !env_rebound_nodes.contains(&u)
-    };
-    let mut result = Vec::new();
-    walk(ast, root, &mut |id| {
-        let Some(bid) = resolution.node_bid.get(id as usize).copied().flatten() else {
-            return;
-        };
-        let binding = resolution.binding(bid);
-        if !matches!(ast.node(id), Node::Name(_))
-            || binding.kind != BindingKind::Global
-            || resolution.node_write[id as usize]
-        {
-            return;
+    let mut out = Vec::with_capacity(result.len() + env_diags.len() + debug_diags.len());
+    for (id, diag) in result {
+        if !is_probe[id as usize] {
+            out.push(diag);
         }
-        let name = ast.strings.get(binding.name);
-        if written_globals.contains(name)
-            || resolution.binding_write_counts[bid as usize] != 0
-            || external_roots.contains(name)
-            || probes.contains(&id)
-            || env_rebound_nodes.contains(&id)
-        {
-            return;
+    }
+    for (id, diag) in env_diags {
+        if !is_probe[id as usize] && !is_write_index[id as usize] {
+            out.push(diag);
         }
-        if unavailable(environment, name) {
-            result.push(Diagnostic {
-                code: codes::SW_UNAVAILABLE_GLOBAL, severity,
-                message: format!("{name} is absent from the {} environment; use an explicit extended environment or define your own binding.", environment.as_str()),
-                module: module.map(str::to_owned),
-                range: positions.and_then(|p| p.get(id)).map(|(line,col)| Range::point(line,col)),
-            });
+    }
+    for (id, diag) in debug_diags {
+        if !is_probe[id as usize] {
+            out.push(diag);
         }
-    });
-    // `_ENV.<unavailable>` / `_ENV["<unavailable>"]` when `_ENV` is not rebound/shadowed.
-    walk(ast, root, &mut |id| {
-        let Node::Index(object, key, _) = ast.node(id) else {
-            return;
-        };
-        if write_index_nodes.contains(&id)
-            || probes.contains(&id)
-            || env_rebound_nodes.contains(&id)
-            || !is_unrebound_env(*object)
-        {
-            return;
-        }
-        let Node::Str(raw_key) = ast.node(unwrap(*key)) else {
-            return;
-        };
-        let Some(name) = storm_lua_syntax::numeric::decode_lua_string(raw_key) else {
-            return;
-        };
-        if written_globals.contains(&name)
-            || local_written_globals.contains(name.as_str())
-            || external_roots.contains(name.as_str())
-        {
-            return;
-        }
-        if unavailable(environment, &name) {
-            result.push(Diagnostic {
-                code: codes::SW_UNAVAILABLE_GLOBAL,
-                severity,
-                message: format!("{name} is absent from the {} environment; use an explicit extended environment or define your own binding.", environment.as_str()),
-                module: module.map(str::to_owned),
-                range: positions.and_then(|p| p.get(id)).map(|(line,col)| Range::point(line,col)),
-            });
-        }
-    });
-    // debug is a real logging-only table, not the Lua standard debug library.
-    walk(ast, root, &mut |id| {
-        let Node::Index(object, key, _) = ast.node(id) else {
-            return;
-        };
-        let obj = unwrap(*object);
-        let key_u = unwrap(*key);
-        let Node::Str(key) = ast.node(key_u) else {
-            return;
-        };
-        if probes.contains(&id)
-            || env_rebound_nodes.contains(&id)
-            || written_globals.contains("debug")
-            || external_roots.contains("debug")
-            || local_written_globals.contains("debug")
-        {
-            return;
-        }
-        let is_global_debug = match ast.node(obj) {
-            Node::Name(name) if ast.strings.get(*name) == "debug" => {
-                resolution.node_bid[obj as usize].is_some_and(|bid| {
-                    resolution.binding(bid).kind == BindingKind::Global
-                        && resolution.binding_write_counts[bid as usize] == 0
-                })
-            }
-            Node::Index(env_obj, env_key, _) if is_unrebound_env(*env_obj) => {
-                matches!(ast.node(unwrap(*env_key)), Node::Str(raw) if storm_lua_syntax::numeric::decode_lua_string(raw).as_deref() == Some("debug"))
-            }
-            _ => false,
-        };
-        if !is_global_debug {
-            return;
-        }
-        let field = storm_lua_syntax::numeric::decode_lua_string(key)
-            .unwrap_or_else(|| format!("[non-UTF-8 key: {key}]"));
-        if field != "log" {
-            result.push(Diagnostic { code: codes::SW_UNAVAILABLE_GLOBAL, severity,
-                message: format!("debug.{field} is absent; scripts can use debug.log only. Host debugging uses the SDK debugger API."),
-                module: module.map(str::to_owned),
-                range: positions.and_then(|p| p.get(id)).map(|(line,col)| Range::point(line,col)),
-            });
-        }
-    });
-    result
+    }
+    out
 }
 
 /// Check the optimization entry before any property folding, renaming or early target return.

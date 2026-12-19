@@ -410,7 +410,7 @@ fn arg_may_change_color(
 struct Transformer<'a> {
     source: &'a Ast,
     resolution: &'a Resolution,
-    analyzer: EffectAnalyzer<'a>,
+    analyzer: &'a EffectAnalyzer<'a>,
     has_metatables: bool,
     env_mutated: bool,
     output: Ast,
@@ -420,8 +420,13 @@ struct Transformer<'a> {
 }
 
 impl<'a> Transformer<'a> {
-    fn new(source: &'a Ast, root: NodeId, resolution: &'a Resolution, env_mutated: bool) -> Self {
-        let analyzer = EffectAnalyzer::new(source, resolution, root, true);
+    fn new(
+        source: &'a Ast,
+        root: NodeId,
+        resolution: &'a Resolution,
+        analyzer: &'a EffectAnalyzer<'a>,
+        env_mutated: bool,
+    ) -> Self {
         let has_metatables = chunk_uses_metatables(source, root);
         Self {
             source,
@@ -445,7 +450,7 @@ impl<'a> Transformer<'a> {
                 classify(
                     self.source,
                     self.resolution,
-                    &self.analyzer,
+                    self.analyzer,
                     self.has_metatables,
                     self.env_mutated,
                     *s,
@@ -793,6 +798,58 @@ fn find_reorder_in_segment(
 
 /// Remove redundant `screen.setColor` calls (base + reorder moves).
 /// Returns the counts in `details` when anything changed.
+fn eliminate_redundant_setcolors_with_analysis(
+    source: &Ast,
+    resolution: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    mutated: &std::collections::HashSet<String>,
+    root: NodeId,
+) -> crate::analysis_cache::CachedPassOutcome {
+    if !matches!(source.node(root), Node::Block(_)) || mutated.contains("screen") {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    let env_mutated = mutated.contains("_ENV") || mutated.contains("_G");
+    let mut transformer = Transformer::new(source, root, resolution, analyzer, env_mutated);
+    transformer.transform_block(root);
+    let removed_base = transformer.removed_base;
+    let removed_reorder = transformer.removed_reorder;
+    let moved_draws = transformer.moved_draws;
+    if removed_base + removed_reorder == 0 {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: transformer.output,
+        result: PassResult {
+            root,
+            saved: None,
+            details: Some(vec![format!(
+                "removed_base={removed_base} removed_reorder={removed_reorder} moved_draws={moved_draws}"
+            )]),
+        },
+    }
+}
+
+pub(crate) fn eliminate_redundant_setcolors_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+) -> crate::analysis_cache::CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !matches!(source.node(root), Node::Block(_)) {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    let mutated = cache.mutated_builtin_roots();
+    if mutated.contains("screen") {
+        return crate::analysis_cache::CachedPassOutcome::unchanged();
+    }
+    eliminate_redundant_setcolors_with_analysis(
+        source,
+        cache.resolution(),
+        cache.effects(),
+        mutated,
+        root,
+    )
+}
+
 pub fn eliminate_redundant_setcolors(ast: &mut Ast, root: NodeId) -> PassResult {
     if !matches!(ast.node(root), Node::Block(_)) {
         return PassResult {
@@ -801,9 +858,8 @@ pub fn eliminate_redundant_setcolors(ast: &mut Ast, root: NodeId) -> PassResult 
             details: None,
         };
     }
-    let source = clone_source(ast);
-    let resolution = resolve(&source, root);
-    let mutated = mutated_builtin_roots(&source, &resolution, root);
+    let resolution = resolve(ast, root);
+    let mutated = mutated_builtin_roots(ast, &resolution, root);
     if mutated.contains("screen") {
         return PassResult {
             root,
@@ -811,26 +867,17 @@ pub fn eliminate_redundant_setcolors(ast: &mut Ast, root: NodeId) -> PassResult 
             details: None,
         };
     }
-    let env_mutated = mutated.contains("_ENV") || mutated.contains("_G");
-    let mut transformer = Transformer::new(&source, root, &resolution, env_mutated);
-    transformer.transform_block(root);
-    let removed_base = transformer.removed_base;
-    let removed_reorder = transformer.removed_reorder;
-    let moved_draws = transformer.moved_draws;
-    if removed_base + removed_reorder == 0 {
-        return PassResult {
+    let analyzer = EffectAnalyzer::new(ast, &resolution, root, true);
+    match eliminate_redundant_setcolors_with_analysis(ast, &resolution, &analyzer, &mutated, root) {
+        crate::analysis_cache::CachedPassOutcome::Replaced { ast: out, result } => {
+            *ast = out;
+            result
+        }
+        crate::analysis_cache::CachedPassOutcome::Unchanged { saved, details } => PassResult {
             root,
-            saved: Some(0),
-            details: None,
-        };
-    }
-    *ast = transformer.output;
-    PassResult {
-        root,
-        saved: None,
-        details: Some(vec![format!(
-            "removed_base={removed_base} removed_reorder={removed_reorder} moved_draws={moved_draws}"
-        )]),
+            saved,
+            details,
+        },
     }
 }
 

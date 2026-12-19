@@ -5,13 +5,16 @@
 //! `sources` は `/` 区切り + `.lua` のパス形式・`sourcesContent` は常に埋め込む（設計 §6.1）。
 //! `link.linked_source` が `None`（リンク失敗）の場合は生成しない。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use sourcemap::SourceMapBuilder;
-
-use crate::link::{lookup_source_byte, LinkResult};
+use crate::canonical_map::Writer;
+use crate::link::LinkResult;
+use crate::optimized_source_map::{ByteMappingEncoder, FastMap};
 use storm_lua_analysis::project::{AmbientMember, LuaProject};
-use storm_lua_syntax::{lexer::Lexer, source_position::LineIndex};
+use storm_lua_syntax::{
+    lexer::{Lexer, TokenKind},
+    source_position::LineIndex,
+};
 
 /// モジュールキーを `/` 区切り + `.lua` のパス形式へ変換する（設計 §6.1）。
 /// `key = segment ("." segment)*`（§2.1）という文法により変換は常に可逆。
@@ -77,88 +80,166 @@ pub(crate) fn source_text<'a>(project: &'a LuaProject, key: &str) -> Option<&'a 
 pub fn generate_source_map(project: &LuaProject, link: &LinkResult) -> Option<String> {
     let generated = link.linked_source.as_deref()?;
     let generated_index = LineIndex::new(generated);
-    let mut builder = SourceMapBuilder::new(None);
-    let mut sources = BTreeMap::new();
+
+    let mut source_ids: FastMap<&str, u32> = FastMap::default();
     let mut used_paths = BTreeSet::new();
+    let mut source_paths: Vec<String> = Vec::new();
+    let mut source_texts: Vec<&str> = Vec::new();
+    let mut total_source_bytes = 0usize;
+
     for key in link
         .ranges
         .iter()
         .map(|range| &range.module)
         .chain(&link.used_modules)
     {
-        sources.entry(key.as_str()).or_insert_with(|| {
+        source_ids.entry(key.as_str()).or_insert_with(|| {
             let text = source_text(project, key).expect("linked source snapshot");
             let path = unique_source_path(key, &mut used_paths);
-            let id = builder.add_source(&path);
-            builder.set_source_contents(id, Some(text));
-            (id, LineIndex::new(text))
+            let id = source_paths.len() as u32;
+            total_source_bytes += text.len() + path.len();
+            source_paths.push(path);
+            source_texts.push(text);
+            id
         });
     }
-    let mut anchors = BTreeSet::from([0, generated.len()]);
-    let gen_bytes = generated.as_bytes();
-    let mut idx = 0;
-    while idx < gen_bytes.len() {
-        let b = gen_bytes[idx];
-        if b == b'\n' || b == b'\r' {
-            if idx + 1 < gen_bytes.len()
-                && matches!(gen_bytes[idx + 1], b'\n' | b'\r')
-                && gen_bytes[idx + 1] != b
-            {
-                idx += 2;
-            } else {
-                idx += 1;
+
+    let source_indexes: Vec<Option<LineIndex<'_>>> = source_texts
+        .iter()
+        .map(|&text| (text != generated).then(|| LineIndex::new(text)))
+        .collect();
+    let mut generated_cursor = generated_index.utf16_cursor();
+    let mut copied_cursor = generated_index.utf16_cursor();
+    let mut source_cursors: Vec<_> = source_indexes
+        .iter()
+        .map(|index| index.as_ref().map(LineIndex::utf16_cursor))
+        .collect();
+    let range_source_ids: Vec<u32> = link
+        .ranges
+        .iter()
+        .map(|range| source_ids[range.module.as_str()])
+        .collect();
+
+    let capacity = 128usize
+        .saturating_add(generated.len().saturating_mul(2))
+        .saturating_add(total_source_bytes)
+        .saturating_add(total_source_bytes / 8);
+    let mut writer = Writer::with_capacity(capacity);
+    writer.literal(b"{\"version\":3,\"sources\":[");
+    for (index, path) in source_paths.iter().enumerate() {
+        if index > 0 {
+            writer.push_byte(b',');
+        }
+        writer.json_str(path);
+    }
+    if !source_texts.is_empty() {
+        writer.literal(b"],\"sourcesContent\":[");
+        for (index, text) in source_texts.iter().enumerate() {
+            if index > 0 {
+                writer.push_byte(b',');
             }
-            anchors.insert(idx);
-        } else {
-            idx += 1;
+            writer.json_str(text);
         }
     }
-    for range in &link.ranges {
-        anchors.insert(range.output_start_byte);
-        anchors.insert(range.output_end_byte);
-    }
-    anchors.extend(
-        Lexer::new(generated)
-            .all()
-            .expect("linker emitted valid Lua tokens")
-            .into_iter()
-            .map(|token| token.p),
-    );
-    for output_byte in anchors {
-        let (line, col) = generated_index
-            .utf16_position(output_byte)
-            .expect("generated character boundary");
-        if let Some((range, source_byte)) = lookup_source_byte(&link.ranges, output_byte) {
-            let (source_id, index) = &sources[range.module.as_str()];
-            let (source_line, source_col) = index
-                .utf16_position(source_byte)
-                .expect("original character boundary");
-            builder.add_raw(
-                line,
-                col,
-                source_line,
-                source_col,
-                Some(*source_id),
-                None,
-                false,
-            );
-        } else {
-            builder.add_raw(line, col, 0, 0, None, None, false);
+    writer.literal(b"],\"names\":[],\"mappings\":\"");
+
+    {
+        let mut mappings = ByteMappingEncoder::new(&mut writer.bytes);
+        let line_starts = &generated_index.line_starts()[1..];
+        let mut line_idx = 0usize;
+        let mut range_bound_idx = 0usize;
+        let mut range_bound_end = false;
+        let mut active_range = 0usize;
+        let mut lexer = Lexer::new(generated);
+        let first_tok = lexer
+            .next_borrowed()
+            .expect("linker emitted valid Lua tokens");
+        let mut token = (first_tok.k, first_tok.p);
+        let mut byte = 0usize;
+
+        loop {
+            while active_range < link.ranges.len()
+                && link.ranges[active_range].output_end_byte <= byte
+            {
+                active_range += 1;
+            }
+            let (line, col) = generated_cursor
+                .position(byte)
+                .expect("generated character boundary");
+            if active_range < link.ranges.len()
+                && link.ranges[active_range].output_start_byte <= byte
+            {
+                let range = &link.ranges[active_range];
+                let source_byte = range.source_start_byte + (byte - range.output_start_byte);
+                let source_id = range_source_ids[active_range];
+                let (source_line, source_col) =
+                    if source_indexes[source_id as usize].is_none() && source_byte == byte {
+                        (line, col)
+                    } else {
+                        source_cursors[source_id as usize]
+                            .as_mut()
+                            .unwrap_or(&mut copied_cursor)
+                            .position(source_byte)
+                            .expect("original character boundary")
+                    };
+                mappings.push(line, col, Some((source_id, source_line, source_col, None)));
+            } else {
+                mappings.push(line, col, None);
+            }
+            if byte == generated.len() {
+                break;
+            }
+            while range_bound_idx < link.ranges.len() {
+                let pos = if !range_bound_end {
+                    link.ranges[range_bound_idx].output_start_byte
+                } else {
+                    link.ranges[range_bound_idx].output_end_byte
+                };
+                if pos > byte {
+                    break;
+                }
+                if !range_bound_end {
+                    range_bound_end = true;
+                } else {
+                    range_bound_end = false;
+                    range_bound_idx += 1;
+                }
+            }
+            while line_idx < line_starts.len() && line_starts[line_idx] <= byte {
+                line_idx += 1;
+            }
+            while token.0 != TokenKind::Eof && token.1 <= byte {
+                let next = lexer
+                    .next_borrowed()
+                    .expect("linker emitted valid Lua tokens");
+                token = (next.k, next.p);
+            }
+            let next_range = if range_bound_idx < link.ranges.len() {
+                if !range_bound_end {
+                    link.ranges[range_bound_idx].output_start_byte
+                } else {
+                    link.ranges[range_bound_idx].output_end_byte
+                }
+            } else {
+                generated.len()
+            };
+            let next_line = line_starts
+                .get(line_idx)
+                .copied()
+                .unwrap_or(generated.len());
+            byte = token.1.min(next_range).min(next_line);
         }
     }
-    let mut buf = Vec::new();
-    builder
-        .into_sourcemap()
-        .to_writer(&mut buf)
-        .expect("in-memory source map writer");
-    Some(String::from_utf8(buf).expect("source map JSON is UTF-8"))
+
+    writer.literal(b"\"}");
+    Some(String::from_utf8(writer.bytes).expect("source map JSON is UTF-8"))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::link::link_project;
+    use crate::link::{link_project, lookup_source_byte};
     use std::collections::BTreeMap as Map;
     use storm_lua_analysis::project::AmbientNamespace;
 
@@ -501,6 +582,129 @@ mod tests {
                 &main[range.source_start_byte
                     ..range.source_start_byte + range.output_end_byte - range.output_start_byte]
             );
+        }
+    }
+
+    fn reference_generate_source_map(project: &LuaProject, link: &LinkResult) -> Option<String> {
+        let generated = link.linked_source.as_deref()?;
+        let generated_index = LineIndex::new(generated);
+        let mut builder = sourcemap::SourceMapBuilder::new(None);
+        let mut sources = std::collections::BTreeMap::new();
+        let mut used_paths = BTreeSet::new();
+        for key in link
+            .ranges
+            .iter()
+            .map(|range| &range.module)
+            .chain(&link.used_modules)
+        {
+            sources.entry(key.as_str()).or_insert_with(|| {
+                let text = source_text(project, key).expect("linked source snapshot");
+                let path = unique_source_path(key, &mut used_paths);
+                let id = builder.add_source(&path);
+                builder.set_source_contents(id, Some(text));
+                (id, LineIndex::new(text))
+            });
+        }
+        let mut anchors = BTreeSet::from([0, generated.len()]);
+        let gen_bytes = generated.as_bytes();
+        let mut idx = 0;
+        while idx < gen_bytes.len() {
+            let b = gen_bytes[idx];
+            if b == b'\n' || b == b'\r' {
+                if idx + 1 < gen_bytes.len()
+                    && matches!(gen_bytes[idx + 1], b'\n' | b'\r')
+                    && gen_bytes[idx + 1] != b
+                {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+                anchors.insert(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        for range in &link.ranges {
+            anchors.insert(range.output_start_byte);
+            anchors.insert(range.output_end_byte);
+        }
+        anchors.extend(
+            Lexer::new(generated)
+                .all()
+                .expect("linker emitted valid Lua tokens")
+                .into_iter()
+                .map(|token| token.p),
+        );
+        for output_byte in anchors {
+            let (line, col) = generated_index
+                .utf16_position(output_byte)
+                .expect("generated character boundary");
+            if let Some((range, source_byte)) = lookup_source_byte(&link.ranges, output_byte) {
+                let (source_id, index) = &sources[range.module.as_str()];
+                let (source_line, source_col) = index
+                    .utf16_position(source_byte)
+                    .expect("original character boundary");
+                builder.add_raw(
+                    line,
+                    col,
+                    source_line,
+                    source_col,
+                    Some(*source_id),
+                    None,
+                    false,
+                );
+            } else {
+                builder.add_raw(line, col, 0, 0, None, None, false);
+            }
+        }
+        let mut buf = Vec::new();
+        builder
+            .into_sourcemap()
+            .to_writer(&mut buf)
+            .expect("in-memory source map writer");
+        Some(String::from_utf8(buf).expect("source map JSON is UTF-8"))
+    }
+
+    #[test]
+    fn streamed_source_map_matches_sourcemap_builder_byte_for_byte() {
+        let cases = [
+            project("main", &[("main", "local x = 1\nreturn x + 2\n")]),
+            project("main", &[("main", "")]),
+            project(
+                "main",
+                &[
+                    (
+                        "main",
+                        "-- 日本語🚀\r\nlocal u = require(\"lib.util\")\rreturn u.x\n",
+                    ),
+                    (
+                        "lib.util",
+                        "local v = \"a\\\"b\\\\c\"\r\nreturn { x = v }\n",
+                    ),
+                ],
+            ),
+            {
+                let mut p = project("main", &[("main", "local c = sim.clamp\nreturn c(10)\n")]);
+                p.ambient.insert(
+                    "sim".to_string(),
+                    AmbientNamespace {
+                        members: Map::from([(
+                            "clamp".to_string(),
+                            AmbientMember::Module {
+                                source: "return function(x)\n  return x\nend\n".to_string(),
+                            },
+                        )]),
+                    },
+                );
+                p
+            },
+        ];
+        for p in &cases {
+            let link = link_project(p);
+            assert!(link.diagnostics.is_empty(), "{:?}", link.diagnostics);
+            let actual = generate_source_map(p, &link);
+            let expected = reference_generate_source_map(p, &link);
+            assert_eq!(actual, expected);
         }
     }
 }

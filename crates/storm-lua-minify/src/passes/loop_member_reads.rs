@@ -136,7 +136,7 @@
 //! on winner code had global bases). For-variable bases are covered
 //! since the cycle-73 extension (same diagnosis: 197 groups).
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::pass::PassResult;
 use crate::passes::speed_analysis::SpeedAnalysis;
@@ -251,10 +251,10 @@ impl ScanState {
     fn new() -> Self {
         Self {
             disqualified: false,
-            writes: HashSet::new(),
-            wide_writes: HashSet::new(),
+            writes: HashSet::default(),
+            wide_writes: HashSet::default(),
             order: Vec::new(),
-            occurrences: HashMap::new(),
+            occurrences: HashMap::default(),
         }
     }
 
@@ -805,7 +805,7 @@ pub(crate) fn base_proven_write_use(
 /// chain passing through a function node is rejected by
 /// `head_position_ok` anyway, so no descent filtering is needed.
 fn parent_map(source: &Ast, body: NodeId) -> HashMap<NodeId, NodeId> {
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     let mut stack = vec![body];
     while let Some(node) = stack.pop() {
         let mut children = Vec::new();
@@ -1257,7 +1257,7 @@ struct Transformer<'a> {
     analyzer: &'a EffectAnalyzer<'a>,
     resolution: &'a Resolution,
     root: NodeId,
-    output: Ast,
+    output: Option<Ast>,
     cached_groups: usize,
     replaced: usize,
     /// Index nodes already cached by an outer loop (top-down claiming).
@@ -1269,8 +1269,8 @@ struct Transformer<'a> {
     /// (innermost last); empty at the chunk top level.
     fn_stack: Vec<NodeId>,
     fn_params: Vec<usize>,
-    fn_local_max: std::collections::HashMap<NodeId, usize>,
-    fn_inserted: std::collections::HashMap<NodeId, usize>,
+    fn_local_max: HashMap<NodeId, usize>,
+    fn_inserted: HashMap<NodeId, usize>,
     /// Base proofs, keyed by (binding, enclosing-function goto flag,
     /// loop block, loop statement): the global same-block form
     /// depends on the loop's position.
@@ -1293,17 +1293,17 @@ impl<'a> Transformer<'a> {
             analyzer: effects,
             resolution,
             root,
-            output: clone_source(source),
+            output: None,
             cached_groups: 0,
             replaced: 0,
-            claimed: HashSet::new(),
+            claimed: HashSet::default(),
             block_stack: Vec::new(),
             fn_stack: Vec::new(),
             fn_params: Vec::new(),
-            fn_local_max: HashMap::new(),
-            fn_inserted: HashMap::new(),
-            proof_cache: HashMap::new(),
-            pending_body_inserts: HashMap::new(),
+            fn_local_max: HashMap::default(),
+            fn_inserted: HashMap::default(),
+            proof_cache: HashMap::default(),
+            pending_body_inserts: HashMap::default(),
         }
     }
 
@@ -1329,32 +1329,35 @@ impl<'a> Transformer<'a> {
     /// cache local node; the caller places it (loop preheader or
     /// loop body block). Callers pass at least two occurrences.
     fn make_cache(&mut self, occurrences: &[NodeId]) -> Option<NodeId> {
-        let symbol = fresh_cache_symbol(&mut self.output);
+        let symbol = fresh_cache_symbol(self.out());
         let template = occurrences[0];
-        let cloned = clone_subtree(&mut self.output, self.source, template);
+        let source = self.source;
+        let out = self.output.get_or_insert_with(|| clone_source(source));
+        let cloned = clone_subtree(out, source, template);
         let mut cloned_nodes = Vec::new();
-        ast_utils::walk(&self.output, cloned, &mut |id| cloned_nodes.push(id));
+        ast_utils::walk(self.out(), cloned, &mut |id| cloned_nodes.push(id));
         for id in cloned_nodes {
-            self.output.nodes.mark_synthetic(id, REASON);
+            self.out().nodes.mark_synthetic(id, REASON);
         }
-        let local = self.output.push(Node::Local(vec![symbol], vec![cloned]));
-        self.output.nodes.mark_synthetic(local, REASON);
+        let local = self.out().push(Node::Local(vec![symbol], vec![cloned]));
+        self.out().nodes.mark_synthetic(local, REASON);
         for occurrence in occurrences {
-            self.output
+            self.out()
                 .nodes
                 .rewrite(*occurrence, Node::Name(symbol), REASON);
-            super::origins::derive(
-                &mut self.output,
-                *occurrence,
-                self.source,
-                &[*occurrence],
-                REASON,
-            );
+            let source = self.source;
+            let out = self.output.get_or_insert_with(|| clone_source(source));
+            super::origins::derive(out, *occurrence, source, &[*occurrence], REASON);
             self.claimed.insert(*occurrence);
         }
         self.cached_groups += 1;
         self.replaced += occurrences.len();
         Some(local)
+    }
+
+    fn out(&mut self) -> &mut Ast {
+        let source = self.source;
+        self.output.get_or_insert_with(|| clone_source(source))
     }
 
     fn transform_block(&mut self, block: NodeId) {
@@ -1378,7 +1381,7 @@ impl<'a> Transformer<'a> {
         }
         self.block_stack.pop();
         if rewritten != statements {
-            self.output
+            self.out()
                 .nodes
                 .rewrite(block, Node::Block(rewritten), REASON);
         }
@@ -1586,45 +1589,76 @@ impl<'a> Transformer<'a> {
 /// Shared implementation for the post-alias entry point. Returns
 /// `cached=N` (groups) and `replaced=M` (read sites) in `details`
 /// (0 when nothing changed, in which case `ast` is left untouched).
-fn run_cached(ast: &mut Ast, root: NodeId, shared: Option<&SpeedAnalysis<'_>>) -> PassResult {
-    if !matches!(ast.node(root), Node::Block(_)) {
-        return PassResult {
-            root,
-            saved: Some(0),
-            details: Some(vec!["cached=0".to_string()]),
-        };
+fn run_cached_readonly(
+    source: &Ast,
+    root: NodeId,
+    shared: Option<&SpeedAnalysis<'_>>,
+) -> (Option<Ast>, usize, PassResult) {
+    if !matches!(source.node(root), Node::Block(_)) {
+        return (
+            None,
+            0,
+            PassResult {
+                root,
+                saved: Some(0),
+                details: Some(vec!["cached=0".to_string()]),
+            },
+        );
     }
-    let source = clone_source(ast);
     let resolution;
     let effects;
     let (resolution, effects) = match shared {
         Some(shared) => (shared.resolution, shared.effects),
         None => {
-            resolution = resolve(&source, root);
-            effects = EffectAnalyzer::new(&source, &resolution, root, true);
+            resolution = resolve(source, root);
+            effects = EffectAnalyzer::new(source, &resolution, root, true);
             (&resolution, &effects)
         }
     };
-    let mut transformer = Transformer::new(&source, root, resolution, effects);
+    let mut transformer = Transformer::new(source, root, resolution, effects);
     transformer.transform_block(root);
     let cached_groups = transformer.cached_groups;
     let replaced = transformer.replaced;
     if cached_groups == 0 {
-        return PassResult {
+        return (
+            None,
+            0,
+            PassResult {
+                root,
+                saved: Some(0),
+                details: Some(vec!["cached=0".to_string()]),
+            },
+        );
+    }
+    let out = transformer.output.unwrap_or_else(|| clone_source(source));
+    (
+        Some(out),
+        cached_groups,
+        PassResult {
             root,
-            saved: Some(0),
-            details: Some(vec!["cached=0".to_string()]),
-        };
+            saved: None,
+            details: Some(vec![
+                format!("cached={cached_groups}"),
+                format!("replaced={replaced}"),
+            ]),
+        },
+    )
+}
+
+fn run_cached(ast: &mut Ast, root: NodeId, shared: Option<&SpeedAnalysis<'_>>) -> PassResult {
+    let (out, _, result) = run_cached_readonly(ast, root, shared);
+    if let Some(out) = out {
+        *ast = out;
     }
-    *ast = transformer.output;
-    PassResult {
-        root,
-        saved: None,
-        details: Some(vec![
-            format!("cached={cached_groups}"),
-            format!("replaced={replaced}"),
-        ]),
-    }
+    result
+}
+
+pub(crate) fn try_cache_loop_member_reads_with_analysis(
+    source: &Ast,
+    root: NodeId,
+    analysis: &SpeedAnalysis<'_>,
+) -> (Option<Ast>, usize, PassResult) {
+    run_cached_readonly(source, root, Some(analysis))
 }
 
 /// Cache repeated loop member reads, post-alias form: runs on an

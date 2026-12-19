@@ -41,24 +41,25 @@ pub(crate) struct FastHasher {
 }
 
 impl FastHasher {
+    #[inline]
     fn add(&mut self, value: u64) {
         self.hash = (self.hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 }
 
 impl std::hash::Hasher for FastHasher {
+    #[inline]
     fn finish(&self) -> u64 {
         self.hash
     }
 
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let mut chunks = bytes.chunks_exact(8);
         for chunk in chunks.by_ref() {
-            let mut value = 0u64;
-            for (i, byte) in chunk.iter().enumerate() {
-                value |= (*byte as u64) << (i * 8);
-            }
-            self.add(value);
+            self.add(u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
         }
         let rest = chunks.remainder();
         if !rest.is_empty() {
@@ -68,22 +69,27 @@ impl std::hash::Hasher for FastHasher {
         }
     }
 
+    #[inline]
     fn write_u8(&mut self, n: u8) {
         self.add(n as u64);
     }
 
+    #[inline]
     fn write_u16(&mut self, n: u16) {
         self.add(n as u64);
     }
 
+    #[inline]
     fn write_u32(&mut self, n: u32) {
         self.add(n as u64);
     }
 
+    #[inline]
     fn write_u64(&mut self, n: u64) {
         self.add(n);
     }
 
+    #[inline]
     fn write_usize(&mut self, n: usize) {
         self.add(n as u64);
     }
@@ -242,6 +248,7 @@ fn producer() -> MapProducer {
         },
     }
 }
+#[inline]
 fn reason_id(
     reason: &OptimizationReason,
     table: &mut Vec<OptimizationReason>,
@@ -250,11 +257,60 @@ fn reason_id(
     if let Some(&id) = ids.get(reason) {
         return id;
     }
-    *ids.entry(reason.clone()).or_insert_with(|| {
-        let id = table.len() as u32;
-        table.push(reason.clone());
-        id
-    })
+    let id = table.len() as u32;
+    let cloned = reason.clone();
+    table.push(cloned.clone());
+    ids.insert(cloned, id);
+    id
+}
+
+#[inline]
+fn intern_relation(
+    relation: &SourceRelation,
+    table: &mut Vec<SourceRelation>,
+    ids: &mut FastMap<SourceRelation, u32>,
+) -> u32 {
+    if let Some(&id) = ids.get(relation) {
+        return id;
+    }
+    let id = table.len() as u32;
+    table.push(relation.clone());
+    ids.insert(relation.clone(), id);
+    id
+}
+
+fn collect_origin_relations(
+    relations: &[SourceRelation],
+    extra_related: &[SourceSpan],
+    present: &mut FastSet<SourceSpan>,
+    relation_table: &mut Vec<SourceRelation>,
+    relation_ids: &mut FastMap<SourceRelation, u32>,
+) -> Vec<u32> {
+    if relations.is_empty() && extra_related.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(relations.len() + extra_related.len());
+    if extra_related.is_empty() {
+        for relation in relations {
+            out.push(intern_relation(relation, relation_table, relation_ids));
+        }
+        return out;
+    }
+    present.clear();
+    for relation in relations {
+        present.insert(relation.span);
+        out.push(intern_relation(relation, relation_table, relation_ids));
+    }
+    for &span in extra_related {
+        if present.insert(span) {
+            let relation = SourceRelation {
+                role: RelationRole::Contribution,
+                span,
+            };
+            out.push(intern_relation(&relation, relation_table, relation_ids));
+        }
+    }
+    out
 }
 fn extension(
     code: &str,
@@ -264,52 +320,38 @@ fn extension(
     MapExtension,
     Option<Vec<crate::canonical_map::CompactTokenRecord>>,
 ) {
-    let mut reasons = Vec::new();
-    let mut ids: FastMap<OptimizationReason, u32> = FastMap::default();
-    let mut relation_table = Vec::new();
-    let mut relation_ids: FastMap<SourceRelation, u32> = FastMap::default();
+    let mut reasons = Vec::with_capacity(64);
+    let mut ids: FastMap<OptimizationReason, u32> =
+        FastMap::with_capacity_and_hasher(64, Default::default());
+    let mut relation_table = Vec::with_capacity(64);
+    let mut relation_ids: FastMap<SourceRelation, u32> =
+        FastMap::with_capacity_and_hasher(64, Default::default());
     let mut present: FastSet<SourceSpan> = FastSet::default();
     let records = origins
         .origins
         .iter()
-        .map(|origin| {
-            let mut related = origin.relations.as_ref().clone();
-            if !origin.related.is_empty() {
-                present.clear();
-                present.extend(related.iter().map(|r| r.span));
-                for &span in origin.related.iter() {
-                    if present.insert(span) {
-                        related.push(SourceRelation {
-                            role: RelationRole::Contribution,
-                            span,
-                        });
-                    }
-                }
-            }
-            MapOrigin {
-                kind: origin.kind,
-                primary: origin.primary,
-                related: related
-                    .into_iter()
-                    .map(|relation| match relation_ids.get(&relation) {
-                        Some(&id) => id,
-                        None => {
-                            let id = relation_table.len() as u32;
-                            relation_table.push(relation.clone());
-                            relation_ids.insert(relation, id);
-                            id
-                        }
-                    })
-                    .collect(),
-                precision: origin.precision,
-                name: origin.name.clone(),
-                transformation: origin.transformation.clone(),
-                reasons: origin
+        .map(|origin| MapOrigin {
+            kind: origin.kind,
+            primary: origin.primary,
+            related: collect_origin_relations(
+                &origin.relations,
+                &origin.related,
+                &mut present,
+                &mut relation_table,
+                &mut relation_ids,
+            ),
+            precision: origin.precision,
+            name: origin.name.clone(),
+            transformation: origin.transformation.clone(),
+            reasons: if origin.reasons.is_empty() {
+                Vec::new()
+            } else {
+                origin
                     .reasons
                     .iter()
                     .map(|r| reason_id(r, &mut reasons, &mut ids))
-                    .collect(),
-            }
+                    .collect()
+            },
         })
         .collect();
     let mut seen: FastSet<(u32, usize, usize, u32)> =
@@ -381,51 +423,37 @@ fn extension_owned(
         constructs,
         dispositions,
     } = origins;
-    let mut reasons = Vec::new();
-    let mut ids: FastMap<OptimizationReason, u32> = FastMap::default();
-    let mut relation_table = Vec::new();
-    let mut relation_ids: FastMap<SourceRelation, u32> = FastMap::default();
+    let mut reasons = Vec::with_capacity(64);
+    let mut ids: FastMap<OptimizationReason, u32> =
+        FastMap::with_capacity_and_hasher(64, Default::default());
+    let mut relation_table = Vec::with_capacity(64);
+    let mut relation_ids: FastMap<SourceRelation, u32> =
+        FastMap::with_capacity_and_hasher(64, Default::default());
     let mut present: FastSet<SourceSpan> = FastSet::default();
     let records = origins
         .into_iter()
-        .map(|origin| {
-            let mut related = Arc::unwrap_or_clone(origin.relations);
-            if !origin.related.is_empty() {
-                present.clear();
-                present.extend(related.iter().map(|r| r.span));
-                for span in origin.related.iter().copied() {
-                    if present.insert(span) {
-                        related.push(SourceRelation {
-                            role: RelationRole::Contribution,
-                            span,
-                        });
-                    }
-                }
-            }
-            MapOrigin {
-                kind: origin.kind,
-                primary: origin.primary,
-                related: related
-                    .into_iter()
-                    .map(|relation| match relation_ids.get(&relation) {
-                        Some(&id) => id,
-                        None => {
-                            let id = relation_table.len() as u32;
-                            relation_table.push(relation.clone());
-                            relation_ids.insert(relation, id);
-                            id
-                        }
-                    })
-                    .collect(),
-                precision: origin.precision,
-                name: origin.name,
-                transformation: origin.transformation,
-                reasons: origin
+        .map(|origin| MapOrigin {
+            kind: origin.kind,
+            primary: origin.primary,
+            related: collect_origin_relations(
+                &origin.relations,
+                &origin.related,
+                &mut present,
+                &mut relation_table,
+                &mut relation_ids,
+            ),
+            precision: origin.precision,
+            name: origin.name,
+            transformation: origin.transformation,
+            reasons: if origin.reasons.is_empty() {
+                Vec::new()
+            } else {
+                origin
                     .reasons
                     .iter()
                     .map(|r| reason_id(r, &mut reasons, &mut ids))
-                    .collect(),
-            }
+                    .collect()
+            },
         })
         .collect();
     let mut seen: FastSet<(u32, usize, usize, u32)> =
@@ -809,11 +837,16 @@ pub fn encode(
     mut compilation: Value,
 ) -> Result<String, String> {
     origins.validate_for_code(code)?;
+    let source_bytes: usize = origins.sources.iter().map(|s| s.text.len()).sum();
     let capacity = 1024usize
         .saturating_add(code.len().saturating_mul(2))
+        .saturating_add(source_bytes)
+        .saturating_add(source_bytes / 8)
         .saturating_add(origins.origins.len().saturating_mul(120))
-        .saturating_add(origins.mappings.len().saturating_mul(64))
-        .saturating_add(origins.constructs.len().saturating_mul(32));
+        .saturating_add(origins.mappings.len().saturating_mul(72))
+        .saturating_add(origins.constructs.len().saturating_mul(36))
+        .saturating_add(origins.dispositions.len().saturating_mul(80))
+        .saturating_add(origins.contexts.len().saturating_mul(64));
     let mut writer = crate::canonical_map::Writer::with_capacity(capacity);
     write_standard_from_origins(&mut writer, code, origins, lexical_copy_only(code, origins))?;
     let comp = std::mem::take(&mut compilation);
@@ -829,11 +862,16 @@ pub(crate) fn encode_for_options(
     stats: Option<&SearchStats>,
 ) -> Result<String, String> {
     origins.validate_for_code(code)?;
+    let source_bytes: usize = origins.sources.iter().map(|s| s.text.len()).sum();
     let capacity = 1024usize
         .saturating_add(code.len().saturating_mul(2))
+        .saturating_add(source_bytes)
+        .saturating_add(source_bytes / 8)
         .saturating_add(origins.origins.len().saturating_mul(120))
-        .saturating_add(origins.mappings.len().saturating_mul(64))
-        .saturating_add(origins.constructs.len().saturating_mul(32));
+        .saturating_add(origins.mappings.len().saturating_mul(72))
+        .saturating_add(origins.constructs.len().saturating_mul(36))
+        .saturating_add(origins.dispositions.len().saturating_mul(80))
+        .saturating_add(origins.contexts.len().saturating_mul(64));
     let mut writer = crate::canonical_map::Writer::with_capacity(capacity);
     write_standard_from_origins(&mut writer, code, origins, lexical_copy_only(code, origins))?;
     let (ext, compact_tokens) = extension(code, origins, Value::Null);
@@ -879,16 +917,23 @@ fn encode_owned_for_options_impl(
     } else {
         origins.validate_for_code(code)?;
     }
+    let source_bytes: usize = origins.sources.iter().map(|s| s.text.len()).sum();
     let capacity = if simple_copies {
         1024usize
             .saturating_add(code.len().saturating_mul(2))
+            .saturating_add(source_bytes)
+            .saturating_add(source_bytes / 8)
             .saturating_add(origins.mappings.len().saturating_mul(48))
     } else {
         1024usize
             .saturating_add(code.len().saturating_mul(2))
+            .saturating_add(source_bytes)
+            .saturating_add(source_bytes / 8)
             .saturating_add(origins.origins.len().saturating_mul(120))
-            .saturating_add(origins.mappings.len().saturating_mul(64))
-            .saturating_add(origins.constructs.len().saturating_mul(32))
+            .saturating_add(origins.mappings.len().saturating_mul(72))
+            .saturating_add(origins.constructs.len().saturating_mul(36))
+            .saturating_add(origins.dispositions.len().saturating_mul(80))
+            .saturating_add(origins.contexts.len().saturating_mul(64))
     };
     let mut writer = crate::canonical_map::Writer::with_capacity(capacity);
     write_standard_from_origins(&mut writer, code, &origins, simple_copies)?;
@@ -928,14 +973,14 @@ fn encode_owned_for_options_impl(
 // Stream Base64 VLQ bytes (`;`, `,`, `A-Za-z0-9+/`) directly into the JSON
 // output buffer between `{"mappings":"` and `","names":`, avoiding an
 // intermediate String allocation and serde_json's string-escape pass.
-struct ByteMappingEncoder<'a> {
+pub(crate) struct ByteMappingEncoder<'a> {
     output: &'a mut Vec<u8>,
     previous: [u32; 5],
     line: u32,
     emitted: bool,
 }
 impl<'a> ByteMappingEncoder<'a> {
-    fn new(output: &'a mut Vec<u8>) -> Self {
+    pub(crate) fn new(output: &'a mut Vec<u8>) -> Self {
         Self {
             output,
             previous: [0; 5],
@@ -944,7 +989,12 @@ impl<'a> ByteMappingEncoder<'a> {
         }
     }
     #[inline]
-    fn push(&mut self, line: u32, column: u32, source: Option<(u32, u32, u32, Option<u32>)>) {
+    pub(crate) fn push(
+        &mut self,
+        line: u32,
+        column: u32,
+        source: Option<(u32, u32, u32, Option<u32>)>,
+    ) {
         if line != self.line {
             let count = (line - self.line) as usize;
             self.output.resize(self.output.len() + count, b';');
@@ -977,6 +1027,10 @@ fn write_vlq_bytes(output: &mut Vec<u8>, value: i64) {
     // Deltas are between u32 coordinates/IDs, so this shift cannot overflow;
     // at most 7 Base64 digits are emitted per 33-bit signed delta.
     let mut bits = (value.unsigned_abs() << 1) | u64::from(value < 0);
+    if bits < 32 {
+        output.push(DIGITS[bits as usize]);
+        return;
+    }
     let mut buf = [0u8; 8];
     let mut len = 0usize;
     loop {
@@ -1126,18 +1180,14 @@ fn write_standard_from_lexical(
     writer.literal(b"\",\"names\":[");
     for (index, name) in name_values.iter().enumerate() {
         if index > 0 {
-            writer.literal(b",");
+            writer.push_byte(b',');
         }
-        writer.value(name).map_err(|e| e.to_string())?;
+        writer.json_str(name);
     }
     writer.literal(b"],\"sources\":[");
-    writer
-        .value(lexical.source_name.as_ref())
-        .map_err(|e| e.to_string())?;
+    writer.json_str(lexical.source_name.as_ref());
     writer.literal(b"],\"sourcesContent\":[");
-    writer
-        .value(lexical.source_text.as_ref())
-        .map_err(|e| e.to_string())?;
+    writer.json_str(lexical.source_text.as_ref());
     writer.literal(b"],\"version\":3,\"x_storm\":");
     Ok(())
 }
@@ -1582,23 +1632,23 @@ fn write_standard_from_composed_lexical(
     writer.literal(b"\",\"names\":[");
     for (index, name) in name_values.iter().enumerate() {
         if index > 0 {
-            writer.literal(b",");
+            writer.push_byte(b',');
         }
-        writer.value(name).map_err(|e| e.to_string())?;
+        writer.json_str(name);
     }
     writer.literal(b"],\"sources\":[");
     for (index, s) in sources.iter().enumerate() {
         if index > 0 {
-            writer.literal(b",");
+            writer.push_byte(b',');
         }
-        writer.value(s.name.as_ref()).map_err(|e| e.to_string())?;
+        writer.json_str(s.name.as_ref());
     }
     writer.literal(b"],\"sourcesContent\":[");
     for (index, s) in sources.iter().enumerate() {
         if index > 0 {
-            writer.literal(b",");
+            writer.push_byte(b',');
         }
-        writer.value(s.text.as_ref()).map_err(|e| e.to_string())?;
+        writer.json_str(s.text.as_ref());
     }
     writer.literal(b"],\"version\":3,\"x_storm\":");
     Ok(())
@@ -1748,23 +1798,23 @@ fn write_standard_from_origins(
     writer.literal(b"\",\"names\":[");
     for (index, name) in name_values.iter().enumerate() {
         if index > 0 {
-            writer.literal(b",");
+            writer.push_byte(b',');
         }
-        writer.value(name).map_err(|e| e.to_string())?;
+        writer.json_str(name);
     }
     writer.literal(b"],\"sources\":[");
     for (index, s) in origins.sources.iter().enumerate() {
         if index > 0 {
-            writer.literal(b",");
+            writer.push_byte(b',');
         }
-        writer.value(s.name.as_ref()).map_err(|e| e.to_string())?;
+        writer.json_str(s.name.as_ref());
     }
     writer.literal(b"],\"sourcesContent\":[");
     for (index, s) in origins.sources.iter().enumerate() {
         if index > 0 {
-            writer.literal(b",");
+            writer.push_byte(b',');
         }
-        writer.value(s.text.as_ref()).map_err(|e| e.to_string())?;
+        writer.json_str(s.text.as_ref());
     }
     writer.literal(b"],\"version\":3,\"x_storm\":");
     Ok(())
@@ -2895,8 +2945,8 @@ mod compact_lexical_map_tests {
             let link = if is_lifeboat {
                 link_lifeboat(proj)
             } else {
-                let structural = analyze_structure(proj);
-                link_analyzed_project(proj, structural)
+                let mut structural = analyze_structure(proj);
+                link_analyzed_project(proj, &mut structural)
             };
             let linked_source = link.linked_source.as_deref().unwrap();
             let core_opts = CompileOptions {

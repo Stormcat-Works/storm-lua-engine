@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use crate::scope_rename::measure_renamed_size;
 use storm_lua_analysis::effects::EffectAnalyzer;
@@ -529,6 +530,102 @@ fn replay_group_on(ast: &mut Ast, root: NodeId, group: &Group, count: usize, car
     }
 }
 
+fn synthesize_immutable_carriers_round(
+    ast: &Ast,
+    root: NodeId,
+    res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    considered: &mut usize,
+) -> Option<(Group, usize, String)> {
+    let mut writes = vec![0u32; res.bindings.len()];
+    let mut used_names = HashSet::new();
+    storm_lua_syntax::ast_utils::walk(ast, root, &mut |node| {
+        if let Node::Name(symbol) = ast.node(node) {
+            used_names.insert(ast.strings.get(*symbol).to_string());
+            if res.node_write.get(node as usize).copied().unwrap_or(false) {
+                if let Some(bid) = res.node_bid.get(node as usize).copied().flatten() {
+                    writes[bid as usize] += 1;
+                }
+            }
+        }
+    });
+    let mut numeric_initializers = HashMap::new();
+    let mut premise_values = PremiseValues::new();
+    let Node::Block(statements) = ast.node(root) else {
+        return None;
+    };
+    for (statement_index, statement) in statements.iter().enumerate() {
+        let Node::Assign(targets, expressions) = ast.node(*statement) else {
+            continue;
+        };
+        for index in 0..targets.len() {
+            let Some(target) = targets.get(index) else {
+                continue;
+            };
+            let Some(expression) = expressions.get(index) else {
+                continue;
+            };
+            if !matches!(ast.node(*target), Node::Name(_))
+                || !matches!(ast.node(*expression), Node::Num(_))
+            {
+                continue;
+            }
+            let Some(bid) = res.node_bid.get(*target as usize).copied().flatten() else {
+                continue;
+            };
+            if writes.get(bid as usize).copied().unwrap_or(0) == 1 {
+                numeric_initializers.insert(bid, statement_index);
+                if let Some(value) = super::literal_folding::literal_value(ast, *expression) {
+                    premise_values.insert(bid, value);
+                }
+            }
+        }
+    }
+
+    let mut groups = Vec::new();
+    let mut group_indexes = HashMap::new();
+    inspect(
+        ast,
+        analyzer,
+        res,
+        &numeric_initializers,
+        &premise_values,
+        root,
+        false,
+        &mut groups,
+        &mut group_indexes,
+    );
+    groups.retain(|group| group.occurrences.len() >= 2);
+    groups.sort_by_key(|group| std::cmp::Reverse(group.estimate));
+    groups.truncate(32);
+
+    let baseline = measured(ast, root);
+    // Trials run on an origin-free clone of the round source: candidate
+    // construction writes origins for every occurrence rewrite, and the
+    // counts loop evaluates thousands of candidates that are all but one
+    // discarded. Sizes are origin-independent, so the winner is selected
+    // on trials and replayed once on the tracked source below.
+    let trial = storm_lua_syntax::ast_utils::clone_without_origins(ast);
+    let mut best: Option<(Group, usize, String, usize)> = None;
+    for group in groups {
+        for count in 2..=group.occurrences.len() {
+            *considered += 1;
+            let mut serial = 0usize;
+            let mut carrier = format!("__stormmin_immutable_{serial}");
+            while used_names.contains(&carrier) {
+                serial += 1;
+                carrier = format!("__stormmin_immutable_{serial}");
+            }
+            let candidate = candidate_for_group(&trial, root, &group, count, &carrier);
+            let size = measured(&candidate, root);
+            if size < baseline && best.as_ref().is_none_or(|entry| size < entry.3) {
+                best = Some((group.clone(), count, carrier, size));
+            }
+        }
+    }
+    best.map(|(group, count, carrier, _)| (group, count, carrier))
+}
+
 pub fn synthesize_immutable_carriers_with_options(
     ast: &mut Ast,
     root: NodeId,
@@ -549,93 +646,9 @@ pub fn synthesize_immutable_carriers_with_options(
     for _ in 0..max_rounds {
         let res = resolve(ast, root);
         let analyzer = EffectAnalyzer::new(ast, &res, root, true);
-        let mut writes = vec![0u32; res.bindings.len()];
-        let mut used_names = HashSet::new();
-        storm_lua_syntax::ast_utils::walk(ast, root, &mut |node| {
-            if let Node::Name(symbol) = ast.node(node) {
-                used_names.insert(ast.strings.get(*symbol).to_string());
-                if res.node_write.get(node as usize).copied().unwrap_or(false) {
-                    if let Some(bid) = res.node_bid.get(node as usize).copied().flatten() {
-                        writes[bid as usize] += 1;
-                    }
-                }
-            }
-        });
-        let mut numeric_initializers = HashMap::new();
-        let mut premise_values = PremiseValues::new();
-        let Node::Block(statements) = ast.node(root) else {
-            break;
-        };
-        for (statement_index, statement) in statements.iter().enumerate() {
-            let Node::Assign(targets, expressions) = ast.node(*statement) else {
-                continue;
-            };
-            for index in 0..targets.len() {
-                let Some(target) = targets.get(index) else {
-                    continue;
-                };
-                let Some(expression) = expressions.get(index) else {
-                    continue;
-                };
-                if !matches!(ast.node(*target), Node::Name(_))
-                    || !matches!(ast.node(*expression), Node::Num(_))
-                {
-                    continue;
-                }
-                let Some(bid) = res.node_bid.get(*target as usize).copied().flatten() else {
-                    continue;
-                };
-                if writes.get(bid as usize).copied().unwrap_or(0) == 1 {
-                    numeric_initializers.insert(bid, statement_index);
-                    if let Some(value) = super::literal_folding::literal_value(ast, *expression) {
-                        premise_values.insert(bid, value);
-                    }
-                }
-            }
-        }
-
-        let mut groups = Vec::new();
-        let mut group_indexes = HashMap::new();
-        inspect(
-            ast,
-            &analyzer,
-            &res,
-            &numeric_initializers,
-            &premise_values,
-            root,
-            false,
-            &mut groups,
-            &mut group_indexes,
-        );
-        groups.retain(|group| group.occurrences.len() >= 2);
-        groups.sort_by_key(|group| std::cmp::Reverse(group.estimate));
-        groups.truncate(32);
-
-        let baseline = measured(ast, root);
-        // Trials run on an origin-free clone of the round source: candidate
-        // construction writes origins for every occurrence rewrite, and the
-        // counts loop evaluates thousands of candidates that are all but one
-        // discarded. Sizes are origin-independent, so the winner is selected
-        // on trials and replayed once on the tracked source below.
-        let trial = storm_lua_syntax::ast_utils::clone_without_origins(ast);
-        let mut best: Option<(Group, usize, String, usize)> = None;
-        for group in groups {
-            for count in 2..=group.occurrences.len() {
-                considered += 1;
-                let mut serial = 0usize;
-                let mut carrier = format!("__stormmin_immutable_{serial}");
-                while used_names.contains(&carrier) {
-                    serial += 1;
-                    carrier = format!("__stormmin_immutable_{serial}");
-                }
-                let candidate = candidate_for_group(&trial, root, &group, count, &carrier);
-                let size = measured(&candidate, root);
-                if size < baseline && best.as_ref().is_none_or(|entry| size < entry.3) {
-                    best = Some((group.clone(), count, carrier, size));
-                }
-            }
-        }
-        let Some((group, count, carrier, _)) = best else {
+        let Some((group, count, carrier)) =
+            synthesize_immutable_carriers_round(ast, root, &res, &analyzer, &mut considered)
+        else {
             break;
         };
         // Replay the winning candidate in place on the tracked arena, so
@@ -656,6 +669,65 @@ pub fn synthesize_immutable_carriers_with_options(
                 format!("synthesized={synthesized}"),
                 format!("considered={considered}"),
             ])
+        },
+    }
+}
+
+pub(crate) fn synthesize_immutable_carriers_with_options_cached(
+    cache: &AnalysisCache<'_>,
+    aggressive: bool,
+    max_rounds: usize,
+) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    if !aggressive || max_rounds == 0 || !matches!(source.node(root), Node::Block(_)) {
+        return CachedPassOutcome::unchanged();
+    }
+    let mut considered = 0usize;
+    let Some((group, count, carrier)) = synthesize_immutable_carriers_round(
+        source,
+        root,
+        cache.resolution(),
+        cache.effects(),
+        &mut considered,
+    ) else {
+        return CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: if considered == 0 {
+                None
+            } else {
+                Some(vec![
+                    "synthesized=0".to_string(),
+                    format!("considered={considered}"),
+                ])
+            },
+        };
+    };
+    let original_size = measured(source, root);
+    let mut work = source.clone();
+    replay_group_on(&mut work, root, &group, count, &carrier);
+    let mut synthesized = 1usize;
+    for _ in 1..max_rounds {
+        let res = resolve(&work, root);
+        let analyzer = EffectAnalyzer::new(&work, &res, root, true);
+        let Some((g, c, car)) =
+            synthesize_immutable_carriers_round(&work, root, &res, &analyzer, &mut considered)
+        else {
+            break;
+        };
+        replay_group_on(&mut work, root, &g, c, &car);
+        synthesized += 1;
+    }
+    let after = measured(&work, root);
+    CachedPassOutcome::Replaced {
+        ast: work,
+        result: PassResult {
+            root,
+            saved: Some(original_size.saturating_sub(after) as u64),
+            details: Some(vec![
+                format!("synthesized={synthesized}"),
+                format!("considered={considered}"),
+            ]),
         },
     }
 }

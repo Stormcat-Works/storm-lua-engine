@@ -8,14 +8,18 @@
 //! instead of rebuilding the whole tree a second time.
 
 use std::cmp::Ordering;
+#[cfg(test)]
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::fxhash::FxHashMap;
 use crate::pass::PassResult;
 use crate::scope_rename::{scope_rename_fast_owned, ScopeRenameResult};
 use storm_lua_analysis::effects::EffectAnalyzer;
-use storm_lua_analysis::resolver::{resolve, Resolution};
-use storm_lua_syntax::ast::{Ast, Node, NodeId};
+use storm_lua_analysis::resolver::{
+    api_roots, reserved, resolve, Binding, BindingId, BindingKind, Resolution, ScopeId,
+};
+use storm_lua_syntax::ast::{Ast, Node, NodeId, SymbolId};
 use storm_lua_syntax::size::measure_size;
 
 struct Candidate {
@@ -47,23 +51,86 @@ fn is_write(resolution: &Resolution, node: NodeId) -> bool {
         .unwrap_or(false)
 }
 
+struct BuiltinSite {
+    node: NodeId,
+    key_id: u32,
+    scope: ScopeId,
+    leaf_bid: Option<BindingId>,
+    parent_site: Option<u32>,
+}
+
+fn builtin_leaf_bid(ast: &Ast, resolution: &Resolution, mut node: NodeId) -> Option<BindingId> {
+    loop {
+        match ast.node(node) {
+            Node::Name(_) => return resolution.node_bid.get(node as usize).copied().flatten(),
+            Node::Index(obj, _, _) => node = *obj,
+            _ => return None,
+        }
+    }
+}
+
+struct ScanOut {
+    members: Vec<(String, usize)>,
+    root_uses: Vec<(String, usize)>,
+    builtin_keys: Vec<String>,
+    key_index: FxHashMap<String, u32>,
+    node_builtin: Vec<u32>,
+    builtin_sites: Vec<BuiltinSite>,
+}
+
+impl ScanOut {
+    fn intern_key(&mut self, key: &str) -> u32 {
+        if let Some(&id) = self.key_index.get(key) {
+            return id;
+        }
+        let id = self.builtin_keys.len() as u32;
+        self.builtin_keys.push(key.to_string());
+        self.key_index.insert(key.to_string(), id);
+        id
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan(
     ast: &Ast,
     resolution: &Resolution,
     analyzer: &EffectAnalyzer<'_>,
     node: NodeId,
     parent: Option<(NodeId, &'static str)>,
-    members: &mut Vec<(String, usize)>,
-    root_uses: &mut Vec<(String, usize)>,
+    current_scope: ScopeId,
+    parent_site: Option<u32>,
+    out: &mut ScanOut,
 ) {
+    let node_scope = match ast.node(node) {
+        Node::Block(_) | Node::Function(..) => resolution
+            .node_scope_id
+            .get(node as usize)
+            .copied()
+            .flatten()
+            .unwrap_or(current_scope),
+        _ => current_scope,
+    };
     let builtin = (!is_write(resolution, node))
         .then(|| analyzer.resolve_builtin_reference(node))
         .flatten();
+    let mut next_parent_site = parent_site;
     if let Some(builtin) = builtin {
-        if builtin.contains('.') {
-            increment(members, builtin.clone());
-            let root = builtin.split('.').next().unwrap_or_default().to_string();
-            increment(root_uses, root);
+        let key_id = out.intern_key(&builtin);
+        out.node_builtin[node as usize] = key_id;
+        let site_idx = out.builtin_sites.len() as u32;
+        out.builtin_sites.push(BuiltinSite {
+            node,
+            key_id,
+            scope: node_scope,
+            leaf_bid: builtin_leaf_bid(ast, resolution, node),
+            parent_site,
+        });
+        next_parent_site = Some(site_idx);
+        if let Some(dot) = builtin.find('.') {
+            let root = &builtin[..dot];
+            out.intern_key(root);
+            increment(&mut out.members, builtin.clone());
+            increment(&mut out.root_uses, root.to_string());
         } else {
             let member_object = parent.is_some_and(|(parent_id, key)| {
                 if key != "obj" {
@@ -72,24 +139,39 @@ fn scan(
                 matches!(ast.node(parent_id), Node::Index(_, member, _) if matches!(ast.node(*member), Node::Str(_)))
             });
             if !member_object {
-                increment(root_uses, builtin);
+                increment(&mut out.root_uses, builtin);
             }
         }
     }
 
+    let repeat_cond = match ast.node(node) {
+        Node::Repeat(body, cond) => Some((*body, *cond)),
+        _ => None,
+    };
     storm_lua_syntax::ast_utils::for_each_child_key(ast, node, &mut |key, child| {
+        let child_scope = match repeat_cond {
+            Some((body, cond)) if child == cond => resolution
+                .node_scope_id
+                .get(body as usize)
+                .copied()
+                .flatten()
+                .unwrap_or(node_scope),
+            _ => node_scope,
+        };
         scan(
             ast,
             resolution,
             analyzer,
             child,
             Some((node, key)),
-            members,
-            root_uses,
+            child_scope,
+            next_parent_site,
+            out,
         );
     });
 }
 
+#[cfg(test)]
 fn clone_rewriting(
     target: &mut Ast,
     source: &Ast,
@@ -126,6 +208,7 @@ fn clone_rewriting(
     cloned
 }
 
+#[cfg(test)]
 fn alias_assignment(
     ast: &mut Ast,
     keys: &[String],
@@ -188,6 +271,7 @@ fn alias_assignment(
     assignment
 }
 
+#[cfg(test)]
 fn apply_alias_set(
     source: &Ast,
     root: NodeId,
@@ -254,6 +338,7 @@ fn apply_alias_set(
     (target, new_root)
 }
 
+#[cfg(test)]
 fn make_candidate(
     source: &Ast,
     root: NodeId,
@@ -315,7 +400,8 @@ fn make_candidate(
 /// with `make_candidate`, the same path already used for memoized
 /// sets. The identity is pinned by the
 /// `empty_candidate_length_equals_source_renamed_size` test.
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn measure_candidate(
     cache: &mut HashMap<Vec<String>, usize>,
     source: &Ast,
@@ -352,6 +438,716 @@ fn measure_candidate(
     );
     cache.insert(selected.to_vec(), candidate.len);
     (candidate.len, Some(candidate))
+}
+
+fn clone_rewriting_indexed(
+    target: &mut Ast,
+    source: &Ast,
+    node_builtin: &[u32],
+    key_to_sym: &[Option<SymbolId>],
+    node: NodeId,
+) -> NodeId {
+    let key_id = node_builtin[node as usize];
+    if key_id != u32::MAX {
+        if let Some(alias_sym) = key_to_sym[key_id as usize] {
+            let replacement = target.push(Node::Name(alias_sym));
+            target
+                .nodes
+                .derive_from(replacement, &source.nodes, node, "api-alias-optimization");
+            return replacement;
+        }
+    }
+    let (mapped, _) = storm_lua_syntax::ast_utils::map_children(source.node(node), &mut |child| {
+        clone_rewriting_indexed(target, source, node_builtin, key_to_sym, child)
+    });
+    let cloned = target.push(mapped);
+    target
+        .nodes
+        .derive_from_clone(cloned, &source.nodes, node, "api-alias-optimization");
+    cloned
+}
+
+fn alias_assignment_indexed(
+    ast: &mut Ast,
+    keys: &[u32],
+    builtin_keys: &[String],
+    key_index: &FxHashMap<String, u32>,
+    key_to_sym: &[Option<SymbolId>],
+    use_root_aliases: bool,
+    localize: bool,
+) -> NodeId {
+    let first_synthetic = ast.nodes.len();
+    let mut expressions = Vec::with_capacity(keys.len());
+    for &key_id in keys {
+        let key = &builtin_keys[key_id as usize];
+        if let Some(dot) = key.find('.') {
+            let part0 = &key[..dot];
+            let part1 = key.split('.').nth(1).unwrap_or("");
+            let object = if use_root_aliases {
+                if let Some(root_sym) = key_index
+                    .get(part0)
+                    .and_then(|&root_id| key_to_sym[root_id as usize])
+                {
+                    ast.push(Node::Name(root_sym))
+                } else {
+                    ast.name(part0)
+                }
+            } else {
+                ast.name(part0)
+            };
+            let mut quoted = String::with_capacity(part1.len() + 2);
+            quoted.push('"');
+            quoted.push_str(part1);
+            quoted.push('"');
+            let member = ast.str(&quoted);
+            expressions.push(ast.index(object, member, true));
+        } else {
+            expressions.push(ast.name(key));
+        }
+    }
+    let assignment = if localize {
+        #[expect(
+            clippy::expect_used,
+            reason = "keys is the ordered selection from the already constructed alias table"
+        )]
+        let names = keys
+            .iter()
+            .map(|&key_id| key_to_sym[key_id as usize].expect("alias exists"))
+            .collect::<Vec<_>>();
+        ast.push(Node::Local(names, expressions))
+    } else {
+        #[expect(
+            clippy::expect_used,
+            reason = "keys is the ordered selection from the already constructed alias table"
+        )]
+        let targets = keys
+            .iter()
+            .map(|&key_id| {
+                let sym = key_to_sym[key_id as usize].expect("alias exists");
+                ast.push(Node::Name(sym))
+            })
+            .collect::<Vec<_>>();
+        ast.assign(targets, expressions)
+    };
+    if ast.nodes.tracks_origins() {
+        for id in first_synthetic..ast.nodes.len() {
+            ast.nodes
+                .mark_synthetic(id as NodeId, "api-alias-definition");
+        }
+    }
+    assignment
+}
+
+fn apply_alias_set_indexed(
+    source: &Ast,
+    root: NodeId,
+    analysis: &ApiAliasAnalysis<'_>,
+    selected: &[u32],
+    localize: bool,
+) -> (Ast, NodeId) {
+    let mut target = storm_lua_syntax::ast_utils::inherit_ast(source);
+    let mut key_to_sym = vec![None; analysis.builtin_keys.len()];
+    for (index, &key_id) in selected.iter().enumerate() {
+        let symbol = target.strings.fresh(&format!("__api{index}"));
+        key_to_sym[key_id as usize] = Some(symbol);
+    }
+    let body_root = clone_rewriting_indexed(
+        &mut target,
+        source,
+        &analysis.node_builtin,
+        &key_to_sym,
+        root,
+    );
+    if selected.is_empty() {
+        return (target, body_root);
+    }
+    let Node::Block(body_statements) = target.node(body_root).clone() else {
+        return (target, body_root);
+    };
+
+    let mut root_aliases = Vec::new();
+    let mut member_aliases = Vec::new();
+    for &key_id in selected {
+        if analysis.builtin_keys[key_id as usize].contains('.') {
+            member_aliases.push(key_id);
+        } else {
+            root_aliases.push(key_id);
+        }
+    }
+    let mut definitions = Vec::with_capacity(2 + body_statements.len());
+    if !root_aliases.is_empty() {
+        definitions.push(alias_assignment_indexed(
+            &mut target,
+            &root_aliases,
+            &analysis.builtin_keys,
+            &analysis.key_index,
+            &key_to_sym,
+            false,
+            localize,
+        ));
+    }
+    if !member_aliases.is_empty() {
+        definitions.push(alias_assignment_indexed(
+            &mut target,
+            &member_aliases,
+            &analysis.builtin_keys,
+            &analysis.key_index,
+            &key_to_sym,
+            true,
+            localize,
+        ));
+    }
+    definitions.extend(body_statements);
+    let new_root = target.block(definitions);
+    target
+        .nodes
+        .derive_from(new_root, &source.nodes, root, "api-alias-optimization");
+    (target, new_root)
+}
+
+fn clone_resolution(res: &Resolution) -> Resolution {
+    Resolution {
+        bindings: res.bindings.clone(),
+        scopes: res.scopes.clone(),
+        globals: res.globals.clone(),
+        node_scope_id: res.node_scope_id.clone(),
+        node_bid: res.node_bid.clone(),
+        node_bids: res.node_bids.clone(),
+        node_write: res.node_write.clone(),
+        binding_write_counts: res.binding_write_counts.clone(),
+    }
+}
+
+fn ast_has_shared_nodes(ast: &Ast, root: NodeId) -> bool {
+    let mut seen = vec![false; ast.nodes.len()];
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if let Some(slot) = seen.get_mut(id as usize) {
+            if *slot {
+                return true;
+            }
+            *slot = true;
+        }
+        storm_lua_syntax::ast_utils::for_each_child(ast, id, &mut |child| {
+            stack.push(child);
+        });
+    }
+    false
+}
+
+struct IncrementalCostCache {
+    rename_cache: crate::scope_rename::RenameTrialCache,
+    base_len: usize,
+    changed_scopes: Vec<ScopeId>,
+}
+
+impl IncrementalCostCache {
+    fn new(source: &Ast, root: NodeId, base_res: &Resolution) -> Self {
+        let mut rename_cache = crate::scope_rename::RenameTrialCache::new(base_res);
+        let base_len = rename_cache.measure_renamed_size(source, base_res, root, &[]);
+        Self {
+            rename_cache,
+            base_len,
+            changed_scopes: Vec::new(),
+        }
+    }
+}
+
+struct TrialScratch {
+    ast: Ast,
+    source_nodes_len: usize,
+    has_shared_nodes: bool,
+    incremental: Option<IncrementalCostCache>,
+    root_body_stmts: Option<Vec<NodeId>>,
+    res: Resolution,
+    base_bindings_len: usize,
+    base_globals_len: usize,
+    base_scope0_bindings: Vec<BindingId>,
+    base_scope0_refs_len: usize,
+    global_lookup: FxHashMap<SymbolId, BindingId>,
+    alias_syms: Vec<SymbolId>,
+    key_to_sym: Vec<Option<SymbolId>>,
+    key_to_bid: Vec<Option<BindingId>>,
+    site_replaced: Vec<bool>,
+    patched_sites: Vec<NodeId>,
+    patched_site_bids: Vec<(NodeId, Option<BindingId>)>,
+    dec_freqs: Vec<BindingId>,
+    inc_freqs: Vec<BindingId>,
+    added_globals: Vec<SymbolId>,
+    removed_refs: Vec<(ScopeId, BindingId)>,
+    pending_added_refs: Vec<(ScopeId, BindingId)>,
+    new_local_bids: Vec<BindingId>,
+    root_aliases: Vec<u32>,
+    member_aliases: Vec<u32>,
+}
+
+impl TrialScratch {
+    fn new(source: &Ast, root: NodeId, analysis: &ApiAliasAnalysis<'_>) -> Self {
+        let ast = source.clone();
+        let source_nodes_len = ast.nodes.len();
+        let root_body_stmts = match ast.node(root) {
+            Node::Block(stmts) => Some(stmts.clone()),
+            _ => None,
+        };
+        let res = clone_resolution(analysis.resolution);
+        let base_bindings_len = res.bindings.len();
+        let base_globals_len = res.globals.len();
+        let base_scope0_bindings = res.scopes[0].bindings.clone();
+        let base_scope0_refs_len = res.scopes[0].refs.len();
+        let mut global_lookup =
+            FxHashMap::with_capacity_and_hasher(res.globals.len() + 16, Default::default());
+        for &(sym, bid) in &res.globals {
+            global_lookup.insert(sym, bid);
+        }
+        let num_keys = analysis.builtin_keys.len();
+        let num_sites = analysis.builtin_sites.len();
+        let has_shared_nodes = ast_has_shared_nodes(source, root);
+        let incremental = if !has_shared_nodes {
+            Some(IncrementalCostCache::new(&ast, root, &res))
+        } else {
+            None
+        };
+        Self {
+            ast,
+            source_nodes_len,
+            has_shared_nodes,
+            incremental,
+            root_body_stmts,
+            res,
+            base_bindings_len,
+            base_globals_len,
+            base_scope0_bindings,
+            base_scope0_refs_len,
+            global_lookup,
+            alias_syms: Vec::new(),
+            key_to_sym: vec![None; num_keys],
+            key_to_bid: vec![None; num_keys],
+            site_replaced: vec![false; num_sites],
+            patched_sites: Vec::new(),
+            patched_site_bids: Vec::new(),
+            dec_freqs: Vec::new(),
+            inc_freqs: Vec::new(),
+            added_globals: Vec::new(),
+            removed_refs: Vec::new(),
+            pending_added_refs: Vec::new(),
+            new_local_bids: Vec::new(),
+            root_aliases: Vec::new(),
+            member_aliases: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn lookup_or_insert_global(&mut self, sym: SymbolId) -> BindingId {
+        if let Some(&bid) = self.global_lookup.get(&sym) {
+            return bid;
+        }
+        let bid = self.res.bindings.len() as BindingId;
+        let name = self.ast.strings.get(sym);
+        let fixed = reserved(name) || api_roots(name);
+        self.res.bindings.push(Binding {
+            name: sym,
+            kind: BindingKind::Global,
+            scope: 0,
+            fixed,
+            decl: 0,
+            last: 0,
+            freq: 0,
+            group: 0,
+            function_node: None,
+            decl_node: None,
+        });
+        self.res.binding_write_counts.push(0);
+        self.res.globals.push((sym, bid));
+        self.res.scopes[0].bindings.push(bid);
+        self.global_lookup.insert(sym, bid);
+        self.added_globals.push(sym);
+        bid
+    }
+
+    #[inline]
+    fn record_root_read(&mut self, node: NodeId, bid: BindingId) {
+        let idx = node as usize;
+        if self.res.node_bid.len() <= idx {
+            self.res.node_bid.resize(idx + 1, None);
+        }
+        self.res.node_bid[idx] = Some(bid);
+        self.res.bindings[bid as usize].freq += 1;
+        if (bid as usize) < self.base_bindings_len {
+            self.inc_freqs.push(bid);
+        }
+        self.res.scopes[0].refs.push(bid);
+    }
+
+    fn emit_alias_stmt_with_res(
+        &mut self,
+        keys: &[u32],
+        analysis: &ApiAliasAnalysis<'_>,
+        use_root_aliases: bool,
+        localize: bool,
+    ) -> NodeId {
+        let mut expressions = Vec::with_capacity(keys.len());
+        for &key_id in keys {
+            let key = &analysis.builtin_keys[key_id as usize];
+            if let Some(dot) = key.find('.') {
+                let part0 = &key[..dot];
+                let part1 = key.split('.').nth(1).unwrap_or("");
+                let (object, obj_bid) = if use_root_aliases {
+                    if let Some((root_sym, root_bid)) =
+                        analysis.key_index.get(part0).and_then(|&root_id| {
+                            Some((
+                                self.key_to_sym[root_id as usize]?,
+                                self.key_to_bid[root_id as usize]?,
+                            ))
+                        })
+                    {
+                        (self.ast.push(Node::Name(root_sym)), root_bid)
+                    } else {
+                        let sym = self.ast.strings.intern(part0);
+                        let bid = self.lookup_or_insert_global(sym);
+                        (self.ast.push(Node::Name(sym)), bid)
+                    }
+                } else {
+                    let sym = self.ast.strings.intern(part0);
+                    let bid = self.lookup_or_insert_global(sym);
+                    (self.ast.push(Node::Name(sym)), bid)
+                };
+                self.record_root_read(object, obj_bid);
+                let mut quoted = String::with_capacity(part1.len() + 2);
+                quoted.push('"');
+                quoted.push_str(part1);
+                quoted.push('"');
+                let member = self.ast.str(&quoted);
+                expressions.push(self.ast.index(object, member, true));
+            } else {
+                let sym = self.ast.strings.intern(key);
+                let bid = self.lookup_or_insert_global(sym);
+                let node = self.ast.push(Node::Name(sym));
+                self.record_root_read(node, bid);
+                expressions.push(node);
+            }
+        }
+        if localize {
+            #[expect(
+                clippy::expect_used,
+                reason = "keys is the ordered selection from the already constructed alias table"
+            )]
+            let names = keys
+                .iter()
+                .map(|&key_id| self.key_to_sym[key_id as usize].expect("alias exists"))
+                .collect::<Vec<_>>();
+            let stmt = self.ast.push(Node::Local(names, expressions));
+            let mut stmt_bids = Vec::with_capacity(keys.len());
+            for &key_id in keys {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "keys is the ordered selection from the already constructed alias table"
+                )]
+                let sym = self.key_to_sym[key_id as usize].expect("alias exists");
+                let bid = self.res.bindings.len() as BindingId;
+                self.res.bindings.push(Binding {
+                    name: sym,
+                    kind: BindingKind::Local,
+                    scope: 0,
+                    fixed: false,
+                    decl: 0,
+                    last: 0,
+                    freq: 0,
+                    group: 0,
+                    function_node: None,
+                    decl_node: Some(stmt),
+                });
+                self.res.binding_write_counts.push(0);
+                self.key_to_bid[key_id as usize] = Some(bid);
+                stmt_bids.push(bid);
+                self.new_local_bids.push(bid);
+            }
+            let stmt_idx = stmt as usize;
+            if self.res.node_bids.len() <= stmt_idx {
+                self.res.node_bids.resize_with(stmt_idx + 1, Vec::new);
+            }
+            self.res.node_bids[stmt_idx] = stmt_bids;
+            stmt
+        } else {
+            let mut targets = Vec::with_capacity(keys.len());
+            for &key_id in keys {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "keys is the ordered selection from the already constructed alias table"
+                )]
+                let sym = self.key_to_sym[key_id as usize].expect("alias exists");
+                let target = self.ast.push(Node::Name(sym));
+                let bid = self.res.bindings.len() as BindingId;
+                self.res.bindings.push(Binding {
+                    name: sym,
+                    kind: BindingKind::Global,
+                    scope: 0,
+                    fixed: false,
+                    decl: 0,
+                    last: 0,
+                    freq: 1,
+                    group: 0,
+                    function_node: None,
+                    decl_node: None,
+                });
+                self.res.binding_write_counts.push(1);
+                self.res.globals.push((sym, bid));
+                self.res.scopes[0].bindings.push(bid);
+                self.res.scopes[0].refs.push(bid);
+                self.global_lookup.insert(sym, bid);
+                self.added_globals.push(sym);
+                let target_idx = target as usize;
+                if self.res.node_bid.len() <= target_idx {
+                    self.res.node_bid.resize(target_idx + 1, None);
+                }
+                self.res.node_bid[target_idx] = Some(bid);
+                self.key_to_bid[key_id as usize] = Some(bid);
+                targets.push(target);
+            }
+            self.ast.assign(targets, expressions)
+        }
+    }
+
+    fn measure(
+        &mut self,
+        source: &Ast,
+        root: NodeId,
+        analysis: &ApiAliasAnalysis<'_>,
+        selected: &[u32],
+        localize: bool,
+    ) -> usize {
+        if self.has_shared_nodes {
+            let (trial_ast, trial_root) =
+                apply_alias_set_indexed(source, root, analysis, selected, localize);
+            return crate::scope_rename::measure_renamed_size_unmemoized(&trial_ast, trial_root);
+        }
+        if selected.is_empty() {
+            if let Some(inc) = self.incremental.as_ref() {
+                return inc.base_len;
+            }
+        }
+        while self.alias_syms.len() < selected.len() {
+            let index = self.alias_syms.len();
+            let sym = self.ast.strings.fresh(&format!("__api{index}"));
+            self.alias_syms.push(sym);
+        }
+        self.key_to_sym.fill(None);
+        self.key_to_bid.fill(None);
+        for (index, &key_id) in selected.iter().enumerate() {
+            self.key_to_sym[key_id as usize] = Some(self.alias_syms[index]);
+        }
+
+        let Some(body_stmts) = self.root_body_stmts.take() else {
+            self.patched_sites.clear();
+            for site in &analysis.builtin_sites {
+                if let Some(sym) = self.key_to_sym[site.key_id as usize] {
+                    self.ast.nodes[site.node as usize] = Node::Name(sym);
+                    self.patched_sites.push(site.node);
+                }
+            }
+            let len = crate::scope_rename::measure_renamed_size_unmemoized(&self.ast, root);
+            self.ast.nodes.truncate(self.source_nodes_len);
+            for &site_id in &self.patched_sites {
+                self.ast.nodes[site_id as usize] = source.nodes[site_id as usize].clone();
+            }
+            return len;
+        };
+
+        self.root_aliases.clear();
+        self.member_aliases.clear();
+        for &key_id in selected {
+            if analysis.builtin_keys[key_id as usize].contains('.') {
+                self.member_aliases.push(key_id);
+            } else {
+                self.root_aliases.push(key_id);
+            }
+        }
+        self.new_local_bids.clear();
+        self.patched_sites.clear();
+        self.patched_site_bids.clear();
+        self.dec_freqs.clear();
+        self.inc_freqs.clear();
+        self.added_globals.clear();
+        self.removed_refs.clear();
+        self.pending_added_refs.clear();
+
+        let mut definitions = Vec::with_capacity(2 + body_stmts.len());
+        if !self.root_aliases.is_empty() {
+            let root_aliases = std::mem::take(&mut self.root_aliases);
+            let stmt = self.emit_alias_stmt_with_res(&root_aliases, analysis, false, localize);
+            self.root_aliases = root_aliases;
+            definitions.push(stmt);
+        }
+        if !self.member_aliases.is_empty() {
+            let member_aliases = std::mem::take(&mut self.member_aliases);
+            let stmt = self.emit_alias_stmt_with_res(&member_aliases, analysis, true, localize);
+            self.member_aliases = member_aliases;
+            definitions.push(stmt);
+        }
+        definitions.extend_from_slice(&body_stmts);
+        let trial_root = self.ast.block(definitions);
+        self.root_body_stmts = Some(body_stmts);
+
+        if localize {
+            // Preserve exact stable-sort tie-breaking order in `rename_top_locals`:
+            // prepended alias locals come before existing scope-0 bindings.
+            let extra_globals_start = self.base_scope0_bindings.len();
+            let extra_globals: Vec<BindingId> =
+                self.res.scopes[0].bindings[extra_globals_start..].to_vec();
+            self.res.scopes[0].bindings.clear();
+            self.res.scopes[0]
+                .bindings
+                .extend_from_slice(&self.new_local_bids);
+            self.res.scopes[0]
+                .bindings
+                .extend_from_slice(&self.base_scope0_bindings);
+            self.res.scopes[0]
+                .bindings
+                .extend_from_slice(&extra_globals);
+        }
+
+        let nodes_len = self.ast.nodes.len();
+        if self.res.node_bid.len() < nodes_len {
+            self.res.node_bid.resize(nodes_len, None);
+        }
+        if self.res.node_bids.len() < nodes_len {
+            self.res.node_bids.resize_with(nodes_len, Vec::new);
+        }
+
+        self.site_replaced.fill(false);
+        let mut fallback_unmemoized = false;
+        for (idx, site) in analysis.builtin_sites.iter().enumerate() {
+            if site
+                .parent_site
+                .is_some_and(|parent| self.site_replaced[parent as usize])
+            {
+                self.site_replaced[idx] = true;
+                continue;
+            }
+            if let Some(sym) = self.key_to_sym[site.key_id as usize] {
+                self.site_replaced[idx] = true;
+                self.ast.nodes[site.node as usize] = Node::Name(sym);
+                self.patched_sites.push(site.node);
+                let (Some(leaf_bid), Some(alias_bid)) =
+                    (site.leaf_bid, self.key_to_bid[site.key_id as usize])
+                else {
+                    fallback_unmemoized = true;
+                    continue;
+                };
+                if self.res.bindings[leaf_bid as usize].scope != 0
+                    || self.res.bindings[leaf_bid as usize].freq == 0
+                {
+                    fallback_unmemoized = true;
+                    continue;
+                }
+                self.patched_site_bids
+                    .push((site.node, self.res.node_bid[site.node as usize]));
+                self.res.node_bid[site.node as usize] = Some(alias_bid);
+                self.res.bindings[leaf_bid as usize].freq -= 1;
+                self.dec_freqs.push(leaf_bid);
+                self.res.bindings[alias_bid as usize].freq += 1;
+                if site.scope > 0 {
+                    let refs = &mut self.res.scopes[site.scope as usize].refs;
+                    if let Some(pos) = refs.iter().rposition(|&b| b == leaf_bid) {
+                        refs.swap_remove(pos);
+                        self.removed_refs.push((site.scope, leaf_bid));
+                    }
+                    self.pending_added_refs.push((site.scope, alias_bid));
+                }
+            }
+        }
+        for &(sid, alias_bid) in &self.pending_added_refs {
+            self.res.scopes[sid as usize].refs.push(alias_bid);
+        }
+
+        let len = if fallback_unmemoized {
+            crate::scope_rename::measure_renamed_size_unmemoized(&self.ast, trial_root)
+        } else if let Some(inc) = self.incremental.as_mut() {
+            inc.changed_scopes.clear();
+            inc.changed_scopes.push(0);
+            for &(sid, _) in &self.removed_refs {
+                inc.changed_scopes.push(sid);
+            }
+            for &(sid, _) in &self.pending_added_refs {
+                inc.changed_scopes.push(sid);
+            }
+            inc.rename_cache.measure_renamed_size(
+                &self.ast,
+                &self.res,
+                trial_root,
+                &inc.changed_scopes,
+            )
+        } else {
+            crate::scope_rename::measure_renamed_size_with_resolution(
+                &self.ast, &self.res, trial_root,
+            )
+        };
+
+        // Restore AST and Resolution to exact baseline state.
+        self.ast.nodes.truncate(self.source_nodes_len);
+        for &site_id in &self.patched_sites {
+            self.ast.nodes[site_id as usize] = source.nodes[site_id as usize].clone();
+        }
+        self.res.node_bid.truncate(self.source_nodes_len);
+        self.res.node_bids.truncate(self.source_nodes_len);
+        for (site_id, old_bid) in self.patched_site_bids.drain(..).rev() {
+            self.res.node_bid[site_id as usize] = old_bid;
+        }
+        for bid in self.dec_freqs.drain(..) {
+            self.res.bindings[bid as usize].freq += 1;
+        }
+        for bid in self.inc_freqs.drain(..) {
+            self.res.bindings[bid as usize].freq -= 1;
+        }
+        self.res.bindings.truncate(self.base_bindings_len);
+        self.res
+            .binding_write_counts
+            .truncate(self.base_bindings_len);
+        self.res.globals.truncate(self.base_globals_len);
+        for sym in self.added_globals.drain(..) {
+            self.global_lookup.remove(&sym);
+        }
+        self.res.scopes[0].bindings.clear();
+        self.res.scopes[0]
+            .bindings
+            .extend_from_slice(&self.base_scope0_bindings);
+        self.res.scopes[0].refs.truncate(self.base_scope0_refs_len);
+        for (sid, _) in self.pending_added_refs.drain(..).rev() {
+            self.res.scopes[sid as usize].refs.pop();
+        }
+        for (sid, old_bid) in self.removed_refs.drain(..) {
+            self.res.scopes[sid as usize].refs.push(old_bid);
+        }
+        len
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_candidate_fast(
+    cache: &mut FxHashMap<Vec<u32>, usize>,
+    scratch: &mut Option<TrialScratch>,
+    source: &Ast,
+    root: NodeId,
+    analysis: &ApiAliasAnalysis<'_>,
+    selected: &[u32],
+    localize: bool,
+    chunk_locals: usize,
+) -> usize {
+    if let Some(&len) = cache.get(selected) {
+        return len;
+    }
+    if selected.is_empty() {
+        let len = crate::scope_rename::measure_renamed_size(source, root);
+        cache.insert(Vec::new(), len);
+        return len;
+    }
+    if localize && chunk_locals + selected.len() > super::single_member_cache::MAX_LOCALS {
+        cache.insert(selected.to_vec(), usize::MAX);
+        return usize::MAX;
+    }
+    let trial = scratch.get_or_insert_with(|| TrialScratch::new(source, root, analysis));
+    let len = trial.measure(source, root, analysis, selected, localize);
+    cache.insert(selected.to_vec(), len);
+    len
 }
 
 fn collect_subtree_nodes(target: &Ast, node: NodeId, out: &mut Vec<NodeId>) {
@@ -531,6 +1327,10 @@ pub struct ApiAliasAnalysis<'a> {
     analyzer: EffectAnalyzer<'a>,
     members: Vec<(String, usize)>,
     root_uses: Vec<(String, usize)>,
+    builtin_keys: Vec<String>,
+    key_index: FxHashMap<String, u32>,
+    node_builtin: Vec<u32>,
+    builtin_sites: Vec<BuiltinSite>,
 }
 
 impl<'a> ApiAliasAnalysis<'a> {
@@ -538,23 +1338,25 @@ impl<'a> ApiAliasAnalysis<'a> {
     /// (see [`storm_lua_syntax::ast_utils::clone_without_origins`]).
     pub fn new(source: &'a Ast, resolution: &'a Resolution, root: NodeId) -> Self {
         let analyzer = EffectAnalyzer::new(source, resolution, root, true);
-        let mut members = Vec::new();
-        let mut root_uses = Vec::new();
-        scan(
-            source,
-            resolution,
-            &analyzer,
-            root,
-            None,
-            &mut members,
-            &mut root_uses,
-        );
+        let mut out = ScanOut {
+            members: Vec::new(),
+            root_uses: Vec::new(),
+            builtin_keys: Vec::new(),
+            key_index: FxHashMap::default(),
+            node_builtin: vec![u32::MAX; source.nodes.len()],
+            builtin_sites: Vec::new(),
+        };
+        scan(source, resolution, &analyzer, root, None, 0, None, &mut out);
         Self {
             source,
             resolution,
             analyzer,
-            members,
-            root_uses,
+            members: out.members,
+            root_uses: out.root_uses,
+            builtin_keys: out.builtin_keys,
+            key_index: out.key_index,
+            node_builtin: out.node_builtin,
+            builtin_sites: out.builtin_sites,
         }
     }
 }
@@ -607,15 +1409,21 @@ fn run_with_analysis(
     let members = &analysis.members;
     let root_uses = &analysis.root_uses;
 
-    let mut selected = Vec::new();
+    let mut selected_ids = Vec::<u32>::new();
     for (key, count) in members {
         if profitable(key, *count) {
-            selected.push(key.clone());
+            if let Some(&id) = analysis.key_index.get(key) {
+                selected_ids.push(id);
+            }
         }
     }
     for (key, count) in root_uses {
-        if profitable(key, *count) && !contains(&selected, key) {
-            selected.push(key.clone());
+        if profitable(key, *count) {
+            if let Some(&id) = analysis.key_index.get(key) {
+                if !selected_ids.contains(&id) {
+                    selected_ids.push(id);
+                }
+            }
         }
     }
 
@@ -633,14 +1441,15 @@ fn run_with_analysis(
         0
     };
 
-    let mut lens: HashMap<Vec<String>, usize> = HashMap::new();
-    let (mut best_len, mut best) = measure_candidate(
+    let mut lens: FxHashMap<Vec<u32>, usize> = FxHashMap::default();
+    let mut scratch: Option<TrialScratch> = None;
+    let mut best_len = measure_candidate_fast(
         &mut lens,
+        &mut scratch,
         source,
         root,
-        resolution,
-        analyzer,
-        &selected,
+        analysis,
+        &selected_ids,
         localize,
         chunk_locals,
     );
@@ -650,117 +1459,96 @@ fn run_with_analysis(
             break;
         }
         changed = false;
-        for key in selected.clone() {
-            let trial = selected
+        let snapshot = selected_ids.clone();
+        for key_id in snapshot {
+            let trial = selected_ids
                 .iter()
-                .filter(|current| **current != key)
-                .cloned()
+                .copied()
+                .filter(|&current| current != key_id)
                 .collect::<Vec<_>>();
-            let (len, candidate) = measure_candidate(
+            let len = measure_candidate_fast(
                 &mut lens,
+                &mut scratch,
                 source,
                 root,
-                resolution,
-                analyzer,
+                analysis,
                 &trial,
                 localize,
                 chunk_locals,
             );
             if len <= best_len {
-                best = Some(candidate.unwrap_or_else(|| {
-                    make_candidate(
-                        source,
-                        root,
-                        resolution,
-                        analyzer,
-                        &trial,
-                        localize,
-                        chunk_locals,
-                    )
-                }));
                 best_len = len;
-                selected = trial;
+                selected_ids = trial;
                 changed = true;
             }
         }
 
         let mut excluded = members
             .iter()
-            .map(|(key, _)| key.clone())
-            .chain(root_uses.iter().map(|(key, _)| key.clone()))
-            .filter(|key| !contains(&selected, key))
+            .map(|(key, _)| analysis.key_index[key])
+            .chain(root_uses.iter().map(|(key, _)| analysis.key_index[key]))
+            .filter(|id| !selected_ids.contains(id))
             .collect::<Vec<_>>();
-        excluded.sort_by(|left, right| {
-            let left_count = count_for(members, left).max(count_for(root_uses, left));
-            let right_count = count_for(members, right).max(count_for(root_uses, right));
+        excluded.sort_by(|&left, &right| {
+            let left_key = &analysis.builtin_keys[left as usize];
+            let right_key = &analysis.builtin_keys[right as usize];
+            let left_count = count_for(members, left_key).max(count_for(root_uses, left_key));
+            let right_count = count_for(members, right_key).max(count_for(root_uses, right_key));
             right_count.cmp(&left_count).then(Ordering::Equal)
         });
         excluded.truncate(8);
-        for key in excluded {
-            let mut trial = selected.clone();
-            trial.push(key.clone());
-            let (len, candidate) = measure_candidate(
+        for key_id in excluded {
+            let mut trial = selected_ids.clone();
+            trial.push(key_id);
+            let len = measure_candidate_fast(
                 &mut lens,
+                &mut scratch,
                 source,
                 root,
-                resolution,
-                analyzer,
+                analysis,
                 &trial,
                 localize,
                 chunk_locals,
             );
             if len < best_len {
-                best = Some(candidate.unwrap_or_else(|| {
-                    make_candidate(
-                        source,
-                        root,
-                        resolution,
-                        analyzer,
-                        &trial,
-                        localize,
-                        chunk_locals,
-                    )
-                }));
                 best_len = len;
-                selected.push(key);
+                selected_ids.push(key_id);
                 changed = true;
             }
         }
     }
 
-    let (none_len, none) = measure_candidate(
+    let none_len = measure_candidate_fast(
         &mut lens,
+        &mut scratch,
         source,
         root,
-        resolution,
-        analyzer,
+        analysis,
         &[],
         localize,
         chunk_locals,
     );
     if none_len < best_len {
-        selected.clear();
-        best = none;
+        selected_ids.clear();
         best_len = none_len;
     }
-    // `best` is `None` only for a budget-infeasible incumbent measured
-    // without construction; the empty set is always feasible and
-    // strictly shorter than an infeasible length, so it has already
-    // replaced any such incumbent above. Reconstruct defensively
-    // rather than rely on that argument at the use site.
-    let mut best = match best {
-        Some(candidate) => candidate,
-        None => make_candidate(
-            source,
-            root,
-            resolution,
-            analyzer,
-            &selected,
-            localize,
-            chunk_locals,
-        ),
+
+    let selected = selected_ids
+        .iter()
+        .map(|&id| analysis.builtin_keys[id as usize].clone())
+        .collect::<Vec<_>>();
+    let (best_ast, best_root) =
+        apply_alias_set_indexed(source, root, analysis, &selected_ids, localize);
+    let best_len = if selected_ids.is_empty() && ast_has_shared_nodes(source, root) {
+        crate::scope_rename::measure_renamed_size_unmemoized(&best_ast, best_root)
+    } else {
+        best_len
     };
-    debug_assert_eq!(best.len, best_len);
+    let mut best = Candidate {
+        ast: best_ast,
+        root: best_root,
+        len: best_len,
+    };
 
     if ast.nodes.tracks_origins() {
         // Selection used the same immutable syntax/IDs. Transfer origins onto
@@ -1166,17 +1954,26 @@ mod trial_provenance_tests {
         };
         let resolution = resolve(&source, root);
         let analyzer = EffectAnalyzer::new(&source, &resolution, root, true);
-        let mut members = Vec::new();
-        let mut root_uses = Vec::new();
+        let mut scan_out = ScanOut {
+            members: Vec::new(),
+            root_uses: Vec::new(),
+            builtin_keys: Vec::new(),
+            key_index: FxHashMap::default(),
+            node_builtin: vec![u32::MAX; source.nodes.len()],
+            builtin_sites: Vec::new(),
+        };
         scan(
             &source,
             &resolution,
             &analyzer,
             root,
             None,
-            &mut members,
-            &mut root_uses,
+            0,
+            None,
+            &mut scan_out,
         );
+        let members = scan_out.members;
+        let root_uses = scan_out.root_uses;
 
         let mut selected = Vec::new();
         for (key, count) in &members {
@@ -1348,6 +2145,50 @@ mod trial_provenance_tests {
                     .unknown_bytes(),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn trial_scratch_incremental_resolution_matches_unmemoized_exactly() {
+        let cases = [
+            "function onTick() local a=math.sin(1)+math.sin(2)+math.cos(3)+math.cos(4)+math.abs(5) output.setNumber(1,a) output.setNumber(2,a) output.setBool(1,true) end",
+            "local t1,t2=1,2 function onTick() local x=math.sin(t1)+math.sin(t2) local y=math.cos(x) output.setNumber(1,y) output.setNumber(2,x) end",
+            "local __api0=7 function onTick() local a=__api0 output.setNumber(1,a) output.setNumber(2,a) output.setBool(1,true) output.setBool(2,false) end",
+            "local m=math function onTick() local s=m.sin(1)+m.sin(2)+m.cos(3) output.setNumber(1,s) end",
+            "function onTick() local i=0 repeat local v=math.sin(i)+math.cos(i) i=i+1 until math.abs(v)<1 output.setNumber(1,i) end",
+            "function onTick() local s=0 for i=1,math.floor(10) do local k=math.sin(i) s=s+k end output.setNumber(1,s) end",
+            "function onDraw() local w=screen.getWidth() screen.drawRectF(0,0,w,w) screen.drawRectF(1,1,w,w) screen.drawText(1,1,'a') screen.drawText(2,2,'b') end",
+        ];
+        for source in cases {
+            let (ast, root) = storm_lua_syntax::parser::parse_source(source).unwrap();
+            let resolution = resolve(&ast, root);
+            let analysis = ApiAliasAnalysis::new(&ast, &resolution, root);
+            let mut scratch = TrialScratch::new(&ast, root, &analysis);
+            let num_keys = analysis.builtin_keys.len() as u32;
+            let mut subsets: Vec<Vec<u32>> = Vec::new();
+            for k in 0..num_keys {
+                subsets.push(vec![k]);
+            }
+            if num_keys >= 2 {
+                subsets.push((0..num_keys).collect());
+                subsets.push((0..num_keys).rev().collect());
+                subsets.push(vec![0, num_keys - 1]);
+            }
+            for localize in [false, true] {
+                for selected in &subsets {
+                    let incremental = scratch.measure(&ast, root, &analysis, selected, localize);
+                    let (expected_ast, expected_root) =
+                        apply_alias_set_indexed(&ast, root, &analysis, selected, localize);
+                    let expected = crate::scope_rename::measure_renamed_size_unmemoized(
+                        &expected_ast,
+                        expected_root,
+                    );
+                    assert_eq!(
+                        incremental, expected,
+                        "mismatch for localize={localize}, selected={selected:?}, source={source}"
+                    );
+                }
+            }
         }
     }
 }

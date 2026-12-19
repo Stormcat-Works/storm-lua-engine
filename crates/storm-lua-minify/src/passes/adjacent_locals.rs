@@ -10,6 +10,16 @@ use storm_lua_syntax::ast::{Ast, Node, NodeId};
 use storm_lua_syntax::size::measure_size;
 
 pub fn pack_adjacent_locals(ast: &mut Ast, root: NodeId, rename: bool) -> PassResult {
+    pack_adjacent_locals_with_cache(ast, root, rename, None, None)
+}
+
+pub(crate) fn pack_adjacent_locals_with_cache(
+    ast: &mut Ast,
+    root: NodeId,
+    rename: bool,
+    cached_res: Option<&storm_lua_analysis::resolver::Resolution>,
+    cached_closed_key_space: Option<bool>,
+) -> PassResult {
     let unchanged = || PassResult {
         root,
         saved: Some(0),
@@ -39,11 +49,23 @@ pub fn pack_adjacent_locals(ast: &mut Ast, root: NodeId, rename: bool) -> PassRe
     if blocks.is_empty()
         || unsafe_scope
         || local_count > 150
-        || !super::closed_fields::has_closed_key_space(ast, root)
+        || cached_closed_key_space == Some(false)
     {
         return unchanged();
     }
-    let res = resolve(ast, root);
+    let owned_res;
+    let res = match cached_res {
+        Some(res) => res,
+        None => {
+            owned_res = resolve(ast, root);
+            &owned_res
+        }
+    };
+    if cached_closed_key_space.is_none()
+        && !super::closed_fields::has_closed_key_space_with_resolution(ast, res, root)
+    {
+        return unchanged();
+    }
     let mut target = ast.clone();
     let mut merged = 0;
     for block in blocks {

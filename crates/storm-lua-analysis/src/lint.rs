@@ -70,6 +70,35 @@ pub fn lint_module_component(
     )
 }
 
+pub(crate) fn collect_written_global_names_into(
+    analysis: &ModuleAnalysis,
+    resolution: &crate::resolver::Resolution,
+    names: &mut HashSet<String>,
+) {
+    for &(symbol, bid) in &resolution.globals {
+        if resolution.binding_write_counts[bid as usize] > 0 {
+            names.insert(analysis.ast.strings.get(symbol).to_string());
+        }
+    }
+}
+
+pub(crate) fn lint_module_with_resolution(
+    key: &str,
+    analysis: &ModuleAnalysis,
+    resolution: &crate::resolver::Resolution,
+    written_globals: &HashSet<String>,
+    ambient_roots: &HashSet<String>,
+) -> Vec<Diagnostic> {
+    lint_module_with_roots_and_resolution(
+        key,
+        analysis,
+        resolution,
+        written_globals,
+        ambient_roots,
+        api_roots,
+    )
+}
+
 fn lint_module_with_roots(
     key: &str,
     analysis: &ModuleAnalysis,
@@ -78,17 +107,35 @@ fn lint_module_with_roots(
     roots: fn(&str) -> bool,
 ) -> Vec<Diagnostic> {
     let resolution = resolve(&analysis.ast, analysis.root);
-    let mut diagnostics = Vec::new();
-    diagnostics.extend(undefined_global_diagnostics(
+    lint_module_with_roots_and_resolution(
         key,
         analysis,
         &resolution,
         written_globals,
         ambient_roots,
         roots,
+    )
+}
+
+fn lint_module_with_roots_and_resolution(
+    key: &str,
+    analysis: &ModuleAnalysis,
+    resolution: &crate::resolver::Resolution,
+    written_globals: &HashSet<String>,
+    ambient_roots: &HashSet<String>,
+    roots: fn(&str) -> bool,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    diagnostics.extend(undefined_global_diagnostics(
+        key,
+        analysis,
+        resolution,
+        written_globals,
+        ambient_roots,
+        roots,
     ));
-    diagnostics.extend(unused_binding_diagnostics(key, analysis, &resolution));
-    diagnostics.extend(shadowed_local_diagnostics(key, analysis, &resolution));
+    diagnostics.extend(unused_binding_diagnostics(key, analysis, resolution));
+    diagnostics.extend(shadowed_local_diagnostics(key, analysis, resolution));
     diagnostics
 }
 

@@ -924,6 +924,16 @@ pub(crate) fn qstr_bracket_key_shape(raw: &str) -> (usize, char, char) {
 }
 
 fn qstr_shape_with_long_overhead(raw: &str, long_overhead: usize) -> (usize, char, char) {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\'' | b'"') && bytes[bytes.len() - 1] == bytes[0] {
+        let body = &bytes[1..bytes.len() - 1];
+        if !body
+            .iter()
+            .any(|&b| b < 32 || b == b'\\' || b == b'"' || b == b'\'')
+        {
+            return (bytes.len(), '"', '"');
+        }
+    }
     let Some(value) = decoded_quote_value(raw) else {
         let rendered = qstr_with_long_overhead(raw, long_overhead);
         return (

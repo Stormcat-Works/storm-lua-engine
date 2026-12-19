@@ -906,113 +906,247 @@ fn apply_opportunity(source: &Ast, opportunity: &Opportunity) -> (Ast, NodeId) {
     (candidate, carrier)
 }
 
+fn reuse_multiplicative_carriers_round(
+    source: &Ast,
+    resolution: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
+    root: NodeId,
+    known_baseline: Option<usize>,
+    considered: &mut usize,
+) -> Option<(Ast, usize)> {
+    let initializers = collect_initializers(source, root, resolution);
+    let carriers = collect_carriers(source, root, resolution, analyzer, &initializers);
+    if carriers.is_empty() {
+        return None;
+    }
+    let load_order = carriers
+        .iter()
+        .any(|carrier| carrier.root_index.is_some())
+        .then(|| LoadOrderGuard::analyze(source, resolution, analyzer, root));
+    let blocked_sets: Vec<Option<std::collections::HashSet<FnKey>>> = carriers
+        .iter()
+        .map(|carrier| {
+            carrier
+                .root_index
+                .and_then(|idx| load_order.as_ref().map(|g| g.blocked_for(idx)))
+        })
+        .collect();
+    let mut opportunities = Vec::new();
+    if let Node::Block(statements) = source.node(root) {
+        let mut enclosing_fns = Vec::new();
+        for (stmt_idx, statement) in statements.iter().enumerate() {
+            inspect(
+                source,
+                resolution,
+                *statement,
+                stmt_idx,
+                &mut enclosing_fns,
+                false,
+                &carriers,
+                load_order.as_ref(),
+                &blocked_sets,
+                &mut opportunities,
+            );
+        }
+    }
+    if opportunities.is_empty() {
+        return None;
+    }
+    opportunities.sort_by_key(|opportunity| std::cmp::Reverse(opportunity.estimate));
+    opportunities.truncate(48);
+
+    let proof = super::numeric_proof::NumericProof::new(source, resolution, analyzer, root);
+    let tracking = source.nodes.tracks_origins();
+    let trial_source = tracking.then(|| storm_lua_syntax::ast_utils::clone_without_origins(source));
+    let eval_source = trial_source.as_ref().unwrap_or(source);
+    let mut baseline = known_baseline;
+    let mut best_untracked: Option<(Ast, usize)> = None;
+    let mut best_tracked: Option<(Opportunity, usize)> = None;
+    for opportunity in opportunities {
+        *considered += 1;
+        let opportunity_factors = factors(source, opportunity.node);
+        if proof.value(opportunity.node).is_none()
+            || !product_factors_safe_to_reassociate(
+                source,
+                resolution,
+                analyzer,
+                &initializers,
+                &opportunity_factors,
+            )
+        {
+            continue;
+        }
+        let (candidate, carrier_node) = apply_opportunity(eval_source, &opportunity);
+        let candidate_res = resolve(&candidate, root);
+        let Some(resolved_bid) = node_bid(&candidate_res, carrier_node) else {
+            continue;
+        };
+        let resolved_binding = &candidate_res.bindings[resolved_bid as usize];
+        let carrier_binding_matches = if opportunity.carrier_is_global {
+            resolved_binding.kind == BindingKind::Global && resolved_binding.scope == 0
+        } else {
+            resolved_binding.decl_node == opportunity.carrier_decl_node
+        };
+        if !carrier_binding_matches {
+            continue;
+        }
+        let candidate_analyzer = EffectAnalyzer::new(&candidate, &candidate_res, root, true);
+        let candidate_proof = super::numeric_proof::NumericProof::new(
+            &candidate,
+            &candidate_res,
+            &candidate_analyzer,
+            root,
+        );
+        if candidate_proof.value(opportunity.node).is_none() {
+            continue;
+        }
+        let base_size = *baseline.get_or_insert_with(|| {
+            crate::scope_rename::measure_renamed_size_with_resolution(source, resolution, root)
+        });
+        let size = crate::scope_rename::measure_renamed_size_with_resolution(
+            &candidate,
+            &candidate_res,
+            root,
+        );
+        if tracking {
+            if size < base_size
+                && best_tracked
+                    .as_ref()
+                    .is_none_or(|(_, best_size)| size < *best_size)
+            {
+                best_tracked = Some((opportunity, size));
+            }
+        } else if size < base_size
+            && best_untracked
+                .as_ref()
+                .is_none_or(|(_, best_size)| size < *best_size)
+        {
+            best_untracked = Some((candidate, size));
+        }
+    }
+    if tracking {
+        best_tracked.map(|(winner, size)| (apply_opportunity(source, &winner).0, size))
+    } else {
+        best_untracked
+    }
+}
+
+pub(crate) fn reuse_multiplicative_carriers_cached(
+    cache: &crate::analysis_cache::AnalysisCache<'_>,
+    max_rounds: usize,
+) -> crate::analysis_cache::CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    let mut considered = 0usize;
+    if max_rounds == 0 {
+        return crate::analysis_cache::CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec!["reused=0".to_string(), "considered=0".to_string()]),
+        };
+    }
+    let Some((mut current, mut current_size)) = reuse_multiplicative_carriers_round(
+        source,
+        cache.resolution(),
+        cache.effects(),
+        root,
+        None,
+        &mut considered,
+    ) else {
+        return crate::analysis_cache::CachedPassOutcome::Unchanged {
+            saved: Some(0),
+            details: Some(vec![
+                "reused=0".to_string(),
+                format!("considered={considered}"),
+            ]),
+        };
+    };
+    let original_size = measured(source, root);
+    let mut reused = 1usize;
+    for _ in 1..max_rounds {
+        let resolution = resolve(&current, root);
+        let analyzer = EffectAnalyzer::new(&current, &resolution, root, true);
+        let Some((candidate, next_size)) = reuse_multiplicative_carriers_round(
+            &current,
+            &resolution,
+            &analyzer,
+            root,
+            Some(current_size),
+            &mut considered,
+        ) else {
+            break;
+        };
+        current = candidate;
+        current_size = next_size;
+        reused += 1;
+    }
+    crate::analysis_cache::CachedPassOutcome::Replaced {
+        ast: current,
+        result: PassResult {
+            root,
+            saved: Some(original_size.saturating_sub(current_size) as u64),
+            details: Some(vec![
+                format!("reused={reused}"),
+                format!("considered={considered}"),
+            ]),
+        },
+    }
+}
+
 pub fn reuse_multiplicative_carriers_with_options(
     ast: &mut Ast,
     root: NodeId,
     max_rounds: usize,
 ) -> PassResult {
-    let original_size = measured(ast, root);
-    let mut reused = 0usize;
     let mut considered = 0usize;
-
-    for _ in 0..max_rounds {
-        let source = clone_ast(ast);
-        let resolution = resolve(&source, root);
-        let analyzer = EffectAnalyzer::new(&source, &resolution, root, true);
-        let initializers = collect_initializers(&source, root, &resolution);
-        let carriers = collect_carriers(&source, root, &resolution, &analyzer, &initializers);
-        let proof = super::numeric_proof::NumericProof::new(&source, &resolution, &analyzer, root);
-        let load_order = carriers
-            .iter()
-            .any(|carrier| carrier.root_index.is_some())
-            .then(|| LoadOrderGuard::analyze(&source, &resolution, &analyzer, root));
-        let blocked_sets: Vec<Option<std::collections::HashSet<FnKey>>> = carriers
-            .iter()
-            .map(|carrier| {
-                carrier
-                    .root_index
-                    .and_then(|idx| load_order.as_ref().map(|g| g.blocked_for(idx)))
-            })
-            .collect();
-        let mut opportunities = Vec::new();
-        if let Node::Block(statements) = source.node(root) {
-            let mut enclosing_fns = Vec::new();
-            for (stmt_idx, statement) in statements.iter().enumerate() {
-                inspect(
-                    &source,
-                    &resolution,
-                    *statement,
-                    stmt_idx,
-                    &mut enclosing_fns,
-                    false,
-                    &carriers,
-                    load_order.as_ref(),
-                    &blocked_sets,
-                    &mut opportunities,
-                );
-            }
-        }
-        opportunities.sort_by_key(|opportunity| std::cmp::Reverse(opportunity.estimate));
-        opportunities.truncate(48);
-
-        let baseline = measured(&source, root);
-        let mut best: Option<(Ast, usize)> = None;
-        for opportunity in opportunities {
-            considered += 1;
-            // Reassociation must neither introduce nor remove integer wrap in
-            // the original product or in the remaining-factor prefix, and the
-            // full opportunity product must stay safely away from overflow/underflow.
-            let opportunity_factors = factors(&source, opportunity.node);
-            if proof.value(opportunity.node).is_none()
-                || !product_factors_safe_to_reassociate(
-                    &source,
-                    &resolution,
-                    &analyzer,
-                    &initializers,
-                    &opportunity_factors,
-                )
-            {
-                continue;
-            }
-            let (candidate, carrier_node) = apply_opportunity(&source, &opportunity);
-            let candidate_res = resolve(&candidate, root);
-            let Some(resolved_bid) = node_bid(&candidate_res, carrier_node) else {
-                continue;
-            };
-            let resolved_binding = &candidate_res.bindings[resolved_bid as usize];
-            let carrier_binding_matches = if opportunity.carrier_is_global {
-                resolved_binding.kind == BindingKind::Global && resolved_binding.scope == 0
-            } else {
-                resolved_binding.decl_node == opportunity.carrier_decl_node
-            };
-            if !carrier_binding_matches {
-                continue;
-            }
-            let candidate_analyzer = EffectAnalyzer::new(&candidate, &candidate_res, root, true);
-            let candidate_proof = super::numeric_proof::NumericProof::new(
-                &candidate,
-                &candidate_res,
-                &candidate_analyzer,
-                root,
-            );
-            if candidate_proof.value(opportunity.node).is_none() {
-                continue;
-            }
-            let size = measured(&candidate, root);
-            if size < baseline && best.as_ref().is_none_or(|(_, best_size)| size < *best_size) {
-                best = Some((candidate, size));
-            }
-        }
-        let Some((candidate, _)) = best else {
+    if max_rounds == 0 {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: Some(vec!["reused=0".to_string(), "considered=0".to_string()]),
+        };
+    }
+    let resolution = resolve(ast, root);
+    let analyzer = EffectAnalyzer::new(ast, &resolution, root, true);
+    let Some((mut current, mut current_size)) = reuse_multiplicative_carriers_round(
+        ast,
+        &resolution,
+        &analyzer,
+        root,
+        None,
+        &mut considered,
+    ) else {
+        return PassResult {
+            root,
+            saved: Some(0),
+            details: Some(vec![
+                "reused=0".to_string(),
+                format!("considered={considered}"),
+            ]),
+        };
+    };
+    let original_size = measured(ast, root);
+    let mut reused = 1usize;
+    for _ in 1..max_rounds {
+        let resolution = resolve(&current, root);
+        let analyzer = EffectAnalyzer::new(&current, &resolution, root, true);
+        let Some((candidate, next_size)) = reuse_multiplicative_carriers_round(
+            &current,
+            &resolution,
+            &analyzer,
+            root,
+            Some(current_size),
+            &mut considered,
+        ) else {
             break;
         };
-        *ast = candidate;
+        current = candidate;
+        current_size = next_size;
         reused += 1;
     }
-
+    *ast = current;
     PassResult {
         root,
-        saved: Some(original_size.saturating_sub(measured(ast, root)) as u64),
+        saved: Some(original_size.saturating_sub(current_size) as u64),
         details: Some(vec![
             format!("reused={reused}"),
             format!("considered={considered}"),

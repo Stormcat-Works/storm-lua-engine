@@ -1,7 +1,9 @@
 //! Vehicle Lua optimization passes and deterministic candidate search.
 //! Compiler-only code: no VM, filesystem or scheduler is initialized.
 
+pub(crate) mod analysis_cache;
 pub mod config;
+pub(crate) mod fxhash;
 mod job_codec;
 #[doc(hidden)]
 pub mod lexical_rename;

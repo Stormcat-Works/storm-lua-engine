@@ -140,6 +140,17 @@ fn best_motif(ast: &Ast, root: NodeId, body: NodeId) -> Option<Motif> {
 }
 
 pub fn outline_draw_sequences(ast: &mut Ast, root: NodeId, rename: bool) -> PassResult {
+    let mut cached_closed = None;
+    outline_draw_sequences_with_cache(ast, root, rename, None, &mut cached_closed)
+}
+
+pub(crate) fn outline_draw_sequences_with_cache(
+    ast: &mut Ast,
+    root: NodeId,
+    rename: bool,
+    cached_res: Option<&storm_lua_analysis::resolver::Resolution>,
+    cached_closed_key_space: &mut Option<bool>,
+) -> PassResult {
     let unchanged = || PassResult {
         root,
         saved: Some(0),
@@ -158,7 +169,14 @@ pub fn outline_draw_sequences(ast: &mut Ast, root: NodeId, rename: bool) -> Pass
     storm_lua_syntax::ast_utils::walk(ast, root, &mut |n| {
         jumps |= matches!(ast.node(n), Node::Goto(_) | Node::Label(_))
     });
-    if jumps || !super::closed_fields::has_closed_key_space(ast, root) {
+    if jumps {
+        return unchanged();
+    }
+    let is_closed = *cached_closed_key_space.get_or_insert_with(|| match cached_res {
+        Some(res) => super::closed_fields::has_closed_key_space_with_resolution(ast, res, root),
+        None => super::closed_fields::has_closed_key_space(ast, root),
+    });
+    if !is_closed {
         return unchanged();
     }
     let Some((_, body)) = on_draw(ast, root) else {

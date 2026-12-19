@@ -4,6 +4,7 @@
 //! Stormworks はこの Lua 挙動に従うため、そのループ内では `math.floor(i)` == `i`。
 //! binding/effect 解析に依存する（`resolveBuiltinReference` で `math.floor` を同定）。
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use storm_lua_analysis::effects::EffectAnalyzer;
 use storm_lua_analysis::resolver::{resolve, Resolution};
@@ -61,40 +62,91 @@ fn collect_integer_bids(ast: &Ast, res: &Resolution, root: NodeId) -> Vec<bool> 
 ///
 /// 元 AST を不変参照のまま解析し、書き換えた新 AST を返す。
 /// 返り値は (new_ast, new_root, folded 数)。
-fn fold_integer_induction_calls_impl(
+fn fold_integer_induction_calls_with_analysis(
     ast: &Ast,
     res: &Resolution,
+    analyzer: &EffectAnalyzer<'_>,
     root: NodeId,
-) -> (Ast, NodeId, usize) {
+) -> Option<(Ast, NodeId, usize)> {
     let integer_bids = collect_integer_bids(ast, res, root);
-    let analyzer = EffectAnalyzer::new(ast, res, root, true);
+    if !integer_bids.iter().any(|&b| b) {
+        return None;
+    }
     let mut folded = 0usize;
-
     let mut new_ast = storm_lua_syntax::ast_utils::inherit_ast(ast);
     new_ast.nodes = ast.nodes.clone();
     let new_root = rewrite(
         &mut new_ast,
         ast,
-        &analyzer,
+        analyzer,
         res,
         &integer_bids,
         root,
         false,
         &mut folded,
     );
-    (new_ast, new_root, folded)
+    if folded == 0 {
+        None
+    } else {
+        Some((new_ast, new_root, folded))
+    }
+}
+
+pub(crate) fn fold_integer_induction_calls_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let ast = cache.ast();
+    let res = cache.resolution();
+    let root = cache.root();
+    let integer_bids = collect_integer_bids(ast, res, root);
+    if !integer_bids.iter().any(|&b| b) {
+        return CachedPassOutcome::unchanged();
+    }
+    let analyzer = cache.effects();
+    let mut folded = 0usize;
+    let mut new_ast = storm_lua_syntax::ast_utils::inherit_ast(ast);
+    new_ast.nodes = ast.nodes.clone();
+    let new_root = rewrite(
+        &mut new_ast,
+        ast,
+        analyzer,
+        res,
+        &integer_bids,
+        root,
+        false,
+        &mut folded,
+    );
+    if folded == 0 {
+        CachedPassOutcome::unchanged()
+    } else {
+        CachedPassOutcome::Replaced {
+            ast: new_ast,
+            result: PassResult {
+                root: new_root,
+                saved: Some(folded as u64),
+                details: None,
+            },
+        }
+    }
 }
 
 /// `foldIntegerInductionCalls` の公開エントリ（PassFn 互換）。
 /// resolution を内部で実行し、書き換え結果を `ast` へ反映して PassResult を返す。
 pub fn fold_integer_induction_calls(ast: &mut Ast, root: NodeId) -> PassResult {
     let res = resolve(ast, root);
-    let (new_ast, new_root, folded) = fold_integer_induction_calls_impl(ast, &res, root);
-    ast.nodes = new_ast.nodes;
-    PassResult {
-        root: new_root,
-        saved: Some(folded as u64),
-        details: None,
+    let analyzer = EffectAnalyzer::new(ast, &res, root, true);
+    match fold_integer_induction_calls_with_analysis(ast, &res, &analyzer, root) {
+        Some((new_ast, new_root, folded)) => {
+            ast.nodes = new_ast.nodes;
+            PassResult {
+                root: new_root,
+                saved: Some(folded as u64),
+                details: None,
+            }
+        }
+        None => PassResult {
+            root,
+            saved: Some(0),
+            details: None,
+        },
     }
 }
 

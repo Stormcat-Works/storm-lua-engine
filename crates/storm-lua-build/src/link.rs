@@ -523,8 +523,16 @@ impl Sink {
         {
             self.output.push(' ');
         }
-        let source_start_line = 1 + count_newlines(&source[..start]);
-        let out_start = line_of(&self.output);
+        let source_start_line = if start == 0 {
+            1
+        } else {
+            1 + count_newlines(&source[..start])
+        };
+        let out_start = if self.output.is_empty() {
+            1
+        } else {
+            line_of(&self.output)
+        };
         let output_start_byte = self.output.len();
         self.output.push_str(text);
         let newline_count = count_newlines(text);
@@ -766,7 +774,10 @@ impl<'a> Expander<'a> {
                 }
             }
         }
-        let wrapped = !self.defs.is_empty() && self.registry_mode == RegistryMode::Wrapped;
+        if self.defs.is_empty() {
+            return (main.output, main.ranges);
+        }
+        let wrapped = self.registry_mode == RegistryMode::Wrapped;
         let mut output = String::new();
         let mut ranges = Vec::new();
         let mut line_shift = 0u32;
@@ -1079,19 +1090,20 @@ fn require_stmt_byte_span(source: &str, site: &RequireSite) -> (usize, usize) {
 ///   リンクは継続する（タスク2: §7-2。診断集合は `analyze` とのパリティを維持したまま、
 ///   `ok`/失敗判定だけを到達集合基準にする）。
 pub fn link_project(project: &LuaProject) -> LinkResult {
-    link_analyzed_project(project, analyze_structure(project))
+    let mut structural = analyze_structure(project);
+    link_analyzed_project(project, &mut structural)
 }
 
 // The public build driver also needs the parsed modules for its restriction
-// checks. Consume that same analysis after those checks instead of parsing and
+// checks. Borrow that same analysis after those checks instead of parsing and
 // resolving the whole project a second time. This is not a persistent cache.
 pub(crate) fn link_analyzed_project(
     project: &LuaProject,
-    structural: StructuralAnalysis,
+    structural: &mut StructuralAnalysis,
 ) -> LinkResult {
     if structural.has_blocking_error(project) {
         return LinkResult {
-            diagnostics: structural.diagnostics,
+            diagnostics: std::mem::take(&mut structural.diagnostics),
             linked_source: None,
             used_modules: Vec::new(),
             ranges: Vec::new(),
@@ -1099,13 +1111,8 @@ pub(crate) fn link_analyzed_project(
         };
     }
 
-    let StructuralAnalysis {
-        diagnostics,
-        mut modules,
-        used_modules,
-        reachable_modules: _,
-        ambient_modules,
-    } = structural;
+    let diagnostics = std::mem::take(&mut structural.diagnostics);
+    let used_modules = std::mem::take(&mut structural.used_modules);
 
     // ambient 使用の閉包解決（設計 §4.2）: entry から到達するモジュールが直接使った
     // ambient メンバーを起点に、ambient `source` 同士の相互依存を DFS で辿って必要な
@@ -1115,19 +1122,55 @@ pub(crate) fn link_analyzed_project(
     // その場合はこの行へ到達しない）ので、`ambient_modules` に必ず存在する前提でよい。
     let mut direct_ambient_usage: BTreeSet<AmbientModuleKey> = BTreeSet::new();
     for key in &used_modules {
-        if let Some(analysis) = modules.get(key) {
+        if let Some(analysis) = structural.modules.get(key) {
             for usage in &analysis.ambient_usages {
                 direct_ambient_usage.insert((usage.root.clone(), usage.member.clone()));
             }
         }
     }
+
+    // Fast path: single-module project with no `require` sites and no ambient usage.
+    // Preserves exact BOM stripping, verbatim range, and trailing-newline EOF line extension.
+    if used_modules.len() == 1
+        && direct_ambient_usage.is_empty()
+        && structural
+            .modules
+            .get(&project.entry)
+            .is_some_and(|analysis| analysis.requires.is_empty())
+    {
+        let entry_source = project.modules[&project.entry].as_str();
+        let mut sink = Sink {
+            output: String::with_capacity(entry_source.len()),
+            ranges: Vec::with_capacity(1),
+        };
+        sink.append_source_slice(&project.entry, entry_source, 0, entry_source.len());
+        if sink.output.ends_with('\n') || sink.output.ends_with('\r') {
+            let out_len = sink.output.len();
+            if let Some(last) = sink.ranges.last_mut() {
+                if last.output_end_byte == out_len {
+                    last.output_end_line += 1;
+                }
+            }
+        }
+        return LinkResult {
+            diagnostics,
+            linked_source: Some(sink.output),
+            used_modules,
+            ranges: sink.ranges,
+            injected_ambient: BTreeMap::new(),
+        };
+    }
+
+    let ambient_modules = std::mem::take(&mut structural.ambient_modules);
     let ambient_order = ambient_closure_order(&direct_ambient_usage, &ambient_modules);
 
     // ambient source を `"root.member"` 合成キーで通常モジュール群にマージする
     // （§2.1 のルート名予約により実際のモジュールキーとは衝突しない）。
     // これにより `Expander::expand_dependency` を ambient にもそのまま再利用できる。
     for (key, analysis) in ambient_modules {
-        modules.insert(format!("{}.{}", key.0, key.1), analysis);
+        structural
+            .modules
+            .insert(format!("{}.{}", key.0, key.1), analysis);
     }
 
     // R07 の _ENV 分離は、実際にリンクされる集合（到達可能モジュールと
@@ -1142,11 +1185,12 @@ pub(crate) fn link_analyzed_project(
         .map(String::as_str)
         .chain(ambient_keys.iter().map(String::as_str))
         .any(|key| {
-            modules
+            structural
+                .modules
                 .get(key)
                 .is_some_and(|analysis| ast_rebinds_env(&analysis.ast, analysis.root))
         });
-    let mut expander = Expander::new(project, &modules, &used_modules, env_isolation);
+    let mut expander = Expander::new(project, &structural.modules, &used_modules, env_isolation);
     let mut sink = Sink::default();
     expander.inject_ambient(&mut sink, &ambient_order);
     expander.run(&mut sink);

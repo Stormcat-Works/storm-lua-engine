@@ -6,6 +6,7 @@
 //! accepts at most one profitable pair per round, and the pass repeats for at
 //! most 16 rounds.
 
+use crate::analysis_cache::{AnalysisCache, CachedPassOutcome};
 use crate::pass::PassResult;
 use std::collections::HashSet;
 use storm_lua_analysis::effects::{ast_same, empty_effects, EffectAnalyzer};
@@ -531,6 +532,101 @@ pub fn coalesce_equal_scratch_values(ast: &mut Ast, root: NodeId) -> PassResult 
         root,
         saved: None,
         details: Some(vec![format!("coalesced={coalesced}")]),
+    }
+}
+
+pub(crate) fn coalesce_equal_scratch_values_cached(cache: &AnalysisCache<'_>) -> CachedPassOutcome {
+    let source = cache.ast();
+    let root = cache.root();
+    let mut blocks = Vec::new();
+    collect_blocks_postorder(source, root, &mut HashSet::new(), &mut blocks);
+    let Some(first) = blocks
+        .iter()
+        .position(|&block| candidate_shape(source, block))
+    else {
+        return CachedPassOutcome::Unchanged {
+            saved: None,
+            details: Some(vec!["coalesced=0".to_string()]),
+        };
+    };
+    let resolution = cache.resolution();
+    let analyzer = cache.effects();
+    let candidate = blocks[first..]
+        .iter()
+        .enumerate()
+        .find_map(|(offset, &block)| {
+            if !candidate_shape(source, block) {
+                return None;
+            }
+            let plans = collect_plans(source, root, resolution, analyzer, block);
+            (!plans.is_empty()).then_some((first + offset, block, plans))
+        });
+    let Some((index, block, plans)) = candidate else {
+        return CachedPassOutcome::Unchanged {
+            saved: None,
+            details: Some(vec!["coalesced=0".to_string()]),
+        };
+    };
+    let mut work = source.clone();
+    let mut applied = 0usize;
+    if apply_plans(&mut work, resolution, block, plans) {
+        applied += 1;
+    }
+    let mut next = index + 1;
+    let mut coalesced = 0usize;
+    for round in 0..16 {
+        if round > 0 {
+            blocks.clear();
+            collect_blocks_postorder(&work, root, &mut HashSet::new(), &mut blocks);
+            applied = 0;
+            next = 0;
+        }
+        while let Some(offset_first) = blocks[next..]
+            .iter()
+            .position(|&b| candidate_shape(&work, b))
+        {
+            next += offset_first;
+            let res = resolve(&work, root);
+            let next_candidate = {
+                let eff = EffectAnalyzer::new(&work, &res, root, true);
+                blocks[next..].iter().enumerate().find_map(|(offset, &b)| {
+                    if !candidate_shape(&work, b) {
+                        return None;
+                    }
+                    let ps = collect_plans(&work, root, &res, &eff, b);
+                    (!ps.is_empty()).then_some((next + offset, b, ps))
+                })
+            };
+            let Some((idx, b, ps)) = next_candidate else {
+                break;
+            };
+            next = idx + 1;
+            if apply_plans(&mut work, &res, b, ps) {
+                applied += 1;
+            }
+        }
+        if applied == 0 {
+            break;
+        }
+        coalesced += applied;
+    }
+    if coalesced == 0
+        && work.nodes.len() == source.nodes.len()
+        && work.nodes.generation() == source.nodes.generation()
+    {
+        CachedPassOutcome::Unchanged {
+            saved: None,
+            details: Some(vec!["coalesced=0".to_string()]),
+        }
+    } else {
+        CachedPassOutcome::Replaced {
+            ast: work,
+            result: PassResult {
+                root,
+                saved: None,
+                details: Some(vec![format!("coalesced={coalesced}")]),
+            },
+        }
     }
 }
 
